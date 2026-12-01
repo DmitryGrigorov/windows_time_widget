@@ -229,7 +229,12 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
         ui.set_min_size(ui.available_size());
         egui::Panel::left("rail").exact_size(212.0).resizable(false).frame(Frame::new().fill(m.surface_container).inner_margin(Margin { left: 10, right: 10, top: 14, bottom: 12 })).show(ui, |ui| rail(ui, app, st, &m));
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface)).show(ui, |ui| {
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut area = ScrollArea::vertical().auto_shrink([false, false]);
+            // WCW_SETTINGS_SCROLL=<px> — открыть вкладку прокрученной (снимки для README: низ длинной вкладки)
+            if let Some(off) = std::env::var("WCW_SETTINGS_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+                area = area.vertical_scroll_offset(off);
+            }
+            area.show(ui, |ui| {
                 ui.add_space(22.0);
                 // содержимое не шире окна: поля по 18, место под полосу прокрутки и промежуток после отступа
                 let avail = ui.available_width();

@@ -23,8 +23,8 @@ is not signed, so SmartScreen warns on first start.
 - Not ported yet: CalDAV (Yandex, iCloud by app password).
 - Build: `cd native`, then `cargo build --release`; tests — `cargo test`.
 
-The rest of this README describes the original Electron version (`src/`), which the native one follows feature by
-feature; screenshots are from it.
+The rest of this README describes the features in detail; the screenshots are from the native version. A few details of
+the text still describe the original Electron version (`src/`), which the native one follows feature by feature.
 
 ## Six detail modes
 
@@ -79,18 +79,17 @@ gets the mini badge on top. The taskbar, Start, Alt+Tab and the widget's own win
 The badge can show the date, week number, today's holiday, open task count, next meeting, "Do not disturb",
 the Pomodoro timer with buttons; its opacity, screen corner and handle double-click action are configurable.
 
-| Light theme | Calendar beside the clocks | Tabs |
+| Light theme | Calendar beside the clocks | Card badges |
 |---|---|---|
-| <img src="docs/mode4-split-light.png" width="360"> | <img src="docs/mode3-month-side.png" width="360"> | <img src="docs/mode3-month-tabs.png" width="240"> |
+| <img src="docs/mode4-split-light.png" width="360"> | <img src="docs/mode3-month-side.png" width="360"> | <img src="docs/badges.png" width="300"> |
 
-<p align="center"><img src="docs/settings-badge.png" width="720" alt="Mini badge settings"></p>
 
 **Desktop and over apps** ("Look" tab). The widget on the desktop and the widget over apps are two states with their own
 settings: each can be switched off (the widget hides in that state) and has its own mode, colour (or the Theme colour),
 size (50–200 %, CSS `zoom` of the widget page), widget opacity and background opacity (or the Theme value). With
 auto-switch on, the state follows the active window; without it, "Always on top" is the "over apps" state.
 
-<p align="center"><img src="docs/settings-look.png" width="720" alt="Look tab: desktop and over-apps states"></p>
+<p align="center"><img src="docs/settings-look.png" width="720" alt="Theme tab: widget window, ghost mode and the look of each state"></p>
 
 **Right-click quick settings.** Right-click on an empty spot of the widget, on any block or card, or on the mini badge
 handle → "Window & look": Always on top, Movable (pins the position; clicks and right-click keep working), Click-through,
@@ -114,7 +113,6 @@ everything. A widget that would be taller or wider than the screen is scaled dow
 Bold without seconds, Thin, Monospace, Terminal and Digits only (no background, just floating digits).
 The app version is always shown at the bottom of the navigation; the menu collapses to icons.
 
-<p align="center"><img src="docs/settings-clock-styles.png" width="720" alt="Clock style presets"></p>
 
 **Window behavior** (System tab): "Pin position" only stops accidental dragging — clicks and right-click keep working;
 "Click-through" makes the widget ignore the mouse; "Bring the widget back" shows and centres a lost widget;
@@ -124,9 +122,7 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 
 ## Tray
 
-| Pop-up calendar (left click) | Reminder | Quick event |
-|---|---|---|
-| <img src="docs/flyout.png" width="300"> | <img src="docs/notification.png" width="320"> | <img src="docs/quick-add.png" width="320"> |
+<p align="center"><img src="docs/notification.png" width="420" alt="Meeting reminder"></p>
 
 - **Live icon** — a calendar sheet with today's date; the frame and digits are white on a dark taskbar and dark on a light one
   (read from `SystemUsesLightTheme` in the registry). Drawn on canvas for 100/125/150/200 % scaling.
@@ -141,13 +137,11 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 
 <p align="center"><img src="docs/calendar.png" width="720" alt="Calendar window with tasks"></p>
 <p align="center"><img src="docs/settings-calendar.png" width="720" alt="Calendar and sync settings"></p>
-<p align="center"><img src="docs/settings-calendar-connect.png" width="720" alt="Connect a calendar: Yandex by CalDAV with an app password"></p>
 
 - **My planner** — local tasks and events (`notes.json`), timed or all-day, with a description.
 
 ### Tasks
 
-<p align="center"><img src="docs/task-editor.png" width="640" alt="Task editor"></p>
 
 - **Natural-language quick add** — type the date, time, priority and tags right in the title; a live preview shows what was
   recognized: `tomorrow 3pm Call !! #work`, `Stand-up 10:00-10:15 every weekday`, `dec 5 Anna's birthday`,
@@ -322,7 +316,6 @@ corner with "Download" (opens the release page in the browser), "Later" and "Ski
 Nothing is downloaded or installed automatically; the check can be turned off in Settings → System → Updates.
 There is no telemetry: the app contacts only `api.github.com` (update check), your calendar links / CalDAV servers and `isdayoff.ru`.
 
-<p align="center"><img src="docs/update-notice.png" width="360" alt="Meeting reminder and the new-version card"></p>
 
 ## Known limitations
 
