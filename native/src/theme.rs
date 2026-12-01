@@ -160,3 +160,25 @@ mod tests {
         assert!(light.surface.r() > 200 && light.on_surface.r() < 80);
     }
 }
+
+#[cfg(test)]
+mod palette_tests {
+    use super::M3;
+
+    /// Палитра зависит только от цвета и темы: построенная после другой — та же, что построенная первой
+    /// (у пользователя окна настроек оставались в старом цвете, а виджет менялся).
+    #[test]
+    fn palette_depends_only_on_seed() {
+        let magenta = M3::build("#D900FF", true);
+        let orange = M3::build("#FF9800", true);
+        let again = M3::build("#D900FF", true);
+        assert_eq!(magenta.primary, again.primary);
+        assert_eq!(magenta.surface, again.surface);
+        assert_ne!(magenta.primary, orange.primary);
+        let p = magenta.primary;
+        assert!(p.b() > p.g(), "пурпурная палитра не должна быть оранжевой: {p:?}");
+        let lower = M3::build("#cf00ff", true);
+        let upper = M3::build("#CF00FF", true);
+        assert_eq!(lower.primary, upper.primary, "регистр букв не влияет");
+    }
+}

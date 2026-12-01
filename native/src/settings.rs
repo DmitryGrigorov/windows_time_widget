@@ -247,6 +247,11 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                         ui.set_max_width(w);
                         ui.label(RichText::new(t(TABS[st.tab].2)).size(24.0));
                         ui.add_space(12.0);
+                        if app.save_failed {
+                            let p = crate::config::config_path().display().to_string();
+                            ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Настройки не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
+                            ui.add_space(8.0);
+                        }
                         match st.tab {
                             0 => home_tab(ui, app, st, &m),
                             1 => system_tab(ui, app, st, &m),
@@ -340,7 +345,13 @@ fn home_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         // Ниже — только то, что в выбранном режиме действительно что-то меняет
         let mode = app.cfg.view.mode.clone();
         if mode == "pill" {
-            ui.label(RichText::new(t("Мини-бейдж — одна строка: время, дата и номер недели. Блоки и расположение часов к нему не относятся")).size(12.5).color(m.on_surface_variant));
+            ui.label(RichText::new(t("Мини-бейдж — время, дата и номер недели. Блоки и расположение часов к нему не относятся")).size(12.5).color(m.on_surface_variant));
+            row(ui, m, "Расположение", None, |ui| {
+                let mut dir = if app.cfg.compact.vertical { "v".to_string() } else { "h".to_string() };
+                if seg(ui, m, &mut dir, &str_items(&[("h", "В строку"), ("v", "Столбиком")])) {
+                    app.cfg.compact.vertical = dir == "v";
+                }
+            });
             return;
         }
         // место календаря выбирается только там, где он стоит рядом с часами в одном окне

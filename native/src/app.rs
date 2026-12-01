@@ -60,6 +60,8 @@ pub struct App {
     save_at: Option<Instant>,
     m3: M3,
     m3_key: String,
+    /// Последняя запись config.json не удалась — окно настроек показывает предупреждение
+    pub save_failed: bool,
     /// Настройки, по которым виджет рисуется сейчас (режим, уровень и вид текущего состояния), и его палитра
     eff: AppConfig,
     wm3: M3,
@@ -164,6 +166,7 @@ impl App {
         Self {
             m3: M3::build(&cfg.theme.seed_color, true),
             m3_key: String::new(),
+            save_failed: false,
             eff: cfg.clone(),
             wm3: M3::build(&cfg.theme.seed_color, true),
             wm3_key: String::new(),
@@ -260,7 +263,7 @@ impl App {
             self.save_at = Some(Instant::now() + Duration::from_millis(400));
         }
         if self.save_at.is_some_and(|t| Instant::now() >= t) {
-            config::save(&self.cfg);
+            self.save_failed = !config::save(&self.cfg);
             self.save_at = None;
         }
         // Горячие клавиши: смена сочетаний в настройках и сработавшие нажатия
@@ -437,7 +440,7 @@ impl App {
                     }
                 }
                 TrayAction::Quit => {
-                    config::save(&self.cfg);
+                    let _ = config::save(&self.cfg);
                     tasks::save(&self.notes);
                     std::process::exit(0);
                 }
@@ -961,7 +964,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        config::save(&self.cfg);
+        let _ = config::save(&self.cfg);
         tasks::save(&self.notes);
     }
 }

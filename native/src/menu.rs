@@ -49,6 +49,9 @@ pub fn build(cfg: &AppConfig, card: Option<Card>, st: &MenuState) -> Vec<MenuEnt
         mode("pill", "Мини-бейдж"),
         MenuEntry::Sep,
     ]);
+    if vm == "pill" {
+        list.extend([MenuEntry::Check("m:pill:vertical".into(), t("Мини-бейдж столбиком"), cfg.compact.vertical), MenuEntry::Sep]);
+    }
     if vm != "pill" {
         list.extend(match card {
             Some(k) => vec![MenuEntry::Sub(t("Вид карточки"), view_items(cfg, k, vm)), MenuEntry::Sub(t("Масштаб карточки"), scale_items(cfg, k))],
@@ -75,6 +78,7 @@ pub fn build(cfg: &AppConfig, card: Option<Card>, st: &MenuState) -> Vec<MenuEnt
         MenuEntry::Check("m:lock".into(), t("Закрепить позицию"), w.locked),
         MenuEntry::Check("m:through".into(), t("Клики сквозь виджет"), w.click_through),
         MenuEntry::Check("m:handle".into(), t("Перетаскивать только за ручку"), w.drag_handle),
+        MenuEntry::Sub(t("Призрак"), ghost_items(cfg)),
         MenuEntry::Sep,
         MenuEntry::Check("m:pomodoro".into(), "Pomodoro".into(), cfg.pomodoro.enabled),
         MenuEntry::Sub(
@@ -98,6 +102,26 @@ pub fn build(cfg: &AppConfig, card: Option<Card>, st: &MenuState) -> Vec<MenuEnt
     ]);
     list
 }
+
+/// «Призрак»: когда виджет тусклый и насколько (те же варианты, что на вкладке «Тема»).
+fn ghost_items(cfg: &AppConfig) -> Vec<MenuEntry> {
+    let w = &cfg.window;
+    let now = if w.ghost { w.ghost_when.as_str() } else { "off" };
+    let mut v: Vec<MenuEntry> = [("off", "Выключен"), ("away", "Пока курсор в стороне"), ("hover", "Под курсором")]
+        .into_iter()
+        .map(|(id, label)| MenuEntry::Check(format!("m:ghost:when:{id}"), t(label), now == id))
+        .collect();
+    if w.ghost {
+        v.push(MenuEntry::Sep);
+        v.push(MenuEntry::Label(t("Непрозрачность в тусклом состоянии")));
+        for p in GHOST_OPACITY {
+            v.push(MenuEntry::Check(format!("m:ghost:op:{p}"), format!("{p} %"), (w.ghost_opacity - p as f32).abs() < 0.5));
+        }
+    }
+    v
+}
+
+const GHOST_OPACITY: [u32; 5] = [10, 20, 30, 50, 80];
 
 /// Что программа делает сама после пункта меню.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +147,7 @@ pub fn apply(cfg: &mut AppConfig, id: &str, state: State) -> Option<Vec<Effect>>
         "m:through" => cfg.window.click_through = !cfg.window.click_through,
         "m:handle" => cfg.window.drag_handle = !cfg.window.drag_handle,
         "m:pomodoro" => cfg.pomodoro.enabled = !cfg.pomodoro.enabled,
+        "m:pill:vertical" => cfg.compact.vertical = !cfg.compact.vertical,
         "m:dnd:hour" => return Some(vec![Dnd("hour")]),
         "m:dnd:day" => return Some(vec![Dnd("day")]),
         "m:dnd:off" => return Some(vec![Dnd("off")]),
@@ -149,6 +174,20 @@ pub fn apply(cfg: &mut AppConfig, id: &str, state: State) -> Option<Vec<Effect>>
                     return None;
                 }
                 contexts::set_mode(cfg, state, mode);
+            } else if let Some(when) = id.strip_prefix("m:ghost:when:") {
+                match when {
+                    "off" => cfg.window.ghost = false,
+                    "away" | "hover" => {
+                        cfg.window.ghost = true;
+                        cfg.window.ghost_when = when.into();
+                    }
+                    _ => return None,
+                }
+            } else if let Some(p) = id.strip_prefix("m:ghost:op:") {
+                match p.parse::<u32>() {
+                    Ok(p) if GHOST_OPACITY.contains(&p) => cfg.window.ghost_opacity = p as f32,
+                    _ => return None,
+                }
             } else if let Some(key) = id.strip_prefix("m:ontop:") {
                 if !crate::card_menu::CARDS.iter().any(|c| c.key() == key) {
                     return None;
@@ -217,7 +256,7 @@ mod tests {
             }
         }
         // меню действительно содержит все группы
-        for must in ["m:mode:split", "v:clocks:full:list", "v:calendar:daylist", "v:clocks:opt:date", "s:pomodoro:150", "r:arrange", "r:cards", "r:look", "r:all", "m:update", "m:dnd:off", "m:ontop:all"] {
+        for must in ["m:mode:split", "v:clocks:full:list", "v:calendar:daylist", "v:clocks:opt:date", "s:pomodoro:150", "r:arrange", "r:cards", "r:look", "r:all", "m:update", "m:dnd:off", "m:ontop:all", "m:ghost:when:away", "m:pill:vertical"] {
             assert!(seen.contains(must), "в меню нет {must}");
         }
         assert!(!is_menu_id("quit") && !is_menu_id("settings"), "пункты меню трея идут своим путём");
@@ -244,7 +283,7 @@ mod tests {
                     // режим меняет раскладку — меню строим уже для неё
                     let mode_after = id.strip_prefix("m:mode:").unwrap_or(mode).to_string();
                     let after = checked(&cfg, card, &mode_after, &id);
-                    let radio = id.starts_with("m:mode:") || id.starts_with("s:") || (id.starts_with("v:") && !id.contains(":opt:") && !id.ends_with(":daylist"));
+                    let radio = id.starts_with("m:mode:") || id.starts_with("m:ghost:") || id.starts_with("s:") || (id.starts_with("v:") && !id.contains(":opt:") && !id.ends_with(":daylist"));
                     if radio {
                         assert_eq!(after, Some(true), "{id}: после выбора отмечен ({mode}, {card:?})");
                         // в своей группе отмечен только он
@@ -288,6 +327,16 @@ mod tests {
         assert!(c.window.locked && c.window.click_through && !c.window.drag_handle);
         apply(&mut c, "m:pomodoro", d);
         assert!(c.pomodoro.enabled);
+        apply(&mut c, "m:pill:vertical", d);
+        assert!(c.compact.vertical);
+        // «Призрак»
+        apply(&mut c, "m:ghost:when:hover", d);
+        assert!(c.window.ghost && c.window.ghost_when == "hover");
+        apply(&mut c, "m:ghost:op:50", d);
+        assert_eq!(c.window.ghost_opacity, 50.0);
+        apply(&mut c, "m:ghost:when:off", d);
+        assert!(!c.window.ghost);
+        assert!(apply(&mut c, "m:ghost:op:3", d).is_none() && apply(&mut c, "m:ghost:when:never", d).is_none());
         // карточки поверх всех окон
         apply(&mut c, "m:ontop:all", d);
         assert!(c.all_cards_on_top());

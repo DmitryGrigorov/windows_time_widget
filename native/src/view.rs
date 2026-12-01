@@ -654,23 +654,40 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
         }
     }
     let galleys: Vec<_> = parts.iter().map(|(t, size, w, col)| (c.galley(t.clone(), *size, *w), *col)).collect();
-    let h = galleys.iter().map(|(g, _)| g.size().y).fold(0.0, f32::max);
     let gap = (f * 0.7).round();
     let mut shapes = vec![];
-    let mut x = 0.0;
-    for (i, (g, col)) in galleys.iter().enumerate() {
-        if i > 0 {
-            // точка-разделитель между частями
-            shapes.push(Shape::circle_filled(pos2(x + gap / 2.0, h / 2.0), 1.5, c.col(alpha(m.outline, 0.8))));
-            x += gap;
+    let (content, pad, radius) = if cm.vertical {
+        // столбиком: части по центру одна под другой, между ними — короткая черта
+        let w = galleys.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max);
+        let vgap = (f * 0.45).round();
+        let mut y = 0.0;
+        for (i, (g, col)) in galleys.iter().enumerate() {
+            if i > 0 {
+                let cy = y + vgap / 2.0;
+                shapes.push(Shape::line_segment([pos2(w / 2.0 - 6.0, cy), pos2(w / 2.0 + 6.0, cy)], Stroke::new(1.0, c.col(alpha(m.outline, 0.6)))));
+                y += vgap;
+            }
+            c.text(&mut shapes, pos2((w - g.size().x) / 2.0, y), g, *col);
+            y += g.size().y;
         }
-        c.text(&mut shapes, pos2(x, (h - g.size().y) / 2.0), g, *col);
-        x += g.size().x;
-    }
-    let pad = vec2((f * 0.9).round(), (f * 0.35).round());
-    let size = vec2(x, h) + pad * 2.0;
+        (vec2(w, y), vec2((f * 0.7).round(), (f * 0.6).round()), (f * 0.9).round().min(255.0) as u8)
+    } else {
+        let h = galleys.iter().map(|(g, _)| g.size().y).fold(0.0, f32::max);
+        let mut x = 0.0;
+        for (i, (g, col)) in galleys.iter().enumerate() {
+            if i > 0 {
+                // точка-разделитель между частями
+                shapes.push(Shape::circle_filled(pos2(x + gap / 2.0, h / 2.0), 1.5, c.col(alpha(m.outline, 0.8))));
+                x += gap;
+            }
+            c.text(&mut shapes, pos2(x, (h - g.size().y) / 2.0), g, *col);
+            x += g.size().x;
+        }
+        (vec2(x, h), vec2((f * 0.9).round(), (f * 0.35).round()), 255)
+    };
+    let size = content + pad * 2.0;
     let bg = (cfg.theme.bg_opacity / 100.0).max(0.35);
-    let mut out = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), 255, alpha(m.surface_container_high, bg), Stroke::new(1.0, alpha(Color32::WHITE, if m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
+    let mut out = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), radius, alpha(m.surface_container_high, bg), Stroke::new(1.0, alpha(Color32::WHITE, if m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
     for mut s in shapes {
         s.translate(pad);
         out.push(s);

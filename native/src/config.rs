@@ -353,6 +353,8 @@ pub struct CompactCfg {
     pub show_next_event: bool,
     pub show_week: bool,
     pub show_tasks: bool,
+    /// Части столбиком (вертикальный бейдж) вместо одной строки
+    pub vertical: bool,
 }
 
 impl Default for CompactCfg {
@@ -367,6 +369,7 @@ impl Default for CompactCfg {
             show_next_event: true,
             show_week: true,
             show_tasks: true,
+            vertical: false,
         }
     }
 }
@@ -792,12 +795,12 @@ pub fn load() -> AppConfig {
 }
 
 /// Атомарная запись: во временный файл, затем переименование.
-pub fn save(cfg: &AppConfig) {
+/// Записать настройки. `false` — записать не удалось (нет прав на папку и т.п.): программа об этом говорит,
+/// а не теряет изменения молча.
+pub fn save(cfg: &AppConfig) -> bool {
     let path = config_path();
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, cfg.to_json()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    std::fs::write(&tmp, cfg.to_json()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
 }
 
 #[cfg(test)]
