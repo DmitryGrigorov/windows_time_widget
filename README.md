@@ -34,6 +34,10 @@ Switch with the button on the widget, from the tray menu or with a global hotkey
 
 ![Mini badge](docs/pill-rich.png)
 
+It can also stack its parts in a column — "Mini badge in a column" in the right-click menu or "Arrangement" on the Home tab:
+
+<img src="docs/pill-vertical.png" width="200" alt="Mini badge in a column">
+
 | 2. Clock + agenda | 3. Clock + month grid | 4. Split View |
 |---|---|---|
 | <img src="docs/mode2-agenda.png" width="260"> | <img src="docs/mode3-month.png" width="260"> | <img src="docs/mode4-split.png" width="400"> |
@@ -91,9 +95,10 @@ auto-switch on, the state follows the active window; without it, "Always on top"
 
 <p align="center"><img src="docs/settings-look.png" width="720" alt="Theme tab: widget window, ghost mode and the look of each state"></p>
 
-**Right-click quick settings.** Right-click on an empty spot of the widget, on any block or card, or on the mini badge
-handle → "Window & look": Always on top, Movable (pins the position; clicks and right-click keep working), Click-through,
-auto-switch, Ghost, and the size, colour, background and opacity of the current state, plus "Hide here".
+**Right-click quick settings.** Right-click the widget, any card or the mini badge: layout, card view and scale,
+Always on top (for the whole widget or for each separate card), Lock position, Click-through, Drag only by the handle,
+Ghost (off / dim while the cursor is away / dim under the cursor, and how dim), Pomodoro, Do not disturb,
+Calendar and settings, and Reset. On the mini badge — "Mini badge in a column".
 
 **Settings.** The window opens on **Home** — quick setup with large tiles: layout (clocks on top and calendar below,
 side by side, cards, separate cards, mini badge), what to show, where to show and appearance, plus shortcuts to every tab.
