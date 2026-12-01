@@ -17,6 +17,7 @@ mod contexts;
 #[allow(dead_code)]
 mod fonts;
 mod hotkeys;
+mod menu;
 #[allow(dead_code)]
 mod i18n;
 mod i18n_en;
@@ -44,10 +45,10 @@ mod view;
 mod view_cal;
 mod view_cards;
 
-fn main() -> eframe::Result {
+fn main() {
     // Повторный запуск показывает уже работающий виджет.
     if !platform::claim_single_instance() {
-        return Ok(());
+        return;
     }
     // Причина аварийного завершения — в crash.log рядом с настройками (в сборке выпуска паника закрывает программу)
     std::panic::set_hook(Box::new(|info| {
@@ -85,5 +86,9 @@ fn main() -> eframe::Result {
         viewport = viewport.with_position([x, y]);
     }
     let options = eframe::NativeOptions { viewport, renderer: eframe::Renderer::Glow, ..Default::default() };
-    eframe::run_native("World Clock Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden, settings_tab)))))
+    let result = eframe::run_native("World Clock Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden, settings_tab)))));
+    // «Выход» из трея завершает программу сам, с кодом 0. Сюда доходим, только если цикл окон закончился по
+    // другой причине (закрылось главное окно) — код 3, при ошибке окна — 4: так внешний сторож завершений
+    // (exits.log) различает, кто закрыл программу.
+    std::process::exit(if result.is_ok() { 3 } else { 4 })
 }

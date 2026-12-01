@@ -184,7 +184,8 @@ impl Tray {
                 "through" => TrayAction::ClickThrough,
                 "autostart" => TrayAction::Autostart,
                 "quit" => TrayAction::Quit,
-                id if id.starts_with("m:") => TrayAction::Menu(id.to_string()),
+                // пункты меню правого клика (m:, v:, s:, r: — см. menu.rs)
+                id if crate::menu::is_menu_id(id) => TrayAction::Menu(id.to_string()),
                 _ => return,
             };
             let _ = tx_menu.lock().unwrap().send(a);

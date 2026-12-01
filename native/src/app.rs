@@ -117,6 +117,7 @@ pub struct App {
     /// Нажатие на свёрнутый бейдж: окно сразу начинает переноситься; если оно не сдвинулось — это был клик
     badge_press: Option<(crate::view_cards::Card, egui::Pos2, Instant)>,
     test_arranged: bool,
+    test_menu: bool,
     /// Внешние календари: общий с фоновым потоком список событий и канал команд
     pub cal: std::sync::Arc<std::sync::Mutex<crate::calsync::Shared>>,
     cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
@@ -185,6 +186,7 @@ impl App {
             card_place: Default::default(),
             badge_press: None,
             test_arranged: false,
+            test_menu: false,
             hotkeys: crate::hotkeys::Hotkeys::spawn(cc.egui_ctx.clone(), keys.clone()),
             hotkeys_saved: keys,
             update,
@@ -853,6 +855,17 @@ impl eframe::App for App {
             self.cfg.card_windows.clear();
         }
         self.eff = crate::contexts::effective(&self.cfg, self.state());
+        // Проверка меню правого клика без мыши: WCW_TEST_MENU_AFTER=<секунд> — открыть то же меню тем же вызовом,
+        // что и правая кнопка (у отдельных карточек — меню карточки часов); пункт выбирают клавиатурой
+        if !self.test_menu && std::env::var("WCW_TEST_MENU_AFTER").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
+            self.test_menu = true;
+            if self.free_mode() {
+                let h = platform::find_window("World Clock Widget · clocks");
+                platform::show_context_menu(h, &self.context_menu(Some(crate::view_cards::Card::Clocks)));
+            } else {
+                platform::show_context_menu(self.hwnd, &self.context_menu(None));
+            }
+        }
         self.handle_tray(ctx);
         // пока виджет скрыт, ui() не вызывается — а окно настроек живёт внутри него
         self.sync_root_visibility(ctx);
@@ -980,123 +993,41 @@ impl App {
         self.tasks_open = true;
         self.tasks_ui.focus();
     }
-    /// Меню правой кнопки по виджету: режим, уровень окна, закрепление, окна задач и настроек.
-    /// `card` — правый клик по окну отдельной карточки: тогда сверху меню «Вид карточки» именно для неё.
+    /// Меню правой кнопки: строит `menu::build` по настройкам и тому, что сейчас на экране.
+    /// `card` — правый клик по окну отдельной карточки: «Вид» и «Масштаб» — для неё.
     fn context_menu(&self, card: Option<crate::view_cards::Card>) -> Vec<MenuEntry> {
-        use crate::i18n::t;
-        let w = &self.cfg.window;
-        let mode = |id: &str, label: &str| MenuEntry::Check(format!("m:mode:{id}"), t(label), self.eff.view.mode == id);
         let up = self.update.lock().unwrap().clone();
-        let mut list = if up.newer { vec![MenuEntry::Item("m:update".into(), crate::i18n::tv("Доступна версия {v}", &[("v", &up.latest)])), MenuEntry::Sep] } else { vec![] };
-        use crate::card_menu::{card_title, scale_items, view_items, CARDS};
-        let vm = self.eff.view.mode.clone();
-        // Группы — как в настройках: раскладка → вид и масштаб → поведение окна → таймер и уведомления → окна → сброс
-        list.extend([
-            MenuEntry::Label(t("Раскладка")),
-            mode("month", "Часы + сетка месяца"),
-            mode("split", "Split View"),
-            mode("agenda", "Часы + повестка"),
-            mode("cards", "Карточки в ряд"),
-            mode("free", "Отдельные карточки"),
-            mode("pill", "Мини-бейдж"),
-            MenuEntry::Sep,
-        ]);
-        // «Вид» и «Масштаб»: у окна отдельной карточки — для неё, у виджета — подменю по каждой карточке
-        if vm != "pill" {
-            list.extend(match card {
-                Some(k) => vec![MenuEntry::Sub(t("Вид карточки"), view_items(&self.cfg, k, &vm)), MenuEntry::Sub(t("Масштаб карточки"), scale_items(&self.cfg, k))],
-                None => vec![
-                    MenuEntry::Sub(t("Вид карточек"), CARDS.into_iter().map(|k| MenuEntry::Sub(card_title(k), view_items(&self.cfg, k, &vm))).collect()),
-                    MenuEntry::Sub(t("Масштаб карточек"), CARDS.into_iter().map(|k| MenuEntry::Sub(card_title(k), scale_items(&self.cfg, k))).collect()),
-                ],
-            });
-            list.push(MenuEntry::Sep);
-        }
-        list.extend([
-            MenuEntry::Check("m:top".into(), t("Поверх всех окон"), w.level == "top"),
-            MenuEntry::Sub(t("Карточки поверх всех окон"), {
-                let c = &self.cfg;
-                vec![
-                    MenuEntry::Check("m:ontop:all".into(), t("Поверх всех окон"), c.all_cards_on_top()),
-                    MenuEntry::Sep,
-                    MenuEntry::Check("m:ontop:clocks".into(), t("Часы"), c.card_on_top("clocks")),
-                    MenuEntry::Check("m:ontop:calendar".into(), t("Календарь"), c.card_on_top("calendar")),
-                    MenuEntry::Check("m:ontop:pomodoro".into(), "Pomodoro".into(), c.card_on_top("pomodoro")),
-                    MenuEntry::Check("m:ontop:checklist".into(), t("Чек-лист"), c.card_on_top("checklist")),
-                ]
-            }),
-            MenuEntry::Check("m:lock".into(), t("Закрепить позицию"), w.locked),
-            MenuEntry::Check("m:through".into(), t("Клики сквозь виджет"), w.click_through),
-            MenuEntry::Check("m:handle".into(), t("Перетаскивать только за ручку"), self.cfg.window.drag_handle),
-            MenuEntry::Sep,
-            MenuEntry::Check("m:pomodoro".into(), "Pomodoro".into(), self.cfg.pomodoro.enabled),
-            MenuEntry::Sub(if self.dnd_on() { crate::i18n::tv("Не беспокоить — до {t}", &[("t", &self.dnd_label())]) } else { t("Не беспокоить") }, {
-                let mut v = vec![MenuEntry::Item("m:dnd:hour".into(), t("На 1 час")), MenuEntry::Item("m:dnd:day".into(), t("До конца дня"))];
-                if self.dnd_on() {
-                    v.push(MenuEntry::Item("m:dnd:off".into(), t("Выключить")));
-                }
-                v
-            }),
-            MenuEntry::Sep,
-            MenuEntry::Item("m:calendar".into(), t("Календарь и заметки…")),
-            MenuEntry::Item("m:settings".into(), t("Настройки…")),
-            MenuEntry::Sep,
-            MenuEntry::Sub(t("Сбросить"), crate::card_menu::reset_items(self.free_mode(), self.state() == crate::contexts::State::App)),
-        ]);
-        list
+        let st = crate::menu::MenuState {
+            mode: self.eff.view.mode.clone(),
+            state: self.state(),
+            dnd_until: self.dnd_on().then(|| self.dnd_label()),
+            update: up.newer.then(|| up.latest.clone()),
+        };
+        crate::menu::build(&self.cfg, card, &st)
     }
 
+    /// Пункт меню правой кнопки: настройки меняет `menu::apply`, окна и вопросы — здесь.
     fn menu_action(&mut self, id: &str) {
-        match id {
-            "m:top" => self.cfg.window.level = if self.cfg.window.level == "top" { "desktop".into() } else { "top".into() },
-            "m:lock" => self.cfg.window.locked = !self.cfg.window.locked,
-            "m:handle" => self.cfg.window.drag_handle = !self.cfg.window.drag_handle,
-            "r:arrange" => self.cfg.card_windows.clear(),
-            "r:cards" => {
-                crate::card_menu::reset_cards_look(&mut self.cfg);
-                self.expanded.clear();
-            }
-            "r:look" => {
-                let state = self.state();
-                let l = crate::contexts::look_mut(&mut self.cfg, state);
-                *l = config::Look { enabled: l.enabled, ..Default::default() };
-            }
-            "r:all" => {
-                use crate::i18n::t;
-                if platform::confirm(self.hwnd, &t("Сбросить все настройки?"), &t("Вид и поведение виджета вернутся к исходным. Города, календари, задачи, чек-лист и язык останутся.")) {
-                    self.cfg = self.cfg.reset_keeping_data();
-                    self.expanded.clear();
-                    self.pending_rescue = true;
+        use crate::menu::Effect;
+        let state = self.state();
+        for effect in crate::menu::apply(&mut self.cfg, id, state).unwrap_or_default() {
+            match effect {
+                Effect::CollapseBadges => self.expanded.clear(),
+                Effect::OpenCalendar => self.open_tasks(self.today),
+                Effect::OpenSettings => self.settings_open = true,
+                Effect::OpenUpdate => {
+                    let url = self.update.lock().unwrap().url.clone();
+                    platform::open_url(if url.is_empty() { crate::update::RELEASES } else { &url });
                 }
-            }
-            "m:through" => self.cfg.window.click_through = !self.cfg.window.click_through,
-            "m:pomodoro" => self.cfg.pomodoro.enabled = !self.cfg.pomodoro.enabled,
-            "m:dnd:hour" => self.set_dnd("hour"),
-            "m:dnd:day" => self.set_dnd("day"),
-            "m:dnd:off" => self.set_dnd("off"),
-            "m:calendar" => self.open_tasks(self.today),
-            "m:settings" => self.settings_open = true,
-            "m:update" => {
-                let url = self.update.lock().unwrap().url.clone();
-                platform::open_url(if url.is_empty() { crate::update::RELEASES } else { &url });
-            }
-            _ => {
-                if let Some(mode) = id.strip_prefix("m:mode:") {
-                    let state = self.state();
-                    crate::contexts::set_mode(&mut self.cfg, state, mode);
-                }
-                match id.strip_prefix("m:ontop:") {
-                    Some("all") => {
-                        let all = self.cfg.all_cards_on_top();
-                        self.cfg.set_all_cards_on_top(!all);
+                Effect::Dnd(kind) => self.set_dnd(kind),
+                Effect::ConfirmResetAll => {
+                    use crate::i18n::t;
+                    if platform::confirm(self.hwnd, &t("Сбросить все настройки?"), &t("Вид и поведение виджета вернутся к исходным. Города, календари, задачи, чек-лист и язык останутся.")) {
+                        self.cfg = self.cfg.reset_keeping_data();
+                        self.expanded.clear();
+                        self.pending_rescue = true;
                     }
-                    Some(key) => self.cfg.toggle_card_on_top(key),
-                    None => {}
                 }
-                if crate::card_menu::apply_view(&mut self.cfg, id) {
-                    self.expanded.clear();
-                }
-                crate::card_menu::apply_scale(&mut self.cfg, id);
             }
         }
     }

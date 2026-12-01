@@ -261,6 +261,7 @@ mod tests {
     fn every_interface_string_is_translated() {
         let sources = [
             ("settings.rs", include_str!("settings.rs")),
+            ("menu.rs", include_str!("menu.rs")),
             ("card_menu.rs", include_str!("card_menu.rs")),
             ("production.rs", include_str!("production.rs")),
             ("platform.rs", include_str!("platform.rs")),
