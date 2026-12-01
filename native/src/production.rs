@@ -1,0 +1,269 @@
+//! Производственный календарь. Какие дни нерабочие, перенесённые или сокращённые — берётся с isdayoff.ru
+//! (переносы утверждаются каждый год, «вшить» их нельзя). Ответ `/api/getdata?year=YYYY&cc=ru&pre=1` — строка из
+//! 365/366 цифр, по одной на день года: 0 — рабочий, 1 — нерабочий, 2 — сокращённый предпраздничный.
+//! Здесь хранятся только названия государственных праздников — они закреплены законом.
+use chrono::{Datelike, NaiveDate, Weekday};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DayKind {
+    Holiday,
+    /// Перенесённый выходной в будний день
+    DayOff,
+    /// Сокращённый день или памятная дата
+    Short,
+    /// Рабочая суббота или воскресенье
+    Workday,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayInfo {
+    pub kind: DayKind,
+    /// Русская строка — она же ключ перевода
+    pub name: &'static str,
+}
+
+pub type Special = BTreeMap<NaiveDate, DayInfo>;
+
+pub const COUNTRIES: [(&str, &str); 4] = [("ru", "Россия"), ("by", "Беларусь"), ("kz", "Казахстан"), ("uz", "Узбекистан")];
+
+/// Фиксированные праздники страны: (месяц, день, название).
+fn holidays(country: &str) -> &'static [(u32, u32, &'static str)] {
+    match country {
+        "by" => &[(1, 1, "Новый год"), (1, 2, "Новый год"), (1, 7, "Рождество Христово"), (3, 8, "Международный женский день"), (5, 1, "Праздник труда"), (5, 9, "День Победы"), (7, 3, "День Независимости"), (11, 7, "День Октябрьской революции"), (12, 25, "Рождество Христово (католическое)")],
+        "kz" => &[
+            (1, 1, "Новый год"),
+            (1, 2, "Новый год"),
+            (1, 7, "Рождество Христово"),
+            (3, 8, "Международный женский день"),
+            (3, 21, "Наурыз мейрамы"),
+            (3, 22, "Наурыз мейрамы"),
+            (3, 23, "Наурыз мейрамы"),
+            (5, 1, "Праздник единства народа Казахстана"),
+            (5, 7, "День защитника Отечества"),
+            (5, 9, "День Победы"),
+            (7, 6, "День столицы"),
+            (8, 30, "День Конституции"),
+            (10, 25, "День Республики"),
+            (12, 16, "День Независимости"),
+        ],
+        "uz" => &[(1, 1, "Новый год"), (3, 8, "Международный женский день"), (3, 21, "Навруз"), (5, 9, "День памяти и почестей"), (9, 1, "День независимости"), (10, 1, "День учителей и наставников"), (12, 8, "День Конституции")],
+        _ => &[
+            (1, 1, "Новогодние каникулы"),
+            (1, 2, "Новогодние каникулы"),
+            (1, 3, "Новогодние каникулы"),
+            (1, 4, "Новогодние каникулы"),
+            (1, 5, "Новогодние каникулы"),
+            (1, 6, "Новогодние каникулы"),
+            (1, 7, "Рождество Христово"),
+            (1, 8, "Новогодние каникулы"),
+            (2, 23, "День защитника Отечества"),
+            (3, 8, "Международный женский день"),
+            (5, 1, "Праздник Весны и Труда"),
+            (5, 9, "День Победы"),
+            (6, 12, "День России"),
+            (11, 4, "День народного единства"),
+        ],
+    }
+}
+
+fn days_in_year(year: i32) -> usize {
+    if NaiveDate::from_ymd_opt(year, 2, 29).is_some() {
+        366
+    } else {
+        365
+    }
+}
+
+/// Ответ сервиса годится: только цифры, по одной на каждый день года.
+pub fn valid_codes(body: &str, year: i32) -> bool {
+    body.len() == days_in_year(year) && body.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Особые дни года. `codes` — ответ isdayoff; без него — только фиксированные праздники, без переносов.
+pub fn classify_year(year: i32, country: &str, codes: Option<&str>, show_shortened: bool) -> Special {
+    let names = holidays(country);
+    let codes = codes.filter(|c| valid_codes(c, year)).map(str::as_bytes);
+    let mut out = Special::new();
+    let Some(first) = NaiveDate::from_ymd_opt(year, 1, 1) else { return out };
+    for (i, d) in first.iter_days().take(days_in_year(year)).enumerate() {
+        let weekend = matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
+        let name = names.iter().find(|(m, day, _)| *m == d.month() && *day == d.day()).map(|x| x.2);
+        let code = match codes {
+            Some(c) => c[i],
+            None if name.is_some() || weekend => b'1',
+            None => b'0',
+        };
+        let info = match code {
+            b'1' => match name {
+                Some(name) => Some(DayInfo { kind: DayKind::Holiday, name }),
+                None if !weekend => Some(DayInfo { kind: DayKind::DayOff, name: "Перенесённый выходной" }),
+                None => None,
+            },
+            b'2' => show_shortened.then_some(DayInfo { kind: DayKind::Short, name: "Сокращённый рабочий день" }),
+            b'0' if weekend => Some(DayInfo { kind: DayKind::Workday, name: "Рабочий день (перенос)" }),
+            // праздник, который в этой стране не выходной (памятная дата)
+            _ => name.filter(|_| codes.is_some()).map(|name| DayInfo { kind: DayKind::Short, name }),
+        };
+        if let Some(info) = info {
+            out.insert(d, info);
+        }
+    }
+    out
+}
+
+/// Ответы сервиса по ключу «страна-год» и время загрузки (секунды Unix).
+#[derive(Default)]
+pub struct Shared {
+    pub codes: HashMap<String, (String, i64)>,
+    pub version: u64,
+    pub error: String,
+}
+
+const WEEK: i64 = 7 * 86_400;
+
+fn cache_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("production-cache.json")
+}
+
+fn load_cache() -> HashMap<String, (String, i64)> {
+    let Ok(text) = std::fs::read_to_string(cache_path()) else { return HashMap::new() };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text) else { return HashMap::new() };
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let codes = v.get("codes")?.as_str()?.to_string();
+            let year: i32 = k.rsplit('-').next()?.parse().ok()?;
+            valid_codes(&codes, year).then(|| (k, (codes, v.get("fetchedAt").and_then(|t| t.as_i64()).unwrap_or(0))))
+        })
+        .collect()
+}
+
+fn save_cache(codes: &HashMap<String, (String, i64)>) {
+    let map: serde_json::Map<String, serde_json::Value> = codes.iter().map(|(k, (c, t))| (k.clone(), serde_json::json!({ "codes": c, "fetchedAt": t }))).collect();
+    let _ = std::fs::write(cache_path(), serde_json::Value::Object(map).to_string());
+}
+
+/// Фоновый поток: загружает текущий и следующий год выбранной страны, раз в неделю обновляет.
+/// В канал приходит код страны (пустая строка — календарь выключен).
+pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String) -> Sender<String> {
+    let (tx, rx) = channel::<String>();
+    {
+        let mut s = shared.lock().unwrap();
+        s.codes = load_cache();
+        s.version += 1;
+    }
+    std::thread::spawn(move || {
+        let mut wait = Duration::from_secs(5);
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(c) => country = c,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            wait = Duration::from_secs(6 * 3600);
+            if country.is_empty() {
+                continue;
+            }
+            let now = chrono::Utc::now();
+            let mut changed = false;
+            let mut error = String::new();
+            for year in [now.year(), now.year() + 1] {
+                let key = format!("{country}-{year}");
+                let fresh = shared.lock().unwrap().codes.get(&key).is_some_and(|(_, at)| now.timestamp() - at < WEEK);
+                if fresh {
+                    continue;
+                }
+                match crate::calsync::fetch(&format!("https://isdayoff.ru/api/getdata?year={year}&cc={country}&pre=1")) {
+                    Ok(body) if valid_codes(body.trim(), year) => {
+                        shared.lock().unwrap().codes.insert(key, (body.trim().to_string(), now.timestamp()));
+                        changed = true;
+                    }
+                    // следующий год сервис может ещё не знать — это не ошибка
+                    Ok(_) if year > now.year() => {}
+                    Ok(_) => error = "неожиданный ответ сервиса".into(),
+                    Err(e) => error = e,
+                }
+            }
+            let mut s = shared.lock().unwrap();
+            if changed {
+                save_cache(&s.codes);
+            }
+            if changed || s.error != error {
+                s.error = error;
+                s.version += 1;
+                drop(s);
+                ctx.request_repaint();
+            }
+        }
+    });
+    tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    /// Коды года: обычные выходные и праздники, затем правки отдельных дней.
+    fn codes(year: i32, country: &str, patch: &[(u32, u32, u8)]) -> String {
+        let plain = classify_year(year, country, None, true);
+        let mut out: Vec<u8> = d(year, 1, 1)
+            .iter_days()
+            .take(days_in_year(year))
+            .map(|day| if plain.get(&day).is_some_and(|i| i.kind == DayKind::Holiday) || matches!(day.weekday(), Weekday::Sat | Weekday::Sun) { b'1' } else { b'0' })
+            .collect();
+        for (m, day, code) in patch {
+            out[d(year, *m, *day).ordinal0() as usize] = *code;
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn answer_must_cover_every_day_with_digits() {
+        assert!(valid_codes(&"0".repeat(365), 2026));
+        assert!(!valid_codes(&"0".repeat(366), 2026));
+        assert!(valid_codes(&"1".repeat(366), 2028), "високосный год");
+        assert!(!valid_codes(&format!("{}x", "0".repeat(364)), 2026));
+        assert!(!valid_codes("", 2026));
+        assert!(!valid_codes("<html>error</html>", 2026));
+    }
+
+    #[test]
+    fn without_the_service_only_fixed_holidays() {
+        let y = classify_year(2026, "ru", None, true);
+        assert_eq!(y.get(&d(2026, 1, 7)).map(|i| (i.kind, i.name)), Some((DayKind::Holiday, "Рождество Христово")));
+        assert_eq!(y.get(&d(2026, 5, 9)).map(|i| i.kind), Some(DayKind::Holiday));
+        assert_eq!(y.get(&d(2026, 11, 30)), None, "обычный понедельник");
+        assert_eq!(y.get(&d(2026, 11, 28)), None, "обычная суббота особым днём не считается");
+        assert_eq!(y.len(), 14);
+        assert_eq!(classify_year(2026, "by", None, true).get(&d(2026, 7, 3)).map(|i| i.name), Some("День Независимости"));
+    }
+
+    #[test]
+    fn transfers_short_days_and_working_weekends() {
+        // 31 декабря — перенесённый выходной (четверг), 30 апреля — сокращённый, суббота 14 февраля — рабочая
+        let c = codes(2026, "ru", &[(12, 31, b'1'), (4, 30, b'2'), (2, 14, b'0')]);
+        let y = classify_year(2026, "ru", Some(&c), true);
+        assert_eq!(y.get(&d(2026, 12, 31)).map(|i| (i.kind, i.name)), Some((DayKind::DayOff, "Перенесённый выходной")));
+        assert_eq!(y.get(&d(2026, 4, 30)).map(|i| i.kind), Some(DayKind::Short));
+        assert_eq!(y.get(&d(2026, 2, 14)).map(|i| (i.kind, i.name)), Some((DayKind::Workday, "Рабочий день (перенос)")));
+        assert_eq!(y.get(&d(2026, 6, 12)).map(|i| i.kind), Some(DayKind::Holiday));
+        // сокращённые дни можно не показывать
+        assert_eq!(classify_year(2026, "ru", Some(&c), false).get(&d(2026, 4, 30)), None);
+        // праздник, который по данным сервиса рабочий, — памятная дата
+        let c = codes(2026, "ru", &[(11, 4, b'0')]);
+        assert_eq!(classify_year(2026, "ru", Some(&c), true).get(&d(2026, 11, 4)).map(|i| (i.kind, i.name)), Some((DayKind::Short, "День народного единства")));
+    }
+
+    #[test]
+    fn broken_answer_falls_back_to_fixed_holidays() {
+        let y = classify_year(2026, "ru", Some("мусор"), true);
+        assert_eq!(y, classify_year(2026, "ru", None, true));
+    }
+}

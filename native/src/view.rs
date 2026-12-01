@@ -1,0 +1,956 @@
+//! Отрисовка виджета: из настроек и текущего времени строит «сцену» — набор фигур epaint с координатами от (0,0)
+//! и размер. Сцену рисует окно виджета (а позже — и предпросмотр в настройках).
+//! Блоки: часы (этот файл) и календарь (`view_cal.rs`); раскладка — по `view.mode` и `view.blocks`.
+use crate::cities::{display_name, local_display_name};
+use crate::config::{AppConfig, FontSpec};
+use crate::fonts::{icons, weight_family};
+use crate::theme::{alpha, M3};
+use crate::timecore as tc;
+use crate::agenda::Snapshot;
+use crate::view_cal::{self, CalInput};
+use crate::view_cards::{self, Card};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use egui::epaint::RectShape;
+use egui::{pos2, vec2, Color32, FontId, Galley, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+use std::sync::Arc;
+
+pub struct Input<'a> {
+    pub cfg: &'a AppConfig,
+    pub m3: &'a M3,
+    pub now: DateTime<Utc>,
+    /// Местное время — для повестки и календаря
+    pub local_now: NaiveDateTime,
+    pub en: bool,
+    pub snap: &'a Snapshot,
+    /// Выбранный день и месяц, который показывает сетка
+    pub selected: NaiveDate,
+    pub month: (i32, u32),
+    /// Таймер Pomodoro и время в мс для него
+    pub pomo: &'a crate::pomodoro::State,
+    pub now_ms: i64,
+    /// Бейджи, раскрытые в карточку
+    pub expanded: &'a std::collections::HashSet<Card>,
+}
+
+/// Что делает клик по области виджета.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    SelectDay(NaiveDate),
+    PrevMonth,
+    NextMonth,
+    ThisMonth,
+    /// Отметить задачу выполненной / вернуть (у повтора — экземпляр дня `day`)
+    ToggleDone { base: NaiveDate, id: String, day: NaiveDate },
+    /// Открыть окно задач на этом дне
+    OpenTasks(NaiveDate),
+    Pomodoro(crate::pomodoro::Cmd),
+    /// Отметить пункт чек-листа
+    ToggleCheck(String),
+    /// Pomodoro: фокус на задаче из повестки (та же задача — пауза / продолжить)
+    FocusTask(String),
+    ExpandBadge(Card),
+    CollapseBadge(Card),
+}
+
+/// Часть сцены, построенная от (0,0).
+pub struct Block {
+    pub shapes: Vec<Shape>,
+    pub size: Vec2,
+    pub hits: Vec<(Rect, Action)>,
+}
+
+impl Block {
+    /// Блок не уже `w` (содержимое остаётся слева).
+    pub fn widen(mut self, w: f32) -> Self {
+        self.size.x = self.size.x.max(w);
+        self
+    }
+
+    pub fn empty() -> Self {
+        Block { shapes: vec![], size: Vec2::ZERO, hits: vec![] }
+    }
+
+    /// Блок целиком в `k` раз крупнее (масштаб карточки).
+    pub fn scaled(mut self, k: f32) -> Self {
+        if (k - 1.0).abs() < 0.001 {
+            return self;
+        }
+        let tr = egui::emath::TSTransform::new(Vec2::ZERO, k);
+        for s in &mut self.shapes {
+            s.transform(tr);
+        }
+        for (r, _) in &mut self.hits {
+            *r = tr * *r;
+        }
+        self.size *= k;
+        self
+    }
+
+    /// Переносит блок в точку `offset` и добавляет его в общий список.
+    pub fn place(self, offset: Vec2, shapes: &mut Vec<Shape>, hits: &mut Vec<(Rect, Action)>) {
+        for mut s in self.shapes {
+            s.translate(offset);
+            shapes.push(s);
+        }
+        hits.extend(self.hits.into_iter().map(|(r, a)| (r.translate(offset), a)));
+    }
+}
+
+pub struct Scene {
+    pub shapes: Vec<Shape>,
+    pub size: Vec2,
+    /// Области кликов (кнопки, дни сетки, флажки задач)
+    pub hits: Vec<(Rect, Action)>,
+}
+
+/// Часы, которые показывает виджет: основные (если включены) и дополнительные города.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockModel {
+    pub time_zone: String,
+    pub name: String,
+    pub is_local: bool,
+}
+
+/// Основной пояс: свой из настроек или системный.
+pub fn main_zone(cfg: &AppConfig) -> String {
+    if cfg.local.time_zone.is_empty() {
+        tc::system_zone()
+    } else {
+        cfg.local.time_zone.clone()
+    }
+}
+
+pub fn clock_models(cfg: &AppConfig, en: bool) -> Vec<ClockModel> {
+    let main = main_zone(cfg);
+    let mut list = vec![];
+    if cfg.local.show {
+        let name = local_display_name(&main, !cfg.local.time_zone.is_empty(), &cfg.local.label, en);
+        list.push(ClockModel { time_zone: main, name, is_local: true });
+    }
+    for c in &cfg.clocks {
+        list.push(ClockModel { time_zone: c.time_zone.clone(), name: display_name(&c.time_zone, &c.label, en), is_local: false });
+    }
+    list
+}
+
+/// Центр нарисованных знаков строки (а не её «коробки» с запасом под выносные элементы букв): по нему цифры и
+/// значки ставятся точно в середину кружков и кнопок.
+pub fn ink_center(g: &Galley) -> Vec2 {
+    let b = g.mesh_bounds;
+    if b.is_finite() && b.width() > 0.0 && b.height() > 0.0 {
+        b.center().to_vec2()
+    } else {
+        g.size() / 2.0
+    }
+}
+
+/// Поля вокруг содержимого окна.
+const MARGIN: f32 = 10.0;
+/// Доля размера шрифта от базовой линии до низа строки — чтобы мелкие секунды стояли на одной линии с цифрами.
+const DESCENT: f32 = 0.22;
+
+struct Chip {
+    text: Arc<Galley>,
+    fg: Color32,
+    bg: Color32,
+    stroke: Color32,
+}
+
+/// Измеренная карточка часов: готовые строки текста и размеры.
+struct ClockCard {
+    main: bool,
+    icon: Option<(char, Color32)>,
+    name: Option<Arc<Galley>>,
+    chips: Vec<Chip>,
+    hm: Arc<Galley>,
+    seconds: Option<Arc<Galley>>,
+    period: Option<Arc<Galley>>,
+    date: Option<Arc<Galley>>,
+    font: FontSpec,
+    head_h: f32,
+    time_h: f32,
+    /// Ширина и высота содержимого без полей карточки
+    content: Vec2,
+}
+
+pub struct Ctx<'a> {
+    pub egui: &'a egui::Context,
+    pub cfg: &'a AppConfig,
+    pub m: &'a M3,
+    pub en: bool,
+    text_alpha: f32,
+    /// Рисуем в окне отдельной карточки: окно и есть карточка (см. `corner`)
+    pub card_window: bool,
+}
+
+/// Скругление углов, которое рисует сама Windows вместе с размытием (`theme.panelCorners`).
+pub fn window_corner(cfg: &AppConfig) -> f32 {
+    match cfg.theme.panel_corners.as_str() {
+        "square" => 0.0,
+        "small" => 4.0,
+        _ => 8.0,
+    }
+}
+
+impl Ctx<'_> {
+    /// Скругление подложки карточки. В окне отдельной карточки — не больше углов самого окна: размытие Windows
+    /// занимает всё окно, и скруглённая сильнее карточка оставляла бы по углам полупрозрачные «уголки» стекла.
+    pub fn corner(&self, r: f32) -> u8 {
+        let r = if self.card_window { r.min(window_corner(self.cfg)) } else { r };
+        r.round().clamp(0.0, 255.0) as u8
+    }
+
+    pub fn galley(&self, text: impl Into<String>, size: f32, weight: u32) -> Arc<Galley> {
+        let font = FontId::new(size, weight_family(weight));
+        let text = text.into();
+        // Время («21:23», «:27», «25:00»): цифрам даём одинаковую ширину, иначе с узкой единицей строка
+        // каждую секунду меняет длину и часы «скачут»
+        if text.contains(':') && text.chars().any(|ch| ch.is_ascii_digit()) {
+            return self.egui.fonts_mut(|f| {
+                let widths: Vec<f32> = ('0'..='9').map(|d| f.glyph_width(&font, d)).collect();
+                let cell = widths.iter().copied().fold(0.0, f32::max);
+                let mut job = egui::text::LayoutJob::default();
+                job.wrap.max_width = f32::INFINITY;
+                for ch in text.chars() {
+                    let extra = ch.to_digit(10).map_or(0.0, |d| cell - widths[d as usize]);
+                    job.append(ch.encode_utf8(&mut [0; 4]), 0.0, egui::TextFormat { font_id: font.clone(), color: Color32::WHITE, extra_letter_spacing: extra, ..Default::default() });
+                }
+                f.layout_job(job)
+            });
+        }
+        self.egui.fonts_mut(|f| f.layout_no_wrap(text, font, Color32::WHITE))
+    }
+
+    /// Значок из шрифта Segoe Fluent Icons / MDL2.
+    pub fn icon(&self, glyph: char, size: f32, _color: Color32) -> Arc<Galley> {
+        self.egui.fonts_mut(|f| f.layout_no_wrap(glyph.to_string(), FontId::new(size, icons()), Color32::WHITE))
+    }
+
+    pub fn col(&self, c: Color32) -> Color32 {
+        alpha(c, c.a() as f32 / 255.0 * self.text_alpha)
+    }
+
+    pub fn text(&self, out: &mut Vec<Shape>, pos: Pos2, g: &Arc<Galley>, color: Color32) {
+        out.push(Shape::galley_with_override_text_color(pos, g.clone(), self.col(color)));
+    }
+}
+
+const HEAD_GAP: f32 = 8.0;
+const LINE_GAP: f32 = 4.0;
+const CHIP_PAD: f32 = 8.0;
+const CHIP_GAP: f32 = 4.0;
+
+fn chip_h(label: f32) -> f32 {
+    (label * 1.7).round()
+}
+
+fn measure(c: &Ctx, model: &ClockModel, main: bool, now: DateTime<Utc>, base_zone: &str, en: bool) -> ClockCard {
+    let f = &c.cfg.format;
+    let m = c.m;
+    let label = c.cfg.fonts.label;
+    let font = if main { c.cfg.fonts.main } else { c.cfg.fonts.secondary };
+    let t = tc::format_time(now, &model.time_zone, f.hour12, f.show_seconds);
+    let bg = c.cfg.theme.bg_opacity / 100.0;
+
+    let icon = f.show_day_night.then(|| {
+        if tc::is_daytime(now, &model.time_zone) {
+            ('\u{E706}', Color32::from_rgb(0xFF, 0xB3, 0x00))
+        } else {
+            ('\u{E708}', if m.dark { m.tertiary } else { m.primary })
+        }
+    });
+    let name = f.show_city.then(|| c.galley(model.name.clone(), label.size, label.weight));
+    let mut chips = vec![];
+    if f.show_diff && !model.is_local {
+        let chip_font = (label.size - 1.0).max(10.0);
+        let diff = tc::offset_minutes(now, &model.time_zone) - tc::offset_minutes(now, base_zone);
+        let (fg, bgc, stroke) = if main { (m.on_primary_container, m.primary_container, m.primary) } else { (m.on_secondary_container, m.secondary_container, m.outline) };
+        chips.push(Chip { text: c.galley(tc::format_diff(diff, en), chip_font, 600), fg, bg: alpha(bgc, bg.max(0.35)), stroke: alpha(stroke, 0.35) });
+        // День — только когда он другой («Завтра» / «Вчера»): одинаковое «Сегодня» у всех поясов было шумом
+        let rel = tc::day_relation(now, &model.time_zone, base_zone);
+        if rel != 0 {
+            chips.push(Chip { text: c.galley(tc::day_relation_label(rel, en), chip_font, 600), fg: m.on_tertiary_container, bg: alpha(m.tertiary_container, bg.max(0.45)), stroke: alpha(m.tertiary, 0.4) });
+        }
+    }
+    let has_head = f.show_city || f.show_day_night || f.show_diff;
+    let head_h = if has_head { chip_h(label.size) } else { 0.0 };
+    let icon_w = if icon.is_some() { label.size + 4.0 } else { 0.0 };
+    let chips_w: f32 = chips.iter().map(|ch| ch.text.size().x + CHIP_PAD * 2.0).sum::<f32>() + CHIP_GAP * chips.len().saturating_sub(1) as f32;
+    let mut head_w = icon_w;
+    if let Some(n) = &name {
+        head_w += if head_w > 0.0 { HEAD_GAP } else { 0.0 } + n.size().x;
+    }
+    if chips_w > 0.0 {
+        head_w += if head_w > 0.0 { HEAD_GAP } else { 0.0 } + chips_w;
+    }
+
+    let hm = c.galley(t.hm.clone(), font.size, font.weight);
+    let seconds = t.seconds.as_ref().map(|s| c.galley(format!(":{s}"), font.size * 0.5, font.weight));
+    let period = t.period.map(|p| c.galley(p, font.size * 0.38, 500));
+    let time_w = hm.size().x + seconds.as_ref().map_or(0.0, |g| g.size().x + font.size * 0.06) + period.as_ref().map_or(0.0, |g| g.size().x + font.size * 0.3);
+    let time_h = (font.size * 1.05).round().max(hm.size().y * 0.9);
+    let date = f.show_date.then(|| c.galley(tc::format_date(now, &model.time_zone, en), label.size, 400));
+
+    let mut h = time_h;
+    if has_head {
+        h += head_h + LINE_GAP;
+    }
+    if let Some(d) = &date {
+        h += LINE_GAP + d.size().y;
+    }
+    let w = head_w.max(time_w).max(date.as_ref().map_or(0.0, |d| d.size().x));
+    ClockCard { main, icon, name, chips, hm, seconds, period, date, font, head_h, time_h, content: vec2(w.ceil(), h.ceil()) }
+}
+
+/// Рисует карточку в прямоугольнике `rect` (он уже включает поля).
+fn draw(c: &Ctx, card: &ClockCard, rect: Rect, out: &mut Vec<Shape>) {
+    let m = c.m;
+    let l = &c.cfg.layout;
+    let label = c.cfg.fonts.label;
+    let bg = c.cfg.theme.bg_opacity / 100.0;
+    let radius = c.corner(l.radius);
+    let (fg, muted, fill) = if card.main { (m.on_primary_container, m.on_primary_container, m.primary_container) } else { (m.on_surface, m.on_surface_variant, m.surface_container) };
+    // Подкраска стекла и светлая кромка — фон за окном размывает сама Windows
+    out.push(Shape::Rect(RectShape::new(rect, radius, alpha(fill, bg), Stroke::new(1.0, alpha(Color32::WHITE, if m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside)));
+
+    let pad = vec2(l.padding, (l.padding * 0.75).round());
+    let inner = Rect::from_min_max(rect.min + pad, rect.max - pad);
+    let mut y = inner.min.y;
+    if card.head_h > 0.0 {
+        let mut x = inner.min.x;
+        let mid = y + card.head_h / 2.0;
+        if let Some((ch, col)) = card.icon {
+            let g = c.egui.fonts_mut(|f| f.layout_no_wrap(ch.to_string(), FontId::new(label.size + 2.0, icons()), Color32::WHITE));
+            c.text(out, pos2(x, mid - g.size().y / 2.0), &g, col);
+            x += label.size + 4.0 + HEAD_GAP;
+        }
+        if let Some(n) = &card.name {
+            c.text(out, pos2(x, mid - n.size().y / 2.0), n, muted);
+        }
+        // плашки разницы времени прижаты к правому краю
+        let mut right = inner.max.x;
+        for chip in card.chips.iter().rev() {
+            let w = chip.text.size().x + CHIP_PAD * 2.0;
+            let r = Rect::from_min_size(pos2(right - w, y), vec2(w, card.head_h));
+            out.push(Shape::Rect(RectShape::new(r, 255, chip.bg, Stroke::new(1.0, chip.stroke), StrokeKind::Inside)));
+            c.text(out, pos2(r.min.x + CHIP_PAD, r.center().y - chip.text.size().y / 2.0), &chip.text, chip.fg);
+            right = r.min.x - CHIP_GAP;
+        }
+        y += card.head_h + LINE_GAP;
+    }
+    // время: мелкие секунды и AM/PM стоят на базовой линии цифр
+    let hm_h = card.hm.size().y;
+    let top = y + (card.time_h - hm_h) / 2.0;
+    c.text(out, pos2(inner.min.x, top), &card.hm, fg);
+    let mut x = inner.min.x + card.hm.size().x;
+    let baseline = |g: &Arc<Galley>, size: f32| top + (hm_h - g.size().y) - DESCENT * (card.font.size - size);
+    if let Some(s) = &card.seconds {
+        x += card.font.size * 0.06;
+        c.text(out, pos2(x, baseline(s, card.font.size * 0.5)), s, alpha(fg, 0.75));
+        x += s.size().x;
+    }
+    if let Some(p) = &card.period {
+        x += card.font.size * 0.3;
+        c.text(out, pos2(x, baseline(p, card.font.size * 0.38)), p, alpha(fg, 0.85));
+    }
+    y += card.time_h;
+    if let Some(d) = &card.date {
+        c.text(out, pos2(inner.min.x, y + LINE_GAP), d, muted);
+    }
+}
+
+/// Карточка-подложка вокруг блока (подкраска стекла и светлая кромка — как у карточек часов).
+pub fn panel(c: &Ctx, inner: Block, min_w: f32) -> Block {
+    let l = &c.cfg.layout;
+    let pad = vec2(l.padding, (l.padding * 0.75).round());
+    let size = vec2((inner.size.x + pad.x * 2.0).max(min_w), inner.size.y + pad.y * 2.0);
+    let radius = c.corner(l.radius);
+    let bg = c.cfg.theme.bg_opacity / 100.0;
+    let mut shapes = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), radius, alpha(c.m.surface_container, bg), Stroke::new(1.0, alpha(Color32::WHITE, if c.m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
+    let mut hits = vec![];
+    inner.place(pad, &mut shapes, &mut hits);
+    Block { shapes, size, hits }
+}
+
+/// Блок часов: карточки колонкой, в ряд или сеткой. `min_w` — ширина колонки, в которую блок вписывается.
+fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
+    let cfg = c.cfg;
+    let l = &cfg.layout;
+    let models = clock_models(cfg, c.en);
+    let base = main_zone(cfg);
+    let mut shapes = vec![];
+    if models.is_empty() {
+        let g = c.galley(crate::i18n::translate("Нет часов — добавьте города в настройках", c.en), 14.0, 400);
+        c.text(&mut shapes, pos2(8.0, 8.0), &g, c.m.on_surface);
+        return Block { size: g.size() + vec2(16.0, 16.0), shapes, hits: vec![] };
+    }
+    let cards: Vec<ClockCard> = models.iter().enumerate().map(|(i, m)| measure(c, m, l.emphasize_main && i == 0, now, &base, c.en)).collect();
+    let pad = vec2(l.padding, (l.padding * 0.75).round()) * 2.0;
+    let outer = |card: &ClockCard| card.content + pad;
+    let size;
+    match l.mode.as_str() {
+        "row" => {
+            // в ряд: у каждой карточки своя ширина, высота общая
+            let h = cards.iter().map(|k| outer(k).y).fold(0.0, f32::max);
+            let mut x = 0.0;
+            for card in &cards {
+                let w = outer(card).x;
+                draw(c, card, Rect::from_min_size(pos2(x, 0.0), vec2(w, h)), &mut shapes);
+                x += w + l.gap;
+            }
+            size = vec2(x - l.gap, h);
+        }
+        "grid" => {
+            // сетка: главные часы — на всю ширину, остальные по колонкам одинаковой ширины
+            let (head, rest): (Vec<&ClockCard>, Vec<&ClockCard>) = cards.iter().partition(|k| k.main);
+            let cols = (l.grid_columns as usize).clamp(1, rest.len().max(1));
+            let natural = rest.iter().map(|k| outer(k).x).fold(0.0, f32::max);
+            let grid_w = natural * cols as f32 + l.gap * (cols as f32 - 1.0);
+            let w = head.iter().map(|k| outer(k).x).fold(grid_w, f32::max).max(min_w);
+            let cell_w = (w - l.gap * (cols as f32 - 1.0)) / cols as f32;
+            let mut y = 0.0;
+            for card in head {
+                let h = outer(card).y;
+                draw(c, card, Rect::from_min_size(pos2(0.0, y), vec2(w, h)), &mut shapes);
+                y += h + l.gap;
+            }
+            for row in rest.chunks(cols) {
+                let h = row.iter().map(|k| outer(k).y).fold(0.0, f32::max);
+                for (i, card) in row.iter().enumerate() {
+                    draw(c, card, Rect::from_min_size(pos2(i as f32 * (cell_w + l.gap), y), vec2(cell_w, h)), &mut shapes);
+                }
+                y += h + l.gap;
+            }
+            size = vec2(w, y - l.gap);
+        }
+        _ => {
+            // колонкой: ширина общая — по самой широкой карточке
+            let w = cards.iter().map(|k| outer(k).x).fold(0.0, f32::max).max(min_w);
+            let mut y = 0.0;
+            for card in &cards {
+                let h = outer(card).y;
+                draw(c, card, Rect::from_min_size(pos2(0.0, y), vec2(w, h)), &mut shapes);
+                y += h + l.gap;
+            }
+            size = vec2(w, y - l.gap);
+        }
+    }
+    Block { shapes, size, hits: vec![] }
+}
+
+/// Карточка Pomodoro: кольцо прогресса с временем, фаза, кнопки «старт / пауза», «пропустить», «сброс».
+fn pomodoro_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
+    use crate::pomodoro::{format_clock, profile, Cmd, Phase};
+    let m = c.m;
+    let s = inp.pomo;
+    let f = c.cfg.fonts.label.size.max(10.0);
+    let prof = profile(&c.cfg.pomodoro.profile_id);
+    let idle = s.phase == Phase::Idle;
+    let color = if s.phase.is_break() { m.tertiary } else { m.primary };
+    let ring = (f * 5.6).round();
+    let center = pos2(ring / 2.0, ring / 2.0);
+    let rad = ring / 2.0 - 4.0;
+    let mut shapes = vec![Shape::circle_stroke(center, rad, Stroke::new(5.0, alpha(color, 0.22)))];
+    let progress = s.progress(inp.now_ms);
+    if progress > 0.0 {
+        // дуга от «12 часов» по часовой стрелке
+        let steps = (progress * 72.0).ceil().max(2.0) as usize;
+        let points: Vec<Pos2> = (0..=steps).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * progress * i as f32 / steps as f32;
+            pos2(center.x + rad * a.cos(), center.y + rad * a.sin())
+        }).collect();
+        shapes.push(Shape::line(points, Stroke::new(5.0, color)));
+    }
+    let shown = if idle { if prof.flow { 0 } else { prof.work as i64 * 60_000 } } else { s.display(inp.now_ms) };
+    let time = c.galley(format_clock(shown), (f * 1.5).round(), 600);
+    c.text(&mut shapes, center - ink_center(&time), &time, m.on_surface);
+
+    let x = ring + 14.0;
+    let label = c.galley(crate::i18n::translate(s.phase.label(), c.en).to_uppercase(), f - 2.0, 700);
+    c.text(&mut shapes, pos2(x, 6.0), &label, color);
+    let sub_text = if s.task.is_empty() { crate::i18n::translate(prof.name, c.en) } else { s.task.clone() };
+    let sub = c.galley(sub_text, f, 500);
+    c.text(&mut shapes, pos2(x, 8.0 + label.size().y), &sub, m.on_surface_variant);
+
+    // кнопки: старт / пауза, пропустить, сброс
+    let mut hits = vec![];
+    let by = ring - 34.0;
+    let buttons = [(if s.running { '\u{E769}' } else { '\u{E768}' }, Cmd::Toggle, true), ('\u{E893}', Cmd::Skip, !idle), ('\u{E72C}', Cmd::Reset, !idle)];
+    for (i, (glyph, cmd, enabled)) in buttons.into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(x + i as f32 * 40.0, by), vec2(34.0, 34.0));
+        let main = i == 0;
+        if main {
+            shapes.push(Shape::circle_filled(r.center(), 17.0, color));
+        }
+        let fg = if main { m.on_primary } else { alpha(m.on_surface_variant, if enabled { 1.0 } else { 0.35 }) };
+        let g = c.icon(glyph, f + 2.0, fg);
+        shapes.push(Shape::galley_with_override_text_color(r.center() - crate::view::ink_center(&g), g, fg));
+        if enabled {
+            hits.push((r, Action::Pomodoro(cmd)));
+        }
+    }
+    let width = (x + label.size().x.max(sub.size().x).max(120.0)).max(min_w - c.cfg.layout.padding * 2.0);
+    panel(c, Block { shapes, size: vec2(width, ring), hits }, min_w)
+}
+
+/// Простое кольцо Pomodoro (как в версии на Electron): кнопка старт/пауза в кольце, под ним время с «−» и «+»,
+/// ниже переключатель «Фокус / Перерыв».
+pub fn simple_pomodoro_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
+    use crate::pomodoro::{format_clock, profile, Cmd, Phase};
+    let m = c.m;
+    let s = inp.pomo;
+    let f = c.cfg.fonts.label.size.max(10.0);
+    let prof = profile(&c.cfg.pomodoro.profile_id);
+    let idle = s.phase == Phase::Idle;
+    let on_break = s.phase.is_break();
+    let color = if on_break { m.tertiary } else { m.primary };
+    let ring = (f * 8.5).round();
+    let time = c.galley(format_clock(if idle { prof.work as i64 * 60_000 } else { s.display(inp.now_ms) }), (f * 1.9).round(), 500);
+    let btn = (f * 2.2).round();
+    let time_w = time.size().x.max(f * 5.0);
+    let row_w = if prof.flow { time_w } else { time_w + (btn + 12.0) * 2.0 };
+    let segs = [(crate::i18n::translate("Фокус", c.en), Cmd::Focus, !on_break), (crate::i18n::translate("Перерыв", c.en), Cmd::Break, on_break)];
+    let seg_g: Vec<_> = segs.iter().map(|(t, _, _)| c.galley(t.clone(), f, 600)).collect();
+    let seg_h = (f * 2.0).round();
+    let seg_w: f32 = seg_g.iter().map(|g| g.size().x + 28.0).sum::<f32>() + 8.0;
+    let w = ring.max(row_w).max(seg_w).max(min_w - c.cfg.layout.padding * 2.0);
+    let mut shapes = vec![];
+    let mut hits = vec![];
+
+    // кольцо прогресса
+    let center = pos2(w / 2.0, ring / 2.0);
+    let rad = ring / 2.0 - 4.0;
+    let thick = (ring * 0.045).max(4.0);
+    shapes.push(Shape::circle_stroke(center, rad, Stroke::new(thick, alpha(color, 0.22))));
+    let progress = if idle { 0.0 } else { s.progress(inp.now_ms) };
+    if progress > 0.0 {
+        let steps = (progress * 96.0).ceil().max(2.0) as usize;
+        let points: Vec<Pos2> = (0..=steps)
+            .map(|i| {
+                let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * progress * i as f32 / steps as f32;
+                pos2(center.x + rad * a.cos(), center.y + rad * a.sin())
+            })
+            .collect();
+        shapes.push(Shape::line(points, Stroke::new(thick, color)));
+    }
+    // кнопка старт / пауза внутри кольца
+    let inner = ring * 0.28;
+    shapes.push(Shape::circle_filled(center, inner, alpha(color, if s.running { 0.18 } else { 0.9 })));
+    let fg = if s.running { color } else { m.on_primary };
+    let g = c.icon(if s.running { '\u{E769}' } else { '\u{E768}' }, (ring * 0.3).round(), fg);
+    shapes.push(Shape::galley_with_override_text_color(center - ink_center(&g), g, fg));
+    hits.push((Rect::from_center_size(center, vec2(inner * 2.0, inner * 2.0)), Action::Pomodoro(Cmd::Toggle)));
+
+    // время с «−» и «+»
+    let mut y = ring + 10.0;
+    let row_h = btn.max(time.size().y);
+    let tx = (w - time_w) / 2.0;
+    c.text(&mut shapes, pos2(tx + (time_w - time.size().x) / 2.0, y + (row_h - time.size().y) / 2.0), &time, m.on_surface);
+    if !prof.flow {
+        for (glyph, cmd, x) in [('\u{E738}', Cmd::Minus, tx - 12.0 - btn), ('\u{E710}', Cmd::Plus, tx + time_w + 12.0)] {
+            let r = Rect::from_min_size(pos2(x, y + (row_h - btn) / 2.0), vec2(btn, btn));
+            let g = c.icon(glyph, f + 4.0, m.on_surface);
+            shapes.push(Shape::galley_with_override_text_color(r.center() - ink_center(&g), g, c.col(m.on_surface)));
+            hits.push((r, Action::Pomodoro(cmd)));
+        }
+    }
+    y += row_h + 10.0;
+
+    // «Фокус / Перерыв»
+    let sx = (w - seg_w) / 2.0;
+    shapes.push(Shape::Rect(RectShape::new(Rect::from_min_size(pos2(sx, y), vec2(seg_w, seg_h + 8.0)), 255, Color32::TRANSPARENT, Stroke::new(1.0, alpha(m.outline, 0.6)), StrokeKind::Inside)));
+    let mut x = sx + 4.0;
+    for ((_, cmd, active), g) in segs.into_iter().zip(seg_g) {
+        let r = Rect::from_min_size(pos2(x, y + 4.0), vec2(g.size().x + 28.0, seg_h));
+        if active {
+            shapes.push(Shape::Rect(RectShape::filled(r, 255, m.primary_container)));
+        }
+        let col = if active { m.on_primary_container } else { m.on_surface };
+        c.text(&mut shapes, r.center() - g.size() / 2.0, &g, col);
+        hits.push((r, Action::Pomodoro(cmd)));
+        x += r.width();
+    }
+    y += seg_h + 8.0;
+    panel(c, Block { shapes, size: vec2(w, y), hits }, min_w)
+}
+
+/// Колонка блоков одинаковой ширины: каждый строится под ширину самого широкого.
+fn column(builders: &[&dyn Fn(f32) -> Block], gap: f32) -> Block {
+    let w = builders.iter().map(|b| b(0.0).size.x).fold(0.0, f32::max);
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    let mut y = 0.0;
+    for b in builders {
+        let block = b(w);
+        let h = block.size.y;
+        block.place(vec2(0.0, y), &mut shapes, &mut hits);
+        y += h + gap;
+    }
+    Block { shapes, size: vec2(w, (y - gap).max(0.0)), hits }
+}
+
+/// Пояса мини-бейджа: рабочая зона или все из списка; «local» — основной пояс.
+pub fn compact_zones(cfg: &AppConfig, en: bool) -> Vec<ClockModel> {
+    let cm = &cfg.compact;
+    let main = main_zone(cfg);
+    cm.zones
+        .iter()
+        .filter(|z| cm.display == "all" || z.id == cm.active_id)
+        .map(|z| {
+            let is_local = z.time_zone == "local";
+            let tz = if is_local { main.clone() } else { z.time_zone.clone() };
+            ClockModel { name: display_name(&tz, &z.label, en), time_zone: tz, is_local }
+        })
+        .collect()
+}
+
+/// Мини-бейдж: капсула в одну строку — время, дата, неделя, число дел и ближайшее событие.
+fn pill_block(c: &Ctx, inp: &Input) -> Block {
+    let cfg = c.cfg;
+    let cm = &cfg.compact;
+    let m = c.m;
+    let f = cm.font_size;
+    let small = (f * 0.72).max(10.0);
+    let today = inp.local_now.date();
+    let local = cfg.calendar.local_enabled;
+    // части капсулы: (текст, размер, толщина, цвет)
+    let mut parts: Vec<(String, f32, u32, Color32)> = vec![];
+    let zones = compact_zones(cfg, c.en);
+    let many = zones.len() > 1;
+    for z in &zones {
+        if many || !z.is_local {
+            parts.push((z.name.clone(), small, 500, m.on_surface_variant));
+        }
+        let t = tc::format_time(inp.now, &z.time_zone, cfg.format.hour12, cm.show_seconds);
+        let mut text = t.hm;
+        if let Some(s) = t.seconds {
+            text.push_str(&format!(":{s}"));
+        }
+        if let Some(p) = t.period {
+            text.push_str(&format!(" {p}"));
+        }
+        parts.push((text, f, 600, m.on_surface));
+    }
+    if cm.show_date {
+        parts.push((crate::calendar::short_date(today, c.en), small, 500, m.on_surface_variant));
+    }
+    if cm.show_week {
+        parts.push((crate::i18n::fill(crate::i18n::translate("нед. {n}", c.en), &[("n", &crate::calendar::iso_week(today).to_string())]), small, 500, m.on_surface_variant));
+    }
+    if cm.show_tasks {
+        let open = crate::agenda::items_for_day(inp.snap, local, false, today).iter().filter(|i| !i.done).count();
+        if open > 0 {
+            parts.push((crate::i18n::fill(crate::i18n::translate("дел: {n}", c.en), &[("n", &open.to_string())]), small, 500, m.on_surface_variant));
+        }
+    }
+    if cfg.pomodoro.enabled && inp.pomo.phase != crate::pomodoro::Phase::Idle {
+        let color = if inp.pomo.phase.is_break() { m.tertiary } else { m.primary };
+        parts.push((format!("{} {}", crate::i18n::translate(inp.pomo.phase.label(), c.en), crate::pomodoro::format_clock(inp.pomo.display(inp.now_ms))), small, 600, color));
+    }
+    if cm.show_next_event {
+        if let Some(ev) = crate::agenda::next_event(inp.snap, local, inp.local_now) {
+            let title: String = ev.title.chars().take(28).collect();
+            parts.push((format!("{title} {}", crate::agenda::countdown(&ev, inp.local_now, cfg.format.hour12, c.en)), small, 600, m.primary));
+        }
+    }
+    let galleys: Vec<_> = parts.iter().map(|(t, size, w, col)| (c.galley(t.clone(), *size, *w), *col)).collect();
+    let h = galleys.iter().map(|(g, _)| g.size().y).fold(0.0, f32::max);
+    let gap = (f * 0.7).round();
+    let mut shapes = vec![];
+    let mut x = 0.0;
+    for (i, (g, col)) in galleys.iter().enumerate() {
+        if i > 0 {
+            // точка-разделитель между частями
+            shapes.push(Shape::circle_filled(pos2(x + gap / 2.0, h / 2.0), 1.5, c.col(alpha(m.outline, 0.8))));
+            x += gap;
+        }
+        c.text(&mut shapes, pos2(x, (h - g.size().y) / 2.0), g, *col);
+        x += g.size().x;
+    }
+    let pad = vec2((f * 0.9).round(), (f * 0.35).round());
+    let size = vec2(x, h) + pad * 2.0;
+    let bg = (cfg.theme.bg_opacity / 100.0).max(0.35);
+    let mut out = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), 255, alpha(m.surface_container_high, bg), Stroke::new(1.0, alpha(Color32::WHITE, if m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
+    for mut s in shapes {
+        s.translate(pad);
+        out.push(s);
+    }
+    // клик по капсуле открывает окно задач на сегодня
+    Block { shapes: out, size, hits: vec![] }
+}
+
+/// Сетка месяца и под ней короткий список дел выбранного дня — одной карточкой.
+fn grid_with_day_block(c: &Ctx, ci: &CalInput, w: f32) -> Block {
+    let grid = view_cal::month_grid(c, ci);
+    if !c.cfg.calendar.show_day_list {
+        return panel(c, grid, w);
+    }
+    let list = view_cal::selected_day_list(c, ci, grid.size.x);
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    let (gw, gh, lh) = (grid.size.x, grid.size.y, list.size.y);
+    grid.place(Vec2::ZERO, &mut shapes, &mut hits);
+    list.place(vec2(0.0, gh + 6.0), &mut shapes, &mut hits);
+    panel(c, Block { shapes, size: vec2(gw, gh + 6.0 + lh), hits }, w)
+}
+
+/// Поля окна отдельной карточки: их нет — окно и есть карточка. Любое поле Windows залила бы размытием,
+/// и вокруг карточки была бы видна полупрозрачная стеклянная рамка.
+const CARD_MARGIN: f32 = 0.0;
+
+/// Сцена одной карточки для режима «Отдельные карточки»: каждая карточка — своё окно со своим стеклом.
+pub fn build_card(egui: &egui::Context, inp: &Input, kind: Card) -> Scene {
+    let cfg = inp.cfg;
+    let c = Ctx { egui, cfg, m: inp.m3, en: inp.en, text_alpha: cfg.theme.text_opacity / 100.0, card_window: true };
+    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, pomo: inp.pomo };
+    let cal_w = (cfg.fonts.label.size.max(10.0) * 22.0).max(260.0);
+    let full = || match kind {
+        Card::Clocks if cfg.view.free_clocks == "list" => view_cards::clocks_list_block(&c, inp, 0.0),
+        Card::Clocks => clocks_block(&c, inp.now, 0.0),
+        Card::Pomodoro if cfg.view.free_pomodoro == "simple" => simple_pomodoro_block(&c, inp, 0.0),
+        Card::Calendar if cfg.view.mode_calendar_agenda() => panel(&c, view_cal::agenda_list(&c, &ci, cal_w), 0.0),
+        Card::Calendar => grid_with_day_block(&c, &ci, 0.0),
+        Card::Pomodoro => pomodoro_block(&c, inp, 0.0),
+        Card::Checklist => view_cards::checklist_block(&c, 0.0),
+    };
+    let block = if !view_cards::badge_state(cfg, kind).0 {
+        full()
+    } else if inp.expanded.contains(&kind) {
+        view_cards::with_collapse(&c, full(), kind)
+    } else {
+        view_cards::badge(&c, inp, kind)
+    };
+    let block = block.scaled(cfg.card_scale.get(kind.key()) / 100.0);
+    let size = block.size;
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    // Несколько часов в одном окне: промежутки между их карточками закрываем подложкой, иначе в них
+    // просвечивало бы стекло окна полупрозрачными полосами
+    let collapsed = view_cards::badge_state(cfg, kind).0 && !inp.expanded.contains(&kind);
+    if kind == Card::Clocks && !collapsed && cfg.view.free_clocks != "list" && clock_models(cfg, inp.en).len() > 1 {
+        let bg = cfg.theme.bg_opacity / 100.0;
+        shapes.push(Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), c.corner(cfg.layout.radius), alpha(inp.m3.surface_container, bg), Stroke::NONE, StrokeKind::Inside)));
+    }
+    block.place(vec2(CARD_MARGIN, CARD_MARGIN), &mut shapes, &mut hits);
+    Scene { shapes, size: (size + vec2(CARD_MARGIN, CARD_MARGIN) * 2.0).ceil(), hits }
+}
+
+/// Ручка для перетаскивания отдельной карточки: полоса по центру сверху, внутри карточки (решение пользователя
+/// 01.12: снаружи под окном карточки была бы полоса системного стекла). Область — верхние 10 px карточки.
+pub fn card_handle(size: Vec2) -> Rect {
+    let w = 64.0f32.min(size.x);
+    Rect::from_min_size(pos2((size.x - w) / 2.0, 0.0), vec2(w, 12.0f32.min(size.y)))
+}
+
+/// Ручка общей подложки: снаружи карточек — в нижнем поле виджета (MARGIN), под ними.
+pub fn widget_handle(size: Vec2) -> Rect {
+    let w = 64.0f32.min(size.x);
+    Rect::from_min_size(pos2((size.x - w) / 2.0, size.y - MARGIN), vec2(w, MARGIN))
+}
+
+/// Полоска ручки отдельной карточки: 36×5, скругление 3, в 4 px от верхней границы (содержимое карточки не
+/// сдвигается: полоска стоит в её верхнем поле).
+pub fn handle_bar(area: Rect) -> Rect {
+    let w = 36.0f32.min(area.width());
+    Rect::from_min_size(pos2(area.center().x - w / 2.0, area.min.y + 4.0), vec2(w, 5.0))
+}
+
+/// Карточки, которые показывает режим «Отдельные карточки», по порядку.
+pub fn free_cards(cfg: &AppConfig) -> Vec<Card> {
+    let v = &cfg.view;
+    [(Card::Clocks, v.show_clocks), (Card::Calendar, v.show_calendar), (Card::Pomodoro, cfg.pomodoro.enabled), (Card::Checklist, v.show_checklist)].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect()
+}
+
+pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
+    let cfg = inp.cfg;
+    let c = Ctx { egui, cfg, m: inp.m3, en: inp.en, text_alpha: cfg.theme.text_opacity / 100.0, card_window: false };
+    let l = &cfg.layout;
+    let v = &cfg.view;
+    if v.mode == "pill" {
+        let b = pill_block(&c, inp);
+        let size = b.size;
+        let mut shapes = vec![];
+        let mut hits = vec![];
+        b.place(Vec2::ZERO, &mut shapes, &mut hits);
+        return Scene { shapes, size: size.ceil(), hits };
+    }
+    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, pomo: inp.pomo };
+    let cal_w = (cfg.fonts.label.size.max(10.0) * 22.0).max(260.0);
+
+    // Блок или его бейдж: вид «Бейдж» включается у каждой карточки отдельно и работает во всех раскладках.
+    // Раскрытый бейдж — обычная карточка с кружком «свернуть» в углу.
+    // Масштаб карточки: блок строится под ширину w / k и увеличивается целиком
+    let slot = |kind: Card, w: f32, full: &dyn Fn(f32) -> Block| -> Block {
+        let k = cfg.card_scale.get(kind.key()) / 100.0;
+        let block = if !view_cards::badge_state(cfg, kind).0 {
+            full(w / k)
+        } else if inp.expanded.contains(&kind) {
+            view_cards::with_collapse(&c, full(w / k), kind)
+        } else {
+            view_cards::badge(&c, inp, kind)
+        };
+        block.scaled(k)
+    };
+    // вид карточки действует во всех раскладках: часы крупными карточками или списком, Pomodoro полный или кольцом
+    let clocks_full = |w: f32| if cfg.view.free_clocks == "list" { view_cards::clocks_list_block(&c, inp, w) } else { clocks_block(&c, inp.now, w) };
+    let clocks = |w: f32| slot(Card::Clocks, w, &clocks_full);
+    let grid_only_full = |w: f32| panel(&c, view_cal::month_grid(&c, &ci), w);
+    let grid_with_day_full = |w: f32| grid_with_day_block(&c, &ci, w);
+    let agenda_full = |w: f32| panel(&c, view_cal::agenda_list(&c, &ci, cal_w), w);
+    let day_full = |w: f32| panel(&c, view_cal::day_panel(&c, &ci, cal_w), w);
+    // Split View с календарём-бейджем: раскрытый бейдж — сетка и дела дня друг под другом
+    let split_cal_full = |w: f32| column(&[&grid_only_full, &day_full], l.gap).widen(w);
+    let grid_only = |w: f32| slot(Card::Calendar, w, &grid_only_full);
+    let grid_with_day = |w: f32| slot(Card::Calendar, w, &grid_with_day_full);
+    let agenda = |w: f32| slot(Card::Calendar, w, &agenda_full);
+    let split_cal = |w: f32| slot(Card::Calendar, w, &split_cal_full);
+    let pomo_full = |w: f32| if cfg.view.free_pomodoro == "simple" { simple_pomodoro_block(&c, inp, w) } else { pomodoro_block(&c, inp, w) };
+    let pomo = |w: f32| slot(Card::Pomodoro, w, &pomo_full);
+    let pm = &cfg.pomodoro;
+    let show_pomo = pm.enabled && pm.display != "detached" && (pm.show_when_idle || inp.pomo.phase != crate::pomodoro::Phase::Idle);
+    let clocks_list_full = |w: f32| view_cards::clocks_list_block(&c, inp, w);
+    let clocks_list = |w: f32| slot(Card::Clocks, w, &clocks_list_full);
+    let checklist_full = |w: f32| view_cards::checklist_block(&c, w);
+    let checklist = |w: f32| slot(Card::Checklist, w, &checklist_full);
+
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    let origin = vec2(MARGIN, MARGIN);
+
+    // «Карточки в ряд»: часы списком, календарь, Pomodoro, чек-лист — в одну строку
+    if v.mode == "cards" {
+        let mut cards: Vec<&dyn Fn(f32) -> Block> = vec![];
+        if v.show_clocks {
+            cards.push(&clocks_list);
+        }
+        if v.show_calendar {
+            cards.push(if v.mode_calendar_agenda() { &agenda } else { &grid_only });
+        }
+        if pm.enabled && pm.display != "detached" {
+            cards.push(&pomo);
+        }
+        if v.show_checklist {
+            cards.push(&checklist);
+        }
+        let mut x = 0.0;
+        let mut h = 0.0f32;
+        for b in &cards {
+            let block = b(0.0);
+            let size = block.size;
+            block.place(origin + vec2(x, 0.0), &mut shapes, &mut hits);
+            x += size.x + l.gap;
+            h = h.max(size.y);
+        }
+        if cards.is_empty() {
+            let g = c.galley(crate::i18n::translate("Все блоки скрыты — включите их в настройках", inp.en), 14.0, 400);
+            c.text(&mut shapes, origin.to_pos2() + vec2(8.0, 8.0), &g, inp.m3.on_surface);
+            return Scene { shapes, size: (g.size() + vec2(16.0, 16.0) + vec2(MARGIN, MARGIN) * 2.0).ceil(), hits };
+        }
+        return Scene { shapes, size: (vec2(x - l.gap, h) + vec2(MARGIN, MARGIN) * 2.0).ceil(), hits };
+    }
+
+    let mut left: Vec<&dyn Fn(f32) -> Block> = vec![];
+    let mut right: Vec<&dyn Fn(f32) -> Block> = vec![];
+    if v.show_clocks {
+        left.push(&clocks);
+    }
+    // Pomodoro — в той же колонке, что и дела: в Split View и «справа от часов» это правая колонка
+    let pomo_right = v.show_clocks && (v.mode == "split" || v.blocks == "side");
+    if show_pomo {
+        if pomo_right {
+            right.push(&pomo);
+        } else {
+            left.push(&pomo);
+        }
+    }
+    if v.show_calendar {
+        match v.mode.as_str() {
+            // Split View: слева часы и сетка, справа дела выбранного дня (с бейджем — один бейдж слева)
+            "split" if cfg.badges.calendar.on => left.push(&split_cal),
+            "split" => {
+                left.push(&grid_only);
+                right.push(&day_full);
+            }
+            mode => {
+                let block: &dyn Fn(f32) -> Block = if mode == "agenda" { &agenda } else { &grid_with_day };
+                if v.blocks == "side" && v.show_clocks {
+                    right.push(block);
+                } else {
+                    left.push(block);
+                }
+            }
+        }
+    }
+
+    let mut size = Vec2::ZERO;
+    if left.is_empty() && right.is_empty() {
+        let g = c.galley(crate::i18n::translate("Все блоки скрыты — включите их в настройках", inp.en), 14.0, 400);
+        c.text(&mut shapes, origin.to_pos2() + vec2(8.0, 8.0), &g, inp.m3.on_surface);
+        size = g.size() + vec2(16.0, 16.0);
+    } else {
+        let a = if left.is_empty() { Block::empty() } else { column(&left, l.gap) };
+        let b = if right.is_empty() { Block::empty() } else { column(&right, l.gap) };
+        let (aw, ah, bh) = (a.size.x, a.size.y, b.size.y);
+        let bw = b.size.x;
+        a.place(origin, &mut shapes, &mut hits);
+        let bx = if aw > 0.0 && bw > 0.0 { aw + l.gap } else { aw };
+        b.place(origin + vec2(bx, 0.0), &mut shapes, &mut hits);
+        size = size.max(vec2(bx + bw, ah.max(bh)));
+    }
+    Scene { shapes, size: (size + vec2(MARGIN, MARGIN) * 2.0).ceil(), hits }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ClockEntry;
+
+    #[test]
+    fn models_follow_settings() {
+        let mut cfg = AppConfig::default();
+        cfg.local.show = true;
+        cfg.local.time_zone = "Europe/Helsinki".into();
+        cfg.clocks = vec![ClockEntry { id: "a".into(), time_zone: "Asia/Tokyo".into(), label: String::new() }, ClockEntry { id: "b".into(), time_zone: "Europe/London".into(), label: "Офис".into() }];
+        let m = clock_models(&cfg, false);
+        assert_eq!(m.len(), 3);
+        // свой основной пояс — просто город, без «Местное время»
+        assert_eq!((m[0].name.as_str(), m[0].is_local, m[0].time_zone.as_str()), ("Хельсинки", true, "Europe/Helsinki"));
+        assert_eq!((m[1].name.as_str(), m[1].is_local), ("Токио", false));
+        assert_eq!(m[2].name, "Офис");
+        assert_eq!(clock_models(&cfg, true)[1].name, "Tokyo");
+        cfg.local.show = false;
+        assert_eq!(clock_models(&cfg, false).len(), 2);
+        assert_eq!(main_zone(&cfg), "Europe/Helsinki");
+        cfg.local.time_zone.clear();
+        assert_eq!(main_zone(&cfg), tc::system_zone());
+    }
+
+    #[test]
+    fn free_mode_shows_enabled_cards_in_order() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(free_cards(&cfg), vec![Card::Clocks, Card::Calendar, Card::Checklist]);
+        cfg.pomodoro.enabled = true;
+        cfg.view.show_calendar = false;
+        assert_eq!(free_cards(&cfg), vec![Card::Clocks, Card::Pomodoro, Card::Checklist]);
+        cfg.view.show_clocks = false;
+        cfg.view.show_checklist = false;
+        cfg.pomodoro.enabled = false;
+        assert!(free_cards(&cfg).is_empty());
+    }
+
+    #[test]
+    fn compact_zones_single_or_all() {
+        let mut cfg = AppConfig::default();
+        cfg.local.time_zone = "Europe/Helsinki".into();
+        cfg.compact.zones = vec![ClockEntry { id: "l".into(), time_zone: "local".into(), label: String::new() }, ClockEntry { id: "t".into(), time_zone: "Asia/Tokyo".into(), label: "Офис".into() }];
+        cfg.compact.active_id = "t".into();
+        let one = compact_zones(&cfg, false);
+        assert_eq!(one.len(), 1);
+        assert_eq!((one[0].name.as_str(), one[0].time_zone.as_str(), one[0].is_local), ("Офис", "Asia/Tokyo", false));
+        cfg.compact.display = "all".into();
+        let all = compact_zones(&cfg, false);
+        assert_eq!(all.len(), 2);
+        // «local» — основной пояс из настроек
+        assert_eq!((all[0].time_zone.as_str(), all[0].is_local, all[0].name.as_str()), ("Europe/Helsinki", true, "Хельсинки"));
+    }
+}

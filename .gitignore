@@ -1,0 +1,8 @@
+node_modules/
+out/
+release/
+shots/
+*.log
+__pycache__/
+.claude/settings.local.json
+shots-data/

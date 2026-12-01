@@ -1,0 +1,236 @@
+//! Задачи и заметки пользователя (`notes.json`): модель и хранилище. Формат файла — тот же, что у версии на
+//! Electron (дата «ГГГГ-ММ-ДД» → список задач), поэтому её файл читается как есть и переносится при первом запуске.
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Repeat {
+    Daily,
+    Weekdays,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Note {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+    pub created_at: i64,
+    /// Время начала «ЧЧ:ММ»; без него — задача на весь день
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Приоритет: 1 — низкий, 2 — средний, 3 — высокий
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    /// Повтор от даты, под которой задача хранится
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<Repeat>,
+    /// Для повторяющихся задач — даты, в которые экземпляр выполнен
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub done_on: Option<Vec<String>>,
+}
+
+/// Дата «ГГГГ-ММ-ДД» → задачи этого дня (у повторов — день начала серии).
+pub type NotesData = BTreeMap<String, Vec<Note>>;
+
+pub fn date_key(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+pub fn parse_key(key: &str) -> Option<NaiveDate> {
+    NaiveDate::parse_from_str(key, "%Y-%m-%d").ok()
+}
+
+/// Новый идентификатор задачи.
+pub fn new_id() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    format!("n-{:x}-{:x}", chrono::Utc::now().timestamp_millis(), SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Разбор файла: битые даты и пустые задачи отбрасываются, вместо паники — пустой список.
+pub fn from_json(text: &str) -> NotesData {
+    let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text).unwrap_or_default();
+    let mut out = NotesData::new();
+    for (key, list) in raw {
+        if parse_key(&key).is_none() {
+            continue;
+        }
+        let list: Vec<Note> = list
+            .into_iter()
+            .filter(|n| !n.text.trim().is_empty())
+            .map(|mut n| {
+                if n.id.is_empty() {
+                    n.id = new_id();
+                }
+                n.priority = n.priority.filter(|p| (1..=3).contains(p));
+                n
+            })
+            .collect();
+        if !list.is_empty() {
+            out.insert(key, list);
+        }
+    }
+    out
+}
+
+pub fn to_json(notes: &NotesData) -> String {
+    serde_json::to_string_pretty(notes).unwrap_or_else(|_| "{}".into())
+}
+
+fn path() -> PathBuf {
+    crate::config::data_dir().join("notes.json")
+}
+
+fn electron_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    base.join("World Clock Widget").join("notes.json")
+}
+
+/// Загрузка: свой файл → задачи версии на Electron (переносятся один раз) → пусто.
+pub fn load() -> NotesData {
+    if let Ok(text) = std::fs::read_to_string(path()) {
+        return from_json(&text);
+    }
+    let notes = std::fs::read_to_string(electron_path()).map(|t| from_json(&t)).unwrap_or_default();
+    save(&notes);
+    notes
+}
+
+/// Атомарная запись: во временный файл, затем переименование.
+pub fn save(notes: &NotesData) {
+    let p = path();
+    let tmp = p.with_extension("json.tmp");
+    if std::fs::write(&tmp, to_json(notes)).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+/* ───────────────────────────── операции над списком ───────────────────────────── */
+
+pub fn add(notes: &mut NotesData, date: NaiveDate, note: Note) {
+    notes.entry(date_key(date)).or_default().push(note);
+}
+
+pub fn find_mut<'a>(notes: &'a mut NotesData, base: NaiveDate, id: &str) -> Option<&'a mut Note> {
+    notes.get_mut(&date_key(base))?.iter_mut().find(|n| n.id == id)
+}
+
+/// Отметить выполненной / вернуть: у повторяющейся задачи — только экземпляр дня `day`.
+pub fn toggle_done(notes: &mut NotesData, base: NaiveDate, id: &str, day: NaiveDate) {
+    let Some(n) = find_mut(notes, base, id) else { return };
+    if n.repeat.is_some() {
+        let key = date_key(day);
+        let list = n.done_on.get_or_insert_with(Vec::new);
+        if let Some(i) = list.iter().position(|k| *k == key) {
+            list.remove(i);
+        } else {
+            list.push(key);
+        }
+        if list.is_empty() {
+            n.done_on = None;
+        }
+    } else {
+        n.done = !n.done;
+    }
+}
+
+/// Удалить задачу (повторяющуюся — всю серию).
+pub fn remove(notes: &mut NotesData, base: NaiveDate, id: &str) {
+    let key = date_key(base);
+    if let Some(list) = notes.get_mut(&key) {
+        list.retain(|n| n.id != id);
+        if list.is_empty() {
+            notes.remove(&key);
+        }
+    }
+}
+
+/// Перенести разовую задачу на другой день.
+pub fn move_to(notes: &mut NotesData, base: NaiveDate, id: &str, to: NaiveDate) {
+    if base == to {
+        return;
+    }
+    let key = date_key(base);
+    let Some(list) = notes.get_mut(&key) else { return };
+    let Some(i) = list.iter().position(|n| n.id == id) else { return };
+    let note = list.remove(i);
+    if list.is_empty() {
+        notes.remove(&key);
+    }
+    add(notes, to, note);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(y: i32, m: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn reads_electron_notes_file() {
+        let text = r##"{
+          "2026-11-30": [
+            { "id": "a", "text": "Созвон", "done": false, "createdAt": 1, "time": "10:30", "endTime": "11:00", "priority": 3, "tags": ["работа"] },
+            { "id": "b", "text": "Зарядка", "done": false, "createdAt": 2, "time": "08:00", "repeat": "daily", "doneOn": ["2026-11-30"] },
+            { "id": "c", "text": "   ", "done": false, "createdAt": 3 }
+          ],
+          "не-дата": [{ "id": "x", "text": "мусор", "done": false, "createdAt": 4 }],
+          "2026-12-01": [{ "text": "Без id", "done": true, "createdAt": 5, "priority": 9, "unknownField": 1 }]
+        }"##;
+        let notes = from_json(text);
+        assert_eq!(notes.keys().collect::<Vec<_>>(), vec!["2026-11-30", "2026-12-01"]);
+        let day = &notes["2026-11-30"];
+        assert_eq!(day.len(), 2, "пустая задача отброшена");
+        assert_eq!((day[0].time.as_deref(), day[0].end_time.as_deref(), day[0].priority), (Some("10:30"), Some("11:00"), Some(3)));
+        assert_eq!(day[0].tags.as_deref(), Some(&["работа".to_string()][..]));
+        assert_eq!((day[1].repeat, day[1].done_on.as_ref().map(|v| v.len())), (Some(Repeat::Daily), Some(1)));
+        let other = &notes["2026-12-01"][0];
+        assert!(!other.id.is_empty() && other.done && other.priority.is_none(), "id выдан, недопустимый приоритет сброшен");
+        assert!(from_json("{ broken").is_empty(), "испорченный файл — пустой список, а не паника");
+        assert_eq!(from_json(&to_json(&notes)), notes, "запись и чтение дают то же самое");
+    }
+
+    #[test]
+    fn done_move_and_remove() {
+        let mut notes = NotesData::new();
+        let base = d(2026, 11, 30);
+        add(&mut notes, base, Note { id: "one".into(), text: "Разовая".into(), ..Default::default() });
+        add(&mut notes, base, Note { id: "rep".into(), text: "Каждый день".into(), repeat: Some(Repeat::Daily), ..Default::default() });
+
+        toggle_done(&mut notes, base, "one", base);
+        assert!(notes["2026-11-30"][0].done);
+        toggle_done(&mut notes, base, "one", base);
+        assert!(!notes["2026-11-30"][0].done);
+
+        // у повтора выполнение отмечается по дням и не трогает саму серию
+        toggle_done(&mut notes, base, "rep", d(2026, 12, 2));
+        let rep = &notes["2026-11-30"][1];
+        assert!(!rep.done);
+        assert_eq!(rep.done_on.as_deref(), Some(&["2026-12-02".to_string()][..]));
+        toggle_done(&mut notes, base, "rep", d(2026, 12, 2));
+        assert!(notes["2026-11-30"][1].done_on.is_none());
+
+        move_to(&mut notes, base, "one", d(2026, 12, 5));
+        assert_eq!(notes["2026-11-30"].len(), 1);
+        assert_eq!(notes["2026-12-05"][0].id, "one");
+        remove(&mut notes, d(2026, 12, 5), "one");
+        assert!(!notes.contains_key("2026-12-05"), "пустой день удаляется из файла");
+        remove(&mut notes, base, "rep");
+        assert!(notes.is_empty());
+    }
+}
