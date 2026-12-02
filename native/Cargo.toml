@@ -1,6 +1,6 @@
 [package]
 name = "world-clock-widget"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2021"
 description = "Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
@@ -20,6 +20,7 @@ iana-time-zone = "0.1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 winreg = "0.56"
 raw-window-handle = "0.6"
+log = "0.4"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -42,4 +43,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+# не "abort": пропущенный кадр дочернего окна нужно поймать (`app::show_child`); остальные паники
+# хук в main.rs записывает, перезапускает программу и завершает процесс сам
+panic = "unwind"

@@ -680,7 +680,7 @@ impl App {
             let handle_col = if self.wm3.dark { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 217) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 153) };
             let mut press = self.badge_press.filter(|b| b.0 == kind);
             let mut wrong_size = false;
-            ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(("card", kind.key())), builder, |ui, _class| {
+            crate::app::show_child(ctx, egui::ViewportId::from_hash_of(("card", kind.key())), builder, |ui, _class| {
                 let vctx = ui.ctx().clone();
                 let mut painter = ui.painter().clone();
                 if card_opacity < 1.0 {
@@ -858,6 +858,11 @@ impl eframe::App for App {
             self.cfg.card_windows.clear();
         }
         self.eff = crate::contexts::effective(&self.cfg, self.state());
+        // Debug: WCW_TEST_PANIC_AFTER=<сек> — паника в главном потоке (проверка crash.log и перезапуска)
+        #[cfg(debug_assertions)]
+        if std::env::var("WCW_TEST_PANIC_AFTER").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
+            panic!("test panic (WCW_TEST_PANIC_AFTER)");
+        }
         // Проверка меню правого клика без мыши: WCW_TEST_MENU_AFTER=<секунд> — открыть то же меню тем же вызовом,
         // что и правая кнопка (у отдельных карточек — меню карточки часов); пункт выбирают клавиатурой
         if !self.test_menu && std::env::var("WCW_TEST_MENU_AFTER").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
@@ -966,6 +971,44 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = config::save(&self.cfg);
         tasks::save(&self.notes);
+    }
+}
+
+/// Паника egui «окно пропустило кадр»: eframe не смог создать дочернее окно или его OpenGL-контекст (во время
+/// игры, при сбросе видеодрайвера) и не вызвал его `ui`. Раньше от неё закрывалась вся программа.
+pub const SKIPPED_VIEWPORT: &str = "the user callback was never called";
+
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_default()
+}
+
+/// Дочернее окно (настройки, задачи, напоминание, карточка). Если окно не создалось, оно пропускает кадр
+/// и пробует снова через секунду, а программа продолжает работать.
+pub fn show_child<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, add: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T) -> Option<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // WCW_TEST_SKIP_VIEWPORT=<n> — первые n кадров каждого дочернего окна «не создаются», как при сбое OpenGL
+        if let Some(n) = std::env::var("WCW_TEST_SKIP_VIEWPORT").ok().and_then(|v| v.parse::<u32>().ok()) {
+            static SKIPS: std::sync::Mutex<Vec<(egui::ViewportId, u32)>> = std::sync::Mutex::new(Vec::new());
+            let mut skips = SKIPS.lock().unwrap_or_else(|e| e.into_inner());
+            let i = skips.iter().position(|s| s.0 == id).unwrap_or_else(|| {
+                skips.push((id, 0));
+                skips.len() - 1
+            });
+            if skips[i].1 < n {
+                skips[i].1 += 1;
+                drop(skips);
+                std::panic::panic_any(format!("test: {SKIPPED_VIEWPORT}"));
+            }
+        }
+        ctx.show_viewport_immediate(id, builder, add)
+    })) {
+        Ok(v) => Some(v),
+        Err(e) if panic_message(&*e).contains(SKIPPED_VIEWPORT) => {
+            crate::crash_log_limited(&format!("window {id:?} was not created, frame skipped"));
+            ctx.request_repaint_after(Duration::from_secs(1));
+            None
+        }
+        Err(e) => std::panic::resume_unwind(e),
     }
 }
 

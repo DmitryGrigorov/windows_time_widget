@@ -3047,7 +3047,7 @@ dependencies = [
 
 [[package]]
 name = "world-clock-widget"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -3055,6 +3055,7 @@ dependencies = [
  "egui",
  "iana-time-zone",
  "image",
+ "log",
  "material-colors",
  "raw-window-handle",
  "serde",

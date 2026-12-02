@@ -32,7 +32,7 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let cards = app.reminders.cards.clone();
     let mut dismiss = vec![];
     let mut snooze = vec![];
-    ctx.show_viewport_immediate(ViewportId::from_hash_of("notify"), builder, |ui, _class| {
+    crate::app::show_child(ctx, ViewportId::from_hash_of("notify"), builder, |ui, _class| {
         Frame::new().fill(m.surface_container_high).inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             for c in cards.iter().take(4) {

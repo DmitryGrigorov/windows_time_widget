@@ -214,7 +214,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
         .with_min_inner_size([860.0, 520.0])
         .with_icon(egui::IconData { rgba, width: w, height: h });
     let mut st = app.take_settings();
-    ctx.show_viewport_immediate(ViewportId::from_hash_of("settings"), builder, |ui, _class| {
+    crate::app::show_child(ctx, ViewportId::from_hash_of("settings"), builder, |ui, _class| {
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             *open = false;
         }
