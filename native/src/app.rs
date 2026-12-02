@@ -538,13 +538,17 @@ impl App {
             }
             scene.size = (scene.size * self.fit).ceil();
         }
-        // «Клики сквозь виджет»: в правом нижнем углу — кнопка «Вернуть клики» (только она ловит мышь)
+        // Переключатель «клики сквозь виджет» в правом нижнем углу: при «кликах сквозь» виден всегда (и только он
+        // ловит мышь), иначе — пока курсор над виджетом
         self.restore_btn = None;
-        if self.cfg.window.click_through {
-            let (shapes, r) = view::restore_clicks_button(ctx, &self.wm3, scene.size);
+        let through = self.cfg.window.click_through;
+        if through || platform::cursor_over(self.hwnd) {
+            let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through);
             scene.shapes.extend(shapes);
-            scene.hits.insert(0, (r, Action::RestoreClicks));
-            self.restore_btn = Some(r);
+            scene.hits.insert(0, (r, Action::ToggleClicks));
+            if through {
+                self.restore_btn = Some(r);
+            }
         }
         // Размер окна — по содержимому. Если окно оказалось другого размера (перенесли на монитор с другим масштабом:
         // точек в окне стало больше или меньше), поправляем — не чаще двух раз в секунду и не во время перетаскивания.
@@ -650,13 +654,16 @@ impl App {
                 scene.size = (scene.size * zoom).ceil();
             }
             let mut card_pass = false;
-            if self.cfg.window.click_through {
-                let (shapes, r) = view::restore_clicks_button(ctx, &self.wm3, scene.size);
+            let through = self.cfg.window.click_through;
+            let card_hwnd0 = self.card_glass.get(&kind).map_or(0, |e| e.0);
+            if through || platform::cursor_over(card_hwnd0) {
+                let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through);
                 scene.shapes.extend(shapes);
-                scene.hits.insert(0, (r, Action::RestoreClicks));
-                let hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
-                card_pass = !cursor_over_rect(ctx, hwnd, r);
-                ctx.request_repaint_after(Duration::from_millis(100));
+                scene.hits.insert(0, (r, Action::ToggleClicks));
+                if through {
+                    card_pass = !cursor_over_rect(ctx, card_hwnd0, r);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
             }
             // несдвинутые карточки стоят в ряд от правого верхнего угла
             let saved = self.cfg.card_windows.get(kind.key()).copied().unwrap_or_default();
@@ -1208,7 +1215,7 @@ impl App {
             Action::CollapseBadge(kind) => {
                 self.expanded.remove(&kind);
             }
-            Action::RestoreClicks => self.cfg.window.click_through = false,
+            Action::ToggleClicks => self.cfg.window.click_through = !self.cfg.window.click_through,
             Action::FocusTask(title) => {
                 let rules = self.pomo_rules();
                 self.pomo.start_task(&title, rules, chrono::Utc::now().timestamp_millis());
