@@ -345,7 +345,7 @@ mod tests {
         assert!(!c.window.ghost);
         c.window.click_through = false;
         apply(&mut c, "m:ghostthrough", d);
-        assert_eq!(c.window.ghost_mode(), Some("away"), "клики сквозь вместе с «Призраком»");
+        assert_eq!(c.window.ghost_mode(), Some("always"), "клики сквозь — всегда прозрачный");
         apply(&mut c, "m:ghostthrough", d);
         assert_eq!(c.window.ghost_mode(), None);
         assert!(apply(&mut c, "m:ghost:op:3", d).is_none() && apply(&mut c, "m:ghost:when:never", d).is_none());

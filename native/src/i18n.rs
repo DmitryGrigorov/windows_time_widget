@@ -140,7 +140,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("Мини-бейдж столбиком", "Mini badge in a column"),
     ("Вернуть клики", "Bring clicks back"),
     ("Призрак + клики сквозь", "Ghost + click-through"),
-    ("Вместе с ними включается «Призрак». Вернуть — кнопкой в правом нижнем углу виджета или из меню значка в трее", "Ghost mode comes on with it. Undo with the button in the widget's bottom-right corner or from the tray icon menu"),
+    ("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Вернуть — кнопкой в правом нижнем углу виджета или из меню значка в трее", "While it is on, the widget stays see-through like a dim Ghost. Undo with the button in the widget's bottom-right corner or from the tray icon menu"),
     ("Настройки не сохраняются: нет доступа к файлу {p}", "Settings are not being saved: no access to {p}"),
     ("Календарь сейчас бейджем — видно в раскрытой карточке", "The calendar is a badge now — visible in the expanded card"),
     ("Часы сейчас бейджем — видно в раскрытой карточке", "The clock is a badge now — visible in the expanded card"),

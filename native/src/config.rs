@@ -148,13 +148,15 @@ pub struct WindowCfg {
 }
 
 impl WindowCfg {
-    /// Когда виджет тусклый: `None` — никогда, иначе `away` / `hover`. При «кликах сквозь виджет» «Призрак»
-    /// действует всегда (просьба пользователя 02.12): если он выключен — «тусклый, пока курсор в стороне».
+    /// Когда виджет тусклый: `None` — никогда, `away` / `hover` — по курсору, `always` — всегда
+    /// (при «кликах сквозь виджет», с непрозрачностью «Призрака»).
     pub fn ghost_mode(&self) -> Option<&str> {
-        if self.ghost {
+        if self.click_through {
+            // при «кликах сквозь» виджет всегда прозрачный (просьба пользователя 02.12): навести курсор на него
+            // всё равно незачем — мышь проходит насквозь
+            Some("always")
+        } else if self.ghost {
             Some(self.ghost_when.as_str())
-        } else if self.click_through {
-            Some("away")
         } else {
             None
         }
@@ -826,10 +828,12 @@ mod tests {
         let mut w = WindowCfg { ghost: false, click_through: false, ..Default::default() };
         assert_eq!(w.ghost_mode(), None);
         w.click_through = true;
-        assert_eq!(w.ghost_mode(), Some("away"));
+        assert_eq!(w.ghost_mode(), Some("always"));
         w.ghost = true;
         w.ghost_when = "hover".into();
-        assert_eq!(w.ghost_mode(), Some("hover"), "свой режим «Призрака» сохраняется");
+        assert_eq!(w.ghost_mode(), Some("always"), "клики сквозь — всегда прозрачный");
+        w.click_through = false;
+        assert_eq!(w.ghost_mode(), Some("hover"), "без них — свой режим «Призрака»");
     }
 
     #[test]

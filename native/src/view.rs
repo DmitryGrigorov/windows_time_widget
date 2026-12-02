@@ -101,9 +101,10 @@ impl Block {
 /// Переключатель «клики сквозь виджет» — кружок размером с «свернуть» в правом нижнем углу окна.
 /// Клики сквозь (`through`): голый палец без рамки, кнопка видна всегда, и окно ловит мышь только над ней.
 /// Клики работают: палец, нажимающий кнопку в рамке, — виден, пока курсор над виджетом.
-pub fn clicks_button(egui: &egui::Context, m: &M3, size: Vec2, through: bool) -> (Vec<Shape>, Rect) {
+/// `inset` — поле окна вокруг карточек: кнопка стоит в углу карточки, как «свернуть» (в 4 px от её краёв).
+pub fn clicks_button(egui: &egui::Context, m: &M3, size: Vec2, through: bool, inset: f32) -> (Vec<Shape>, Rect) {
     let d = 14.0;
-    let r = Rect::from_min_size(pos2(size.x - d - 4.0, size.y - d - 4.0), vec2(d, d));
+    let r = Rect::from_min_size(pos2(size.x - inset - d - 4.0, size.y - inset - d - 4.0), vec2(d, d));
     let mut out = vec![
         Shape::circle_filled(r.center(), d / 2.0, m.secondary_container),
         Shape::circle_stroke(r.center(), d / 2.0, Stroke::new(1.0, alpha(m.outline, 0.5))),
@@ -163,7 +164,7 @@ pub fn ink_center(g: &Galley) -> Vec2 {
 }
 
 /// Поля вокруг содержимого окна.
-const MARGIN: f32 = 10.0;
+pub const MARGIN: f32 = 10.0;
 /// Доля размера шрифта от базовой линии до низа строки — чтобы мелкие секунды стояли на одной линии с цифрами.
 const DESCENT: f32 = 0.22;
 

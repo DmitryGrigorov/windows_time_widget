@@ -330,10 +330,10 @@ impl App {
     fn ghost_dimmed(&self) -> bool {
         let Some(when) = self.cfg.window.ghost_mode() else { return false };
         let over = platform::cursor_over(self.hwnd);
-        if when == "away" {
-            !over
-        } else {
-            over
+        match when {
+            "always" => true,
+            "away" => !over,
+            _ => over,
         }
     }
 
@@ -539,9 +539,12 @@ impl App {
         // ловит мышь), иначе — пока курсор над виджетом
         self.restore_btn = None;
         let through = self.cfg.window.click_through;
+        // кнопка не тускнеет вместе с виджетом — её рисуем отдельно, поверх
+        let mut btn_shapes = vec![];
         if through || platform::cursor_over(self.hwnd) {
-            let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through);
-            scene.shapes.extend(shapes);
+            let inset = if self.eff.view.mode == "pill" { 0.0 } else { view::MARGIN };
+            let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through, inset);
+            btn_shapes = shapes;
             scene.hits.insert(0, (r, Action::ToggleClicks));
             if through {
                 self.restore_btn = Some(r);
@@ -574,6 +577,7 @@ impl App {
             painter.rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, scene.size), radius, crate::theme::alpha(self.wm3.surface, panel));
         }
         painter.extend(scene.shapes);
+        ui.painter().extend(btn_shapes);
         // Ручка внизу общей подложки (как у отдельных карточек): при «только за ручку» виджет тянется только за неё.
         // Она стоит в нижнем поле виджета (MARGIN), поэтому место под неё не нужно. У мини-бейджа ручки нет.
         let handle_only = self.cfg.window.drag_handle && self.eff.view.mode != "pill";
@@ -653,9 +657,10 @@ impl App {
             let mut card_pass = false;
             let through = self.cfg.window.click_through;
             let card_hwnd0 = self.card_glass.get(&kind).map_or(0, |e| e.0);
+            let mut btn_shapes = vec![];
             if through || platform::cursor_over(card_hwnd0) {
-                let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through);
-                scene.shapes.extend(shapes);
+                let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through, 0.0);
+                btn_shapes = shapes;
                 scene.hits.insert(0, (r, Action::ToggleClicks));
                 if through {
                     card_pass = !cursor_over_rect(ctx, card_hwnd0, r);
@@ -688,7 +693,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost_mode().is_some_and(|when| platform::cursor_over(card_hwnd) != (when == "away"));
+            let dimmed = w.ghost_mode().is_some_and(|when| when == "always" || platform::cursor_over(card_hwnd) != (when == "away"));
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт
@@ -720,6 +725,7 @@ impl App {
                     painter.rect_filled(egui::Rect::from_min_size(egui::Pos2::ZERO, size), 8, panel_color);
                 }
                 painter.extend(scene.shapes.clone());
+                ui.painter().extend(btn_shapes.clone());
                 let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let pointer = vctx.input(|i| i.pointer.interact_pos());
                 let inside = vctx.input(|i| i.pointer.has_pointer());
