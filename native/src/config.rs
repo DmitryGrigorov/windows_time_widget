@@ -147,6 +147,20 @@ pub struct WindowCfg {
     pub y: Option<f32>,
 }
 
+impl WindowCfg {
+    /// Когда виджет тусклый: `None` — никогда, иначе `away` / `hover`. При «кликах сквозь виджет» «Призрак»
+    /// действует всегда (просьба пользователя 02.12): если он выключен — «тусклый, пока курсор в стороне».
+    pub fn ghost_mode(&self) -> Option<&str> {
+        if self.ghost {
+            Some(self.ghost_when.as_str())
+        } else if self.click_through {
+            Some("away")
+        } else {
+            None
+        }
+    }
+}
+
 impl Default for WindowCfg {
     fn default() -> Self {
         Self { level: "desktop".into(), locked: false, click_through: false, ghost: false, ghost_when: "away".into(), ghost_opacity: 20.0, drag_handle: true, x: None, y: None }
@@ -806,6 +820,17 @@ pub fn save(cfg: &AppConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn click_through_brings_ghost() {
+        let mut w = WindowCfg { ghost: false, click_through: false, ..Default::default() };
+        assert_eq!(w.ghost_mode(), None);
+        w.click_through = true;
+        assert_eq!(w.ghost_mode(), Some("away"));
+        w.ghost = true;
+        w.ghost_when = "hover".into();
+        assert_eq!(w.ghost_mode(), Some("hover"), "свой режим «Призрака» сохраняется");
+    }
 
     #[test]
     fn empty_json_gives_defaults() {

@@ -139,7 +139,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("Мини-бейдж — время, дата и номер недели. Блоки и расположение часов к нему не относятся", "The mini badge shows the time, date and week number. Blocks and the clock layout do not apply to it"),
     ("Мини-бейдж столбиком", "Mini badge in a column"),
     ("Вернуть клики", "Bring clicks back"),
-    ("Вернуть — кнопкой в правом нижнем углу виджета или из меню значка в трее", "Undo with the button in the widget's bottom-right corner or from the tray icon menu"),
+    ("Вместе с ними включается «Призрак». Вернуть — кнопкой в правом нижнем углу виджета или из меню значка в трее", "Ghost mode comes on with it. Undo with the button in the widget's bottom-right corner or from the tray icon menu"),
     ("Настройки не сохраняются: нет доступа к файлу {p}", "Settings are not being saved: no access to {p}"),
     ("Календарь сейчас бейджем — видно в раскрытой карточке", "The calendar is a badge now — visible in the expanded card"),
     ("Часы сейчас бейджем — видно в раскрытой карточке", "The clock is a badge now — visible in the expanded card"),

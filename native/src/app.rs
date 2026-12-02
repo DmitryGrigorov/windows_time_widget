@@ -328,12 +328,9 @@ impl App {
 
     /// Курсор над виджетом в тусклом состоянии «Призрака»?
     fn ghost_dimmed(&self) -> bool {
-        let w = &self.cfg.window;
-        if !w.ghost {
-            return false;
-        }
+        let Some(when) = self.cfg.window.ghost_mode() else { return false };
         let over = platform::cursor_over(self.hwnd);
-        if w.ghost_when == "away" {
+        if when == "away" {
             !over
         } else {
             over
@@ -691,7 +688,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost && (platform::cursor_over(card_hwnd) != (w.ghost_when == "away"));
+            let dimmed = w.ghost_mode().is_some_and(|when| platform::cursor_over(card_hwnd) != (when == "away"));
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт
@@ -988,7 +985,7 @@ impl eframe::App for App {
             use chrono::Timelike;
             wait += (59 - now.second() as u64) * 1000;
         }
-        if self.cfg.window.ghost {
+        if self.cfg.window.ghost_mode().is_some() {
             wait = wait.min(150);
         }
         if self.cfg.view.auto_switch {
