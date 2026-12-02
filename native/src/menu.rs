@@ -76,7 +76,8 @@ pub fn build(cfg: &AppConfig, card: Option<Card>, st: &MenuState) -> Vec<MenuEnt
             ],
         ),
         MenuEntry::Check("m:lock".into(), t("Закрепить позицию"), w.locked),
-        MenuEntry::Check("m:through".into(), t("Клики сквозь виджет"), w.click_through),
+        // включено — пункт сам говорит, как вернуть клики (флажок «Клики сквозь виджет» тут путал бы)
+        if w.click_through { MenuEntry::Item("m:through".into(), t("Вернуть клики")) } else { MenuEntry::Check("m:through".into(), t("Клики сквозь виджет"), false) },
         MenuEntry::Check("m:handle".into(), t("Перетаскивать только за ручку"), w.drag_handle),
         MenuEntry::Sub(t("Призрак"), ghost_items(cfg)),
         MenuEntry::Sep,
@@ -294,6 +295,9 @@ mod tests {
                             .filter(|(i, c, on)| *c && *on && i != &id && i.starts_with(&group) && !i.contains(":opt:") && !i.ends_with(":daylist") && !i.ends_with(":horizontal") && !i.ends_with(":vertical"))
                             .collect();
                         assert!(others.is_empty() || id.ends_with(":horizontal") || id.ends_with(":vertical"), "{id}: в группе отмечены ещё {others:?}");
+                    } else if id == "m:through" {
+                        // включённые «клики сквозь» — уже не флажок, а пункт «Вернуть клики»
+                        assert!(cfg.window.click_through && items(&build(&cfg, card, &st(&mode_after))).iter().any(|(i, c, _)| i == "m:through" && !*c));
                     } else {
                         assert_eq!(after, Some(!before), "{id}: флажок не переключился ({mode}, {card:?})");
                     }

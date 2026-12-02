@@ -980,7 +980,7 @@ fn theme_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             seg(ui, m, &mut w.level, &str_items(&[("desktop", "На рабочем столе"), ("normal", "Обычное окно"), ("top", "Поверх всех окон")]));
         });
         switch_row(ui, m, "Закрепить позицию", Some("Виджет нельзя случайно сдвинуть; клики и правая кнопка работают"), &mut w.locked);
-        switch_row(ui, m, "Клики сквозь виджет", Some("Вернуть — из меню значка в трее"), &mut w.click_through);
+        switch_row(ui, m, "Клики сквозь виджет", Some("Вернуть — кнопкой в правом нижнем углу виджета или из меню значка в трее"), &mut w.click_through);
     });
     section(ui, m, ic::GHOST, "Призрак", Some("Единственный режим, в котором виджет становится прозрачным"), |ui| {
         let w = &mut app.cfg.window;

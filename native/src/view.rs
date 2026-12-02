@@ -50,6 +50,8 @@ pub enum Action {
     FocusTask(String),
     ExpandBadge(Card),
     CollapseBadge(Card),
+    /// Выключить «клики сквозь виджет» (кнопка в правом нижнем углу)
+    RestoreClicks,
 }
 
 /// Часть сцены, построенная от (0,0).
@@ -94,6 +96,25 @@ impl Block {
         }
         hits.extend(self.hits.into_iter().map(|(r, a)| (r.translate(offset), a)));
     }
+}
+
+/// Кнопка «Вернуть клики»: при «кликах сквозь виджет» — кружок размером с «свернуть» в правом нижнем углу окна.
+/// Значок — указатель-рука, перечёркнутый наискось: «клики проходят сквозь». Окно ловит мышь только над ним.
+pub fn restore_clicks_button(egui: &egui::Context, m: &M3, size: Vec2) -> (Vec<Shape>, Rect) {
+    let d = 14.0;
+    let r = Rect::from_min_size(pos2(size.x - d - 4.0, size.y - d - 4.0), vec2(d, d));
+    let mut out = vec![
+        Shape::circle_filled(r.center(), d / 2.0, m.secondary_container),
+        Shape::circle_stroke(r.center(), d / 2.0, Stroke::new(1.0, alpha(m.outline, 0.5))),
+    ];
+    let g = egui.fonts_mut(|f| f.layout_no_wrap('\u{E7C9}'.to_string(), FontId::new(8.0, icons()), Color32::WHITE));
+    out.push(Shape::galley_with_override_text_color(r.center() - ink_center(&g), g, m.on_secondary_container));
+    // косая черта поверх значка, с обводкой цветом кружка — чтобы читалась
+    let a = r.center() + vec2(-4.0, -4.0);
+    let b = r.center() + vec2(4.0, 4.0);
+    out.push(Shape::line_segment([a, b], Stroke::new(3.0, m.secondary_container)));
+    out.push(Shape::line_segment([a, b], Stroke::new(1.3, m.on_secondary_container)));
+    (out, r.expand(3.0))
 }
 
 pub struct Scene {

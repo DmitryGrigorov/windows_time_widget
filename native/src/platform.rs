@@ -28,6 +28,7 @@ pub struct Tray {
     calendar: MenuItem,
     lock: CheckMenuItem,
     click_through: CheckMenuItem,
+    through_on: std::cell::Cell<bool>,
     rescue: MenuItem,
     toggle: MenuItem,
     autostart: CheckMenuItem,
@@ -198,7 +199,7 @@ impl Tray {
                 ctx.request_repaint();
             }
         }));
-        Some(Self { icon, settings, calendar, lock, click_through: through, rescue, toggle, autostart, quit, rx, lang_en: None })
+        Some(Self { icon, settings, calendar, lock, click_through: through, through_on: std::cell::Cell::new(false), rescue, toggle, autostart, quit, rx, lang_en: None })
     }
 
     pub fn set_locked(&self, v: bool) {
@@ -207,10 +208,11 @@ impl Tray {
         }
     }
 
+    /// «Клики сквозь виджет» ↔ «Вернуть клики»: включённое состояние видно по самой подписи, флажок не нужен.
     pub fn set_click_through(&self, v: bool) {
-        if self.click_through.is_checked() != v {
-            self.click_through.set_checked(v);
-        }
+        self.through_on.set(v);
+        self.click_through.set_checked(false);
+        self.click_through.set_text(t(if v { "Вернуть клики" } else { "Клики сквозь виджет" }));
     }
 
     pub fn set_autostart(&self, v: bool) {
@@ -228,7 +230,7 @@ impl Tray {
         self.rescue.set_text(t("Вернуть виджет на экран"));
         self.toggle.set_text(t("Показать / скрыть виджет"));
         self.lock.set_text(t("Закрепить позицию"));
-        self.click_through.set_text(t("Клики сквозь виджет"));
+        self.set_click_through(self.through_on.get());
         self.autostart.set_text(t("Автозапуск с Windows"));
         self.quit.set_text(t("Выход"));
         let _ = self.icon.set_tooltip(Some(t("Мировое время")));
@@ -369,6 +371,20 @@ pub fn listen_second_instance(on_signal: impl Fn() + Send + 'static) {
 /* ───────────────────────────── окно ───────────────────────────── */
 
 /// Курсор над прямоугольником окна. Нужен «Призраку» и окну с «кликами сквозь»: такое окно мышь не получает.
+/// Курсор относительно левого верхнего угла окна, в физических пикселях (`None` — окна нет).
+pub fn cursor_in(hwnd: isize) -> Option<(f32, f32)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        let mut p = POINT { x: 0, y: 0 };
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        (GetCursorPos(&mut p) != 0 && GetWindowRect(hwnd as _, &mut r) != 0).then(|| ((p.x - r.left) as f32, (p.y - r.top) as f32))
+    }
+}
+
 pub fn cursor_over(hwnd: isize) -> bool {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};

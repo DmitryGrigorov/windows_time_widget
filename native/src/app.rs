@@ -75,6 +75,8 @@ pub struct App {
     widget_visible: bool,
     /// Корневое окно сжато в прозрачную точку: виджет скрыт или режим «Отдельные карточки»
     root_tiny: bool,
+    /// Где кнопка «Вернуть клики» в окне виджета (точки окна); есть только при «кликах сквозь виджет»
+    restore_btn: Option<egui::Rect>,
     /// Окно-точка уведено за экран: у окна 1×1 Windows рисовала рамку — на экране был виден кружок
     root_parked: bool,
     /// Когда в последний раз поправляли размер окна под содержимое (смена масштаба монитора)
@@ -180,6 +182,7 @@ impl App {
             show_signal,
             widget_visible: !start_hidden,
             root_tiny: false,
+            restore_btn: None,
             root_parked: false,
             size_fix_at: None,
             card_size_fix: Default::default(),
@@ -341,7 +344,13 @@ impl App {
     fn apply_window(&mut self, ctx: &egui::Context, dimmed: bool) {
         let w = &self.cfg.window;
         // окно-точка мышь не ловит
-        let pass = w.click_through || self.root_tiny;
+        // при «кликах сквозь» окно ловит мышь только над кнопкой «Вернуть клики» (курсор проверяем сами:
+        // сквозное окно событий мыши не получает)
+        let over_btn = w.click_through && self.restore_btn.is_some_and(|r| cursor_over_rect(ctx, self.hwnd, r));
+        if w.click_through {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let pass = (w.click_through && !over_btn) || self.root_tiny;
         if self.applied.passthrough != Some(pass) {
             ctx.send_viewport_cmd(ViewportCommand::MousePassthrough(pass));
             self.applied.passthrough = Some(pass);
@@ -529,6 +538,14 @@ impl App {
             }
             scene.size = (scene.size * self.fit).ceil();
         }
+        // «Клики сквозь виджет»: в правом нижнем углу — кнопка «Вернуть клики» (только она ловит мышь)
+        self.restore_btn = None;
+        if self.cfg.window.click_through {
+            let (shapes, r) = view::restore_clicks_button(ctx, &self.wm3, scene.size);
+            scene.shapes.extend(shapes);
+            scene.hits.insert(0, (r, Action::RestoreClicks));
+            self.restore_btn = Some(r);
+        }
         // Размер окна — по содержимому. Если окно оказалось другого размера (перенесли на монитор с другим масштабом:
         // точек в окне стало больше или меньше), поправляем — не чаще двух раз в секунду и не во время перетаскивания.
         let actual = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
@@ -632,6 +649,15 @@ impl App {
                 }
                 scene.size = (scene.size * zoom).ceil();
             }
+            let mut card_pass = false;
+            if self.cfg.window.click_through {
+                let (shapes, r) = view::restore_clicks_button(ctx, &self.wm3, scene.size);
+                scene.shapes.extend(shapes);
+                scene.hits.insert(0, (r, Action::RestoreClicks));
+                let hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
+                card_pass = !cursor_over_rect(ctx, hwnd, r);
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
             // несдвинутые карточки стоят в ряд от правого верхнего угла
             let saved = self.cfg.card_windows.get(kind.key()).copied().unwrap_or_default();
             let pos = match (saved.x, saved.y) {
@@ -652,7 +678,7 @@ impl App {
                 .with_taskbar(false)
                 .with_resizable(false)
                 .with_window_level(level)
-                .with_mouse_passthrough(self.cfg.window.click_through)
+                .with_mouse_passthrough(card_pass)
                 .with_inner_size(scene.size)
                 .with_position(pos);
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
@@ -1012,6 +1038,12 @@ pub fn show_child<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::V
     }
 }
 
+/// Курсор над областью `r` (точки окна `hwnd`).
+fn cursor_over_rect(ctx: &egui::Context, hwnd: isize, r: egui::Rect) -> bool {
+    let ppp = ctx.pixels_per_point();
+    platform::cursor_in(hwnd).is_some_and(|(x, y)| r.contains(pos2(x / ppp, y / ppp)))
+}
+
 impl App {
     pub fn m3(&self) -> &M3 {
         &self.m3
@@ -1176,6 +1208,7 @@ impl App {
             Action::CollapseBadge(kind) => {
                 self.expanded.remove(&kind);
             }
+            Action::RestoreClicks => self.cfg.window.click_through = false,
             Action::FocusTask(title) => {
                 let rules = self.pomo_rules();
                 self.pomo.start_task(&title, rules, chrono::Utc::now().timestamp_millis());
