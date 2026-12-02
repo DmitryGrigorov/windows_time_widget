@@ -112,7 +112,10 @@ fn ghost_items(cfg: &AppConfig) -> Vec<MenuEntry> {
         .into_iter()
         .map(|(id, label)| MenuEntry::Check(format!("m:ghost:when:{id}"), t(label), now == id))
         .collect();
-    if w.ghost {
+    // оба режима одним пунктом: «клики сквозь» сами включают «Призрак» (config::WindowCfg::ghost_mode)
+    v.push(MenuEntry::Sep);
+    v.push(MenuEntry::Check("m:ghostthrough".into(), t("Призрак + клики сквозь"), w.click_through));
+    if w.ghost || w.click_through {
         v.push(MenuEntry::Sep);
         v.push(MenuEntry::Label(t("Непрозрачность в тусклом состоянии")));
         for p in GHOST_OPACITY {
@@ -145,7 +148,7 @@ pub fn apply(cfg: &mut AppConfig, id: &str, state: State) -> Option<Vec<Effect>>
     match id {
         "m:top" => cfg.window.level = if cfg.window.level == "top" { "desktop".into() } else { "top".into() },
         "m:lock" => cfg.window.locked = !cfg.window.locked,
-        "m:through" => cfg.window.click_through = !cfg.window.click_through,
+        "m:through" | "m:ghostthrough" => cfg.window.click_through = !cfg.window.click_through,
         "m:handle" => cfg.window.drag_handle = !cfg.window.drag_handle,
         "m:pomodoro" => cfg.pomodoro.enabled = !cfg.pomodoro.enabled,
         "m:pill:vertical" => cfg.compact.vertical = !cfg.compact.vertical,
@@ -257,7 +260,7 @@ mod tests {
             }
         }
         // меню действительно содержит все группы
-        for must in ["m:mode:split", "v:clocks:full:list", "v:calendar:daylist", "v:clocks:opt:date", "s:pomodoro:150", "r:arrange", "r:cards", "r:look", "r:all", "m:update", "m:dnd:off", "m:ontop:all", "m:ghost:when:away", "m:pill:vertical"] {
+        for must in ["m:mode:split", "v:clocks:full:list", "v:calendar:daylist", "v:clocks:opt:date", "s:pomodoro:150", "r:arrange", "r:cards", "r:look", "r:all", "m:update", "m:dnd:off", "m:ontop:all", "m:ghost:when:away", "m:pill:vertical", "m:ghostthrough"] {
             assert!(seen.contains(must), "в меню нет {must}");
         }
         assert!(!is_menu_id("quit") && !is_menu_id("settings"), "пункты меню трея идут своим путём");
@@ -340,6 +343,11 @@ mod tests {
         assert_eq!(c.window.ghost_opacity, 50.0);
         apply(&mut c, "m:ghost:when:off", d);
         assert!(!c.window.ghost);
+        c.window.click_through = false;
+        apply(&mut c, "m:ghostthrough", d);
+        assert_eq!(c.window.ghost_mode(), Some("away"), "клики сквозь вместе с «Призраком»");
+        apply(&mut c, "m:ghostthrough", d);
+        assert_eq!(c.window.ghost_mode(), None);
         assert!(apply(&mut c, "m:ghost:op:3", d).is_none() && apply(&mut c, "m:ghost:when:never", d).is_none());
         // карточки поверх всех окон
         apply(&mut c, "m:ontop:all", d);
