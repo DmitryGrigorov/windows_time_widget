@@ -375,6 +375,7 @@ impl App {
     #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, settings_tab: Option<usize>) -> Self {
         let cfg = config::load();
+        platform::repair_autostart();
         i18n::set_lang(&cfg.language);
         cc.egui_ctx.set_fonts(fonts::build(&cfg.fonts.family));
         let ctx = cc.egui_ctx.clone();

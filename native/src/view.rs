@@ -693,7 +693,8 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
         parts.push((crate::i18n::fill(crate::i18n::translate("нед. {n}", c.en), &[("n", &crate::calendar::iso_week(today).to_string())]), small, 500, m.on_surface_variant));
     }
     if cm.show_tasks {
-        let open = crate::agenda::items_for_day(inp.snap, local, false, today).iter().filter(|i| !i.done).count();
+        // дела на сегодня вместе с невыполненными из прошлых дней — как в списке дня
+        let open = crate::agenda::items_for_day(inp.snap, local, false, today).iter().filter(|i| !i.done).count() + crate::agenda::overdue_items(inp.snap, local, today, 30).len();
         if open > 0 {
             parts.push((crate::i18n::fill(crate::i18n::translate("дел: {n}", c.en), &[("n", &open.to_string())]), small, 500, m.on_surface_variant));
         }
@@ -1582,6 +1583,9 @@ mod tests {
         assert!(has_text(&s.shapes, "нед. 49") && has_text(&s.shapes, "дел: 1") && has_text(&s.shapes, "Созвон с командой"));
         assert!(has_text(&s.shapes, &crate::calendar::short_date(today(), false)));
         assert!(s.hits.is_empty(), "за капсулу её перетаскивают");
+        // невыполненное со вчера тоже в счёте дел
+        fx.add_note(today() - chrono::Duration::days(1), note("y", "Вчерашнее"));
+        assert!(has_text(&fx.scene().shapes, "дел: 2"));
         // все зоны — с подписями; 12-часовой формат; таймер идёт
         fx.cfg.compact.display = "all".into();
         fx.cfg.format.hour12 = true;

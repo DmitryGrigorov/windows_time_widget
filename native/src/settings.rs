@@ -643,7 +643,8 @@ fn clocks_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         for id in search_zones(&st.zone_query, 8) {
             let have = app.cfg.clocks.iter().any(|c| c.time_zone == id);
             if ui.add_enabled(!have, egui::Button::selectable(false, zone_label(id, en))).clicked() {
-                app.cfg.clocks.push(ClockEntry { id: format!("c-{}", app.cfg.clocks.len() + 1) + &format!("-{}", chrono::Utc::now().timestamp_millis() % 100_000), time_zone: id.to_string(), label: String::new() });
+                let new_id = crate::config::unique_id("c", |x| app.cfg.clocks.iter().any(|c| c.id == x));
+                app.cfg.clocks.push(ClockEntry { id: new_id, time_zone: id.to_string(), label: String::new() });
                 st.zone_query.clear();
             }
         }
@@ -726,10 +727,13 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         ui.horizontal(|ui| {
             ui.add(TextEdit::singleline(&mut st.cal_name).hint_text(t("Название")).desired_width(220.0).margin(vec2(10.0, 8.0)));
             let url = crate::ics::normalize_url(&st.cal_url);
-            let ok = url.starts_with("https://") && url.len() > 12;
+            // тот же календарь второй раз не добавляется: его события показывались бы дважды
+            let dup = app.cfg.calendar.sources.iter().any(|s| crate::ics::normalize_url(&s.url) == url);
+            let ok = url.starts_with("https://") && url.len() > 12 && !dup;
             if ui.add_enabled(ok, Button::new(RichText::new(t("Добавить календарь")).color(m.on_primary)).fill(m.primary)).clicked() {
                 let name = if st.cal_name.trim().is_empty() { t("Календарь") } else { st.cal_name.trim().to_string() };
-                app.cfg.calendar.sources.push(crate::config::CalendarSource { id: format!("cal-{:x}", chrono::Utc::now().timestamp_millis()), name, url, enabled: true });
+                let id = crate::config::unique_id("cal", |x| app.cfg.calendar.sources.iter().any(|s| s.id == x));
+                app.cfg.calendar.sources.push(crate::config::CalendarSource { id, name, url, enabled: true });
                 st.cal_url.clear();
                 st.cal_name.clear();
             }
@@ -737,8 +741,11 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 app.sync_calendars();
             }
         });
-        if !st.cal_url.trim().is_empty() && !crate::ics::normalize_url(&st.cal_url).starts_with("https://") {
+        let url = crate::ics::normalize_url(&st.cal_url);
+        if !st.cal_url.trim().is_empty() && !url.starts_with("https://") {
             caption(ui, m, t("Нужна ссылка, которая начинается с https:// или webcal://"));
+        } else if app.cfg.calendar.sources.iter().any(|s| crate::ics::normalize_url(&s.url) == url) {
+            caption(ui, m, t("Этот календарь уже добавлен"));
         }
         let mut mins = app.cfg.calendar.sync_minutes as f32;
         slider_row(ui, m, "Обновлять каждые, минут", None, &mut mins, 5.0..=240.0, 5.0, "");
@@ -920,7 +927,8 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             }
         });
     });
-    if clear && app.os.confirm(0, &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
+    // вопрос — поверх окна настроек, а не где-то за ним
+    if clear && app.os.confirm(app.os.find_window(&t("Мировое время — Настройки")), &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
         app.clear_pomo_history();
     }
 }
@@ -931,12 +939,15 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
 /// состояниям — во вкладке «Тема»).
 fn where_section(ui: &mut Ui, app: &mut App, m: &M3) {
     section(ui, m, ic::WINDOW, "Где показывать виджет", None, |ui| {
-        let mut place = if app.cfg.view.auto_switch { "auto" } else if app.cfg.window.level == "top" { "top" } else { "desktop" }.to_string();
+        // уровень «обычное окно» — ни то ни другое: ничего не выделено, и выбор «На рабочем столе» срабатывает
+        // (раньше он показывался как «На рабочем столе», и нажать его было нельзя — значение «не менялось»)
+        let mut place = if app.cfg.view.auto_switch { "auto".to_string() } else { app.cfg.window.level.clone() };
         if seg(ui, m, &mut place, &str_items(&[("desktop", "На рабочем столе"), ("top", "Поверх приложений"), ("auto", "Авто")])) {
             app.cfg.view.auto_switch = place == "auto";
             match place.as_str() {
                 "top" => app.cfg.window.level = "top".into(),
-                "desktop" if app.cfg.window.level == "top" => app.cfg.window.level = "desktop".into(),
+                // «На рабочем столе» — именно на нём, а не обычным окном (раньше уровень «обычное окно» оставался)
+                "desktop" => app.cfg.window.level = "desktop".into(),
                 _ => {}
             }
         }
@@ -1537,6 +1548,16 @@ mod ui_tests {
         h.run();
         click(&mut h, "Добавить календарь");
         assert_eq!(cfg(&h).calendar.sources[1].name, "Работа");
+        assert_ne!(cfg(&h).calendar.sources[0].id, cfg(&h).calendar.sources[1].id);
+        // тот же календарь (webcal:// или https://) второй раз не добавить
+        type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "webcal://cal.test/team.ics");
+        assert!(has(&h, "Этот календарь уже добавлен"));
+        assert!(h.get_by_label("Добавить календарь").accesskit_node().is_disabled());
+        h.get(by().role(Role::TextInput).value("webcal://cal.test/team.ics")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
         click(&mut h, "Синхронизировать сейчас");
         assert!(k.cal_rx.try_iter().any(|c| matches!(c, crate::calsync::Cmd::Refresh)));
         set_slider(&mut h, "Обновлять каждые, минут", 60.0);
@@ -1728,7 +1749,12 @@ mod ui_tests {
         assert!(has(&h, "Настройки не сохраняются"));
         assert!(has(&h, "Сочетание занято другой программой"));
         assert!(has(&h, "Не удалось проверить: нет сети"));
-        // где показывать
+        // где показывать: из «обычного окна» тоже можно выбрать «На рабочем столе»
+        h.state_mut().cfg.window.level = "normal".into();
+        h.run();
+        h.get_all_by_label("На рабочем столе").next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).window.level, "desktop");
         click(&mut h, "Поверх приложений");
         assert_eq!(cfg(&h).window.level, "top");
         h.get_all_by_label("На рабочем столе").next().unwrap().click();

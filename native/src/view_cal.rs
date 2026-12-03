@@ -190,9 +190,13 @@ pub fn selected_day_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
     let m = c.m;
     let f = fs(c);
     let today = ci.selected == ci.now.date();
-    let mut items = agenda::items_for_day(ci.snap, c.cfg.calendar.local_enabled, true, ci.selected);
+    let local = c.cfg.calendar.local_enabled;
+    let mut items = agenda::items_for_day(ci.snap, local, true, ci.selected);
     if today {
-        items = agenda::order_by_now(items, ci.now);
+        // на сегодня — и невыполненное из прошлых дней, первым, как в «Повестке» (раньше здесь его не было)
+        let mut list = agenda::overdue_items(ci.snap, local, ci.selected, 30);
+        list.extend(agenda::order_by_now(items, ci.now));
+        items = list;
     }
     let mut shapes = vec![Shape::hline(0.0..=width, 0.0, Stroke::new(1.0, alpha(m.outline_variant, 0.6)))];
     let mut hits = vec![];
@@ -525,5 +529,18 @@ mod tests {
         item_row(&fx.ctx(false), &fx.cal(), &it, pos2(0.0, 0.0), 300.0, true, &mut out, &mut hits);
         assert!(!out.is_empty());
         assert!(!hits.iter().any(|(_, a)| matches!(a, Action::ToggleDone { .. })));
+    }
+
+    #[test]
+    fn todays_list_under_the_grid_shows_overdue_first() {
+        let mut fx = Fx::new();
+        fx.add_note(day(12, 1), timed("o", "Просрочено", "09:00", "10:00"));
+        busy_today(&mut fx);
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(pos_of(&l.shapes, "Просрочено") < pos_of(&l.shapes, "Весь день"));
+        assert!(can(&l.hits, &Action::ToggleDone { base: day(12, 1), id: "o".into(), day: day(12, 1) }));
+        // другой день — без просроченного
+        fx.selected = day(12, 3);
+        assert!(!has_text(&selected_day_list(&fx.ctx(false), &fx.cal(), 300.0).shapes, "Просрочено"));
     }
 }

@@ -8,6 +8,9 @@ use egui::{vec2, Button, CornerRadius, Frame, Margin, RichText, Stroke, Viewport
 
 const WIDTH: f32 = 470.0;
 const CARD_H: f32 = 104.0;
+/// Карточек на экране; остальные ждут своей очереди — о них говорит строка «Ещё N»
+const SHOWN: usize = 4;
+const MORE_H: f32 = 34.0;
 
 pub fn show(ctx: &egui::Context, app: &mut App) {
     let n = app.reminders.cards.len();
@@ -15,7 +18,8 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
         return;
     }
     let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
-    let size = vec2(WIDTH, CARD_H * n.min(4) as f32 + 12.0);
+    let more = n.saturating_sub(SHOWN);
+    let size = vec2(WIDTH, CARD_H * n.min(SHOWN) as f32 + 12.0 + if more > 0 { MORE_H } else { 0.0 });
     let builder = ViewportBuilder::default()
         .with_title(t("Мировое время"))
         .with_decorations(false)
@@ -31,10 +35,11 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let cards = app.reminders.cards.clone();
     let mut dismiss = vec![];
     let mut snooze = vec![];
+    let mut dismiss_all = false;
     crate::app::show_child(ctx, ViewportId::from_hash_of("notify"), builder, |ui, _class| {
         Frame::new().fill(m.surface_container_high).inner_margin(Margin::same(6)).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
-            for c in cards.iter().take(4) {
+            for c in cards.iter().take(SHOWN) {
                 Frame::new().fill(m.surface_container).stroke(Stroke::new(1.0, m.outline_variant)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 3.0;
@@ -51,8 +56,9 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
                     };
                     ui.label(RichText::new(format!("{} · {range}", crate::calendar::short_date(c.start.date(), en))).size(12.0).color(m.on_surface_variant));
                     ui.horizontal(|ui| {
-                        if let Some((url, service)) = &c.join {
-                            if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary)).fill(m.primary)).clicked() && agenda::is_safe_url(url) {
+                        // кнопка — только для ссылки, которую можно открыть (раньше небезопасная показывалась и не работала)
+                        if let Some((url, service)) = c.join.as_ref().filter(|(u, _)| agenda::is_safe_url(u)) {
+                            if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary)).fill(m.primary)).clicked() {
                                 app.os.open_url(url);
                                 dismiss.push(c.key.clone());
                             }
@@ -67,8 +73,20 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
                 });
                 ui.add_space(4.0);
             }
+            // больше четырёх — не прячем молча: сколько ещё ждёт и «Закрыть все»
+            if more > 0 {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tv("Ещё напоминаний: {n}", &[("n", &more.to_string())])).size(12.0).color(m.on_surface_variant));
+                    if ui.button(t("Закрыть все")).clicked() {
+                        dismiss_all = true;
+                    }
+                });
+            }
         });
     });
+    if dismiss_all {
+        app.reminders.dismiss_all();
+    }
     for key in dismiss {
         app.reminders.dismiss(&key);
     }
@@ -130,11 +148,24 @@ mod tests {
         let mut c = card("x", 5, 5, Some(("javascript:alert(1)", "Zoom")));
         c.end = None;
         app.reminders.cards = vec![c];
+        let h = window(app);
+        assert!(h.query_by_label("Подключиться · Zoom").is_none(), "небезопасная ссылка — кнопки нет");
+        assert!(!k.os.called("url"));
+    }
+
+    #[test]
+    fn more_than_four_says_how_many_wait_and_closes_all() {
+        let (mut app, _k) = testkit::app("notify-more");
+        app.reminders.cards = (0..6).map(|i| card(&i.to_string(), 10, 10 + i, None)).collect();
         let mut h = window(app);
-        if let Some(b) = h.query_by_label("Подключиться · Zoom") {
-            b.click();
-            h.run();
-        }
-        assert!(!k.os.called("url"), "небезопасная ссылка не открывается");
+        assert_eq!(h.get_all_by_label("Закрыть").count(), 4, "на экране четыре карточки");
+        assert!(h.query_by_label("Ещё напоминаний: 2").is_some());
+        // закрыли одну — пятая заняла её место
+        h.get_all_by_label("Закрыть").next().unwrap().click();
+        h.run();
+        assert!(h.query_by_label("Ещё напоминаний: 1").is_some());
+        h.get_by_label("Закрыть все").click();
+        h.run();
+        assert!(h.state().reminders.cards.is_empty());
     }
 }

@@ -783,6 +783,18 @@ impl AppConfig {
     }
 }
 
+/// Новый id вида `<prefix>-<время>`, которого ещё нет в списке (`taken`): два добавления в одну миллисекунду
+/// раньше давали одинаковые id, и правка или удаление одного задевали другой.
+pub fn unique_id(prefix: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = format!("{prefix}-{:x}", chrono::Utc::now().timestamp_millis());
+    let (mut id, mut n) = (base.clone(), 0);
+    while taken(&id) {
+        n += 1;
+        id = format!("{base}-{n}");
+    }
+    id
+}
+
 /// `%APPDATA%`. В тестах — своя временная папка: тесты никогда не трогают настоящие данные пользователя.
 pub fn appdata() -> PathBuf {
     #[cfg(test)]
@@ -1243,5 +1255,20 @@ mod tests {
         let before = c.to_json();
         c.normalize();
         assert_eq!(c.to_json(), before, "допустимые значения нормализация не трогает");
+    }
+
+    #[test]
+    fn new_ids_never_repeat() {
+        let mut ids: Vec<String> = vec![];
+        for _ in 0..5 {
+            let id = unique_id("ck", |x| ids.iter().any(|i| i == x));
+            assert!(id.starts_with("ck-"));
+            ids.push(id);
+        }
+        let mut uniq = ids.clone();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 5, "пять добавлений подряд — пять разных id");
+        // занятые id пропускаются по порядку
+        assert!(unique_id("x", |x| !x.ends_with("-2")).ends_with("-2"));
     }
 }

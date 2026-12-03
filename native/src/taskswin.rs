@@ -21,6 +21,17 @@ pub struct TasksUi {
     focus_input: bool,
     /// Новый пункт чек-листа
     check_input: String,
+    /// Последнее удаление — его можно отменить кнопкой «Отменить» (пока не удалили что-то ещё или не закрыли полосу)
+    undo: Option<Undo>,
+}
+
+/// Что удалено и откуда — для «Отменить».
+#[derive(Clone, Debug, PartialEq)]
+enum Undo {
+    /// Задача и дата, под которой она хранилась
+    Task(NaiveDate, crate::tasks::Note),
+    /// Пункты чек-листа с их местами в списке (по возрастанию)
+    Checks(Vec<(usize, crate::config::ChecklistItem)>),
 }
 
 #[derive(Clone, Default)]
@@ -52,6 +63,53 @@ fn icon_button(ui: &mut Ui, g: char, tip: &str) -> bool {
     let resp = ui.add(Button::new(RichText::new(g.to_string()).family(fonts::icons())).frame(false));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
     resp.on_hover_text(tip).clicked()
+}
+
+/// Время окончания годится, только если есть начало и конец позже него.
+fn end_after(start: Option<&str>, end: Option<String>) -> Option<String> {
+    end.filter(|e| start.is_some_and(|s| e.as_str() > s))
+}
+
+/// Вернуть удалённое на место.
+fn restore(app: &mut App, undo: Undo) {
+    match undo {
+        Undo::Task(base, note) => {
+            tasks::add(&mut app.notes, base, note);
+            app.notes_changed();
+        }
+        Undo::Checks(list) => {
+            for (i, item) in list {
+                let i = i.min(app.cfg.checklist.items.len());
+                app.cfg.checklist.items.insert(i, item);
+            }
+        }
+    }
+}
+
+/// Полоса «Задача удалена · Отменить».
+fn undo_bar(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
+    let Some(undo) = st.undo.clone() else { return };
+    let text = match &undo {
+        Undo::Task(..) => t("Задача удалена"),
+        Undo::Checks(list) if list.len() == 1 => t("Пункт удалён"),
+        Undo::Checks(list) => tv("Удалено пунктов: {n}", &[("n", &list.len().to_string())]),
+    };
+    Frame::new().fill(m.inverse_surface).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(text).color(m.inverse_on_surface));
+            if ui.add(Button::new(RichText::new(t("Отменить")).color(m.inverse_on_surface).family(fonts::ui_bold())).frame(false)).clicked() {
+                restore(app, undo);
+                st.undo = None;
+            }
+            let close = t("Закрыть");
+            let resp = ui.add(Button::new(RichText::new("✕").color(m.inverse_on_surface)).frame(false));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &close));
+            if resp.clicked() {
+                st.undo = None;
+            }
+        });
+    });
+    ui.add_space(8.0);
 }
 
 /// «ЧЧ:ММ» из поля ввода или None, если пусто / не время.
@@ -93,6 +151,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Задачи не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
                 ui.add_space(8.0);
             }
+            undo_bar(ui, app, st, &m);
             day(ui, app, st, &m)
         });
     });
@@ -167,13 +226,16 @@ fn checklist(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let done = app.cfg.checklist.items.iter().filter(|x| x.done).count();
             if done > 0 && ui.add(Button::new(tv("Удалить выполненные ({n})", &[("n", &done.to_string())])).frame(false)).clicked() {
+                let gone = app.cfg.checklist.items.iter().cloned().enumerate().filter(|(_, x)| x.done).collect();
                 app.cfg.checklist.items.retain(|x| !x.done);
+                st.undo = Some(Undo::Checks(gone));
             }
         });
     });
     let resp = ui.add(TextEdit::singleline(&mut st.check_input).hint_text(t("Новый пункт — Enter")).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)));
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.check_input.trim().is_empty() {
-        app.cfg.checklist.items.push(crate::config::ChecklistItem { id: format!("ck-{:x}", chrono::Utc::now().timestamp_millis()), text: st.check_input.trim().to_string(), done: false });
+        let id = crate::config::unique_id("ck", |x| app.cfg.checklist.items.iter().any(|c| c.id == x));
+        app.cfg.checklist.items.push(crate::config::ChecklistItem { id, text: st.check_input.trim().to_string(), done: false });
         st.check_input.clear();
         resp.request_focus();
     }
@@ -197,7 +259,8 @@ fn checklist(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         }
     });
     if let Some(i) = remove {
-        app.cfg.checklist.items.remove(i);
+        let item = app.cfg.checklist.items.remove(i);
+        st.undo = Some(Undo::Checks(vec![(i, item)]));
     }
 }
 
@@ -238,6 +301,10 @@ fn day(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         if !hint.is_empty() {
             ui.label(RichText::new(tv("Распознано: {x}", &[("x", &hint.join(" · "))])).size(12.0).color(m.on_surface_variant));
         }
+        // фраза — только дата и время: задача не создастся, пока нет названия (раньше Enter молча ничего не делал)
+        if p.title.is_empty() {
+            ui.label(RichText::new(t("Допишите, что нужно сделать")).size(12.0).color(m.error));
+        }
     }
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         if let Some(p) = parsed.filter(|p| !p.title.is_empty()) {
@@ -248,8 +315,9 @@ fn day(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
             app.selected = p.date;
             app.month = (p.date.year(), p.date.month());
             st.input.clear();
-            st.focus_input = true;
         }
+        // поле остаётся в фокусе: можно сразу вводить следующую задачу или дописать название
+        st.focus_input = true;
     }
     ui.add_space(8.0);
 
@@ -318,6 +386,8 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                 let icon = icon_button;
                 if let Some((id, base)) = &key {
                     if icon(ui, '\u{E74D}', "Удалить") {
+                        // повторяющаяся удаляется вся серия — тем важнее «Отменить»
+                        st.undo = tasks::find_mut(&mut app.notes, *base, id).map(|n| Undo::Task(*base, n.clone()));
                         tasks::remove(&mut app.notes, *base, id);
                         app.notes_changed();
                     }
@@ -373,15 +443,22 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         ui.add(TextEdit::singleline(&mut d.tags).hint_text(t("Теги через пробел")).desired_width(f32::INFINITY));
     });
     ui.add(TextEdit::multiline(&mut d.description).hint_text(t("Описание, ссылка на встречу")).desired_width(f32::INFINITY).desired_rows(2));
+    // окончание раньше начала — подсказка, и сохранить нельзя, пока не исправят (раньше такое время сохранялось)
+    let (start, end) = (clean_time(&d.time), clean_time(&d.end_time));
+    // без начала задача — на весь день, окончание тогда просто не сохраняется
+    let bad_end = start.is_some() && end.is_some() && end_after(start.as_deref(), end).is_none();
+    if bad_end {
+        ui.label(RichText::new(t("Окончание должно быть позже начала")).size(12.0).color(m.error));
+    }
     let mut close = false;
     ui.horizontal(|ui| {
         // без названия сохранять нечего — кнопка недоступна (раньше нажатие молча ничего не делало)
-        if ui.add_enabled(!d.text.trim().is_empty(), Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() {
+        if ui.add_enabled(!d.text.trim().is_empty() && !bad_end, Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() {
             // задача могла исчезнуть, пока открыт редактор, — тогда сохранять нечего
             tasks::find_mut(&mut app.notes, *base, id).into_iter().for_each(|n| {
                 n.text = d.text.trim().to_string();
                 n.time = clean_time(&d.time);
-                n.end_time = n.time.as_ref().and(clean_time(&d.end_time));
+                n.end_time = end_after(n.time.as_deref(), clean_time(&d.end_time));
                 n.description = (!d.description.trim().is_empty()).then(|| d.description.trim().to_string());
                 n.priority = (d.priority > 0).then_some(d.priority);
                 let tags: Vec<String> = d.tags.split_whitespace().map(|x| x.trim_start_matches('#').to_string()).filter(|x| !x.is_empty()).collect();
@@ -700,5 +777,95 @@ mod ui_tests {
         let mut h = harness(app);
         type_into(&mut h, QUICK, "Купить хлеб");
         assert!(h.query_by_label_contains("Распознано:").is_none(), "распознавать нечего — подсказки нет");
+    }
+
+    #[test]
+    fn deleted_task_and_checklist_items_can_be_brought_back() {
+        let t = today() + chrono::Duration::days(2);
+        let mut data = tasks::NotesData::default();
+        let mut n = note("Отчёт");
+        n.repeat = Some(Repeat::Weekly);
+        tasks::add(&mut data, t, n.clone());
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.checklist.items = vec![
+            crate::config::ChecklistItem { id: "a".into(), text: "Раз".into(), done: true },
+            crate::config::ChecklistItem { id: "b".into(), text: "Два".into(), done: false },
+            crate::config::ChecklistItem { id: "c".into(), text: "Три".into(), done: true },
+        ];
+        let (mut app, _k) = testkit::app_with("tasks-undo", cfg, data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        // задача: удалить → «Задача удалена · Отменить» → вернулась та же, со всеми полями
+        h.get_all_by_label("Удалить").last().unwrap().click();
+        h.run();
+        assert!(notes(&h, t).is_empty());
+        assert!(h.query_by_label("Задача удалена").is_some());
+        h.get_by_label("Отменить").click();
+        h.run();
+        assert_eq!(notes(&h, t), vec![n]);
+        assert!(h.query_by_label("Задача удалена").is_none());
+        // «Удалить выполненные» → отменить: пункты на прежних местах
+        h.get_by_label("Удалить выполненные (2)").click();
+        h.run();
+        assert!(h.query_by_label("Удалено пунктов: 2").is_some());
+        h.get_by_label("Отменить").click();
+        h.run();
+        let ids: Vec<String> = h.state().cfg.checklist.items.iter().map(|x| x.id.clone()).collect();
+        assert_eq!(ids, vec!["a", "b", "c"]);
+        // один пункт: удалить и закрыть полосу — удаление остаётся
+        h.get_all_by_label("Удалить").next().unwrap().click();
+        h.run();
+        assert!(h.query_by_label("Пункт удалён").is_some());
+        h.get_by_label("Закрыть").click();
+        h.run();
+        assert_eq!(h.state().cfg.checklist.items.len(), 2);
+        assert!(h.query_by_label("Пункт удалён").is_none());
+    }
+
+    #[test]
+    fn end_time_must_be_after_start() {
+        assert_eq!(end_after(Some("10:00"), Some("11:00".into())), Some("11:00".into()));
+        assert_eq!(end_after(Some("10:00"), Some("09:00".into())), None);
+        assert_eq!(end_after(Some("10:00"), Some("10:00".into())), None);
+        assert_eq!(end_after(None, Some("11:00".into())), None);
+        let t = today() + chrono::Duration::days(3);
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t, Note { time: Some("10:00".into()), ..note("Встреча") });
+        let (mut app, _k) = testkit::app_with("tasks-end-time", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        h.get_by_label("Изменить").click();
+        h.run();
+        input(&h, "16:00").focus();
+        h.run();
+        input(&h, "16:00").type_text("09:30");
+        h.run();
+        assert!(h.query_by_label("Окончание должно быть позже начала").is_some());
+        assert!(h.get_by_label("Сохранить").accesskit_node().is_disabled());
+        // стёрли начало — задача на весь день: сохранить можно, окончание не сохраняется
+        h.get(by().role(Role::TextInput).value("10:00")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        assert!(h.query_by_label("Окончание должно быть позже начала").is_none());
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let n = &notes(&h, t)[0];
+        assert_eq!((n.time.as_deref(), n.end_time.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn phrase_without_a_title_asks_for_one_and_keeps_focus() {
+        let (mut app, _k) = testkit::app("tasks-no-title");
+        app.open_tasks(today());
+        let mut h = harness(app);
+        type_into(&mut h, QUICK, "завтра 15:00");
+        assert!(h.query_by_label("Допишите, что нужно сделать").is_some());
+        h.key_press(egui::Key::Enter);
+        h.run();
+        h.run();
+        // введённое не потерялось, фокус остался в поле
+        assert!(h.get(by().role(Role::TextInput).value("завтра 15:00")).is_focused());
     }
 }

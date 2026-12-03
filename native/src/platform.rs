@@ -30,7 +30,7 @@ struct TrayMenu {
     settings: MenuItem,
     calendar: MenuItem,
     lock: CheckMenuItem,
-    click_through: CheckMenuItem,
+    click_through: MenuItem,
     through_on: std::cell::Cell<bool>,
     rescue: MenuItem,
     toggle: MenuItem,
@@ -48,8 +48,8 @@ impl TrayMenu {
             rescue: MenuItem::with_id("rescue", t("Вернуть виджет на экран"), true, None),
             toggle: MenuItem::with_id("toggle", t("Показать / скрыть виджет"), true, None),
             lock: CheckMenuItem::with_id("lock", t("Закрепить позицию"), true, locked, None),
-            // включённое состояние видно по подписи («Вернуть клики»), флажок не ставится никогда
-            click_through: CheckMenuItem::with_id("through", t("Клики сквозь виджет"), true, false, None),
+            // обычный пункт: состояние видно по подписи («Вернуть клики»); у флажка при нажатии мелькала галочка
+            click_through: MenuItem::with_id("through", t("Клики сквозь виджет"), true, None),
             through_on: std::cell::Cell::new(false),
             autostart: CheckMenuItem::with_id("autostart", t("Автозапуск с Windows"), true, autostart, None),
             quit: MenuItem::with_id("quit", t("Выход"), true, None),
@@ -85,7 +85,6 @@ impl TrayMenu {
     /// «Клики сквозь виджет» ↔ «Вернуть клики»: включённое состояние видно по самой подписи, флажок не нужен.
     fn set_click_through(&self, v: bool) {
         self.through_on.set(v);
-        self.click_through.set_checked(false);
         self.click_through.set_text(t(if v { "Вернуть клики" } else { "Клики сквозь виджет" }));
     }
 
@@ -346,13 +345,43 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "WorldClockWidgetNative";
 
 pub fn autostart_enabled() -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
-    winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(RUN_NAME)).is_ok()
+    autostart_command().is_some()
 }
 
 /// Команда автозапуска: путь в кавычках (в нём бывают пробелы) и `--autostart`.
 fn autostart_value(exe: &std::path::Path) -> String {
     format!("\"{}\" --autostart", exe.display())
+}
+
+/// Путь программы из команды автозапуска: `"C:\…\WorldClockWidget-0.0.7.exe" --autostart` → путь.
+fn autostart_path(value: &str) -> Option<std::path::PathBuf> {
+    let v = value.trim();
+    let path = match v.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => v.split(" --").next().unwrap_or(v),
+    };
+    (!path.trim().is_empty()).then(|| std::path::PathBuf::from(path.trim()))
+}
+
+/// Автозапуск указывает на файл, которого больше нет (выпуски называются `WorldClockWidget-<версия>.exe`: после
+/// перехода на новую версию запись вела на удалённый старый файл, а переключатель всё равно показывал «вкл.»).
+fn autostart_is_stale(value: &str, exists: impl Fn(&std::path::Path) -> bool) -> bool {
+    autostart_path(value).is_some_and(|p| !exists(&p))
+}
+
+/// Текущая команда автозапуска из реестра (только чтение).
+fn autostart_command() -> Option<String> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(RUN_NAME)).ok()
+}
+
+/// При запуске: автозапуск включён, но ведёт на удалённый файл — переписать на эту программу. Копию, запущенную
+/// рядом (например, тестовую из `target`), запись не перехватывает: она меняется, только если прежнего файла нет.
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub fn repair_autostart() {
+    if autostart_command().is_some_and(|v| autostart_is_stale(&v, |p| p.exists())) {
+        let _ = set_autostart(true);
+    }
 }
 
 /// Выключить автозапуск, которого и так нет, — не ошибка.
@@ -753,8 +782,7 @@ mod tests {
         assert_eq!(order, ["calendar", "settings", "toggle", "rescue", "lock", "through", "autostart", "quit"]);
         assert_eq!(items.len(), 12, "с разделителями");
         assert_eq!(items.iter().filter(|k| matches!(k, MenuItemKind::Predefined(_))).count(), 4);
-        // включённые «клики сквозь» видны по подписи, флажка нет
-        assert!(!m.click_through.is_checked());
+        // включённые «клики сквозь» видны по подписи (это обычный пункт, не флажок)
         assert_eq!(m.click_through.text(), t("Вернуть клики"));
         assert!(m.lock.is_checked());
         assert!(!m.autostart.is_checked());
@@ -1030,5 +1058,18 @@ mod tests {
         let f = folder_command(std::path::Path::new(r"C:\Temp"));
         assert_eq!(f.get_program(), "explorer");
         assert_eq!(f.get_args().collect::<Vec<_>>(), [r"C:\Temp"]);
+    }
+
+    #[test]
+    fn autostart_pointing_to_a_removed_exe_is_detected() {
+        let v = autostart_value(std::path::Path::new(r"C:\Apps\WorldClockWidget-0.0.7.exe"));
+        assert_eq!(autostart_path(&v), Some(std::path::PathBuf::from(r"C:\Apps\WorldClockWidget-0.0.7.exe")));
+        assert_eq!(autostart_path(r"C:\Apps\w.exe --autostart"), Some(std::path::PathBuf::from(r"C:\Apps\w.exe")), "без кавычек");
+        assert_eq!(autostart_path("  "), None);
+        assert!(autostart_is_stale(&v, |_| false), "старого файла нет — пора переписать");
+        assert!(!autostart_is_stale(&v, |_| true), "файл на месте — запись не трогаем");
+        assert!(!autostart_is_stale("", |_| false));
+        // чтение настоящей записи ничего не меняет
+        assert_eq!(autostart_enabled(), autostart_command().is_some());
     }
 }
