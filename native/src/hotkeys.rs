@@ -10,7 +10,7 @@ const MOD_WIN: u32 = 0x0008;
 /// Удержание клавиши не повторяет действие
 const MOD_NOREPEAT: u32 = 0x4000;
 
-/// «Ctrl+Alt+W» → (модификаторы, код клавиши). Без модификатора или с неизвестной клавишей — None.
+/// «Ctrl+Alt+W» → (модификаторы, код клавиши). Без модификатора (кроме F1–F24) или с неизвестной клавишей — None.
 pub fn parse(acc: &str) -> Option<(u32, u32)> {
     let mut mods = 0;
     let mut key = None;
@@ -54,9 +54,51 @@ pub fn parse(acc: &str) -> Option<(u32, u32)> {
             }
         }
     }
-    // одна клавиша без модификатора перехватывала бы обычный ввод во всех программах
-    (mods != 0).then_some(())?;
-    Some((mods | MOD_NOREPEAT, key?))
+    let key = key?;
+    // одна клавиша без модификатора перехватывала бы обычный ввод во всех программах; F1–F24 — можно
+    (mods != 0 || (0x70..=0x87).contains(&key)).then_some(())?;
+    Some((mods | MOD_NOREPEAT, key))
+}
+
+/// Нажатие в поле записи сочетания → запись «Ctrl+Alt+W». None — так назначить нельзя (только модификатор,
+/// буква без модификатора, незнакомая клавиша).
+pub fn from_key(key: egui::Key, m: egui::Modifiers) -> Option<String> {
+    use egui::Key as K;
+    let name = match key {
+        K::ArrowUp => "Up".to_string(),
+        K::ArrowDown => "Down".into(),
+        K::ArrowLeft => "Left".into(),
+        K::ArrowRight => "Right".into(),
+        K::Space => "Space".into(),
+        K::Enter => "Enter".into(),
+        K::Tab => "Tab".into(),
+        K::Home => "Home".into(),
+        K::End => "End".into(),
+        K::PageUp => "PageUp".into(),
+        K::PageDown => "PageDown".into(),
+        K::Insert => "Insert".into(),
+        K::Delete => "Delete".into(),
+        // буквы, цифры (Num0 → «0») и F1–F24
+        k => k.name().trim_start_matches("Num").to_string(),
+    };
+    let mut parts: Vec<&str> = vec![];
+    if m.ctrl || m.command {
+        parts.push("Ctrl");
+    }
+    if m.alt {
+        parts.push("Alt");
+    }
+    if m.shift {
+        parts.push("Shift");
+    }
+    parts.push(&name);
+    let acc = parts.join("+");
+    parse(&acc).map(|_| acc)
+}
+
+/// Как показать сочетание: «Ctrl + Alt + W».
+pub fn display(acc: &str) -> String {
+    acc.split('+').map(str::trim).collect::<Vec<_>>().join(" + ")
 }
 
 pub struct Hotkeys {
@@ -159,6 +201,7 @@ mod tests {
     fn rejects_unsafe_or_broken_combinations() {
         assert_eq!(parse(""), None, "пусто — не назначено");
         assert_eq!(parse("W"), None, "без модификатора перехватывался бы обычный ввод");
+        assert_eq!(parse("Ctrl+W+F9"), None, "две клавиши");
         assert_eq!(parse("Ctrl+Alt"), None, "нет клавиши");
         assert_eq!(parse("Ctrl+A+B"), None, "две клавиши");
         assert_eq!(parse("Ctrl+F25"), None);
@@ -166,6 +209,31 @@ mod tests {
         assert_eq!(parse("Ctrl++"), None);
         assert_eq!(parse("Ctrl+F0"), None);
         assert_eq!(parse("Ctrl+Fx"), None);
+    }
+
+    #[test]
+    fn lone_function_key_is_allowed() {
+        assert_eq!(parse("F9"), Some((MOD_NOREPEAT, 0x78)));
+        assert_eq!(parse("Space"), None, "пробел без модификатора — обычный ввод");
+    }
+
+    #[test]
+    fn recorded_key_presses_become_accelerators() {
+        use egui::{Key, Modifiers};
+        let ctrl_alt = Modifiers { ctrl: true, alt: true, ..Default::default() };
+        assert_eq!(from_key(Key::W, ctrl_alt).as_deref(), Some("Ctrl+Alt+W"));
+        assert_eq!(from_key(Key::Q, Modifiers::ALT).as_deref(), Some("Alt+Q"));
+        assert_eq!(from_key(Key::Num5, Modifiers::COMMAND).as_deref(), Some("Ctrl+5"));
+        assert_eq!(from_key(Key::F9, Modifiers::NONE).as_deref(), Some("F9"));
+        assert_eq!(from_key(Key::ArrowUp, Modifiers::SHIFT).as_deref(), Some("Shift+Up"));
+        assert_eq!(from_key(Key::PageDown, Modifiers::CTRL).as_deref(), Some("Ctrl+PageDown"));
+        assert_eq!(from_key(Key::W, Modifiers::NONE), None, "буква без модификатора");
+        assert_eq!(from_key(Key::Minus, Modifiers::CTRL), None, "клавиши, которых нет в разборе");
+        for k in [Key::Space, Key::Enter, Key::Tab, Key::Home, Key::End, Key::PageUp, Key::Insert, Key::Delete, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight] {
+            let acc = from_key(k, Modifiers::ALT).unwrap();
+            assert!(parse(&acc).is_some(), "{acc}");
+        }
+        assert_eq!(display("Ctrl+Alt+W"), "Ctrl + Alt + W");
     }
 
     #[test]

@@ -354,6 +354,9 @@ pub struct App {
     /// Уменьшение виджета, чтобы он помещался на экране (1 — не нужно)
     fit: f32,
     hotkeys_saved: Vec<String>,
+    /// Идёт запись сочетания в настройках: свои глобальные клавиши отпущены (иначе нажатие ловит Windows,
+    /// а не поле записи). Продлевается каждый кадр, пока поле ждёт нажатия.
+    hotkeys_paused_until: Option<Instant>,
     pub update: std::sync::Arc<std::sync::Mutex<crate::update::State>>,
     /// Окна отдельных карточек: HWND и применённое к нему стекло
     card_glass: std::collections::HashMap<crate::view_cards::Card, (isize, bool, String)>,
@@ -468,6 +471,7 @@ impl App {
             test_tray: vec![],
             updates_running: false,
             hotkeys_saved: keys,
+            hotkeys_paused_until: None,
             update: p.update,
             last_pos: None,
             positioned: false,
@@ -570,7 +574,9 @@ impl App {
             self.save_at = None;
         }
         // Горячие клавиши: смена сочетаний в настройках и сработавшие нажатия
-        let keys = self.cfg.hotkeys.list();
+        let paused = self.hotkeys_paused_until.is_some_and(|t| Instant::now() < t);
+        let keys = if paused { vec![] } else { self.cfg.hotkeys.list() };
+        // часы перерисовываются каждую секунду — после записи сочетания клавиши займутся снова сами
         if keys != self.hotkeys_saved {
             self.os.hotkeys_update(keys.clone());
             self.hotkeys_saved = keys;
@@ -1605,6 +1611,11 @@ impl App {
         chrono::Local.timestamp_millis_opt(self.cfg.notifications.dnd_until).single().map(|t| crate::agenda::format_hm(t.naive_local(), self.cfg.format.hour12)).unwrap_or_default()
     }
 
+    /// Поле записи сочетания ждёт нажатия: отпустить свои глобальные клавиши на ближайшие полсекунды.
+    pub fn pause_hotkeys(&mut self) {
+        self.hotkeys_paused_until = Some(Instant::now() + Duration::from_millis(500));
+    }
+
     /// Какие горячие клавиши удалось занять (по порядку: режим, быстрый ввод, Pomodoro).
     pub fn hotkeys_ok(&self) -> Vec<bool> {
         self.os.hotkeys_ok()
@@ -2048,6 +2059,13 @@ mod app_tests {
         h.state_mut().cfg.hotkeys.quick_add = "Ctrl+Alt+J".into();
         h.step();
         assert!(k.os.called("hotkeys Ctrl+Alt+W,Ctrl+Alt+J,Ctrl+Alt+P"));
+        // запись сочетания в настройках: свои клавиши отпущены, потом заняты снова
+        h.state_mut().pause_hotkeys();
+        h.step();
+        assert!(k.os.called("hotkeys "));
+        h.state_mut().hotkeys_paused_until = Some(Instant::now() - Duration::from_millis(1));
+        h.step();
+        assert_eq!(k.os.count("hotkeys Ctrl+Alt+W,Ctrl+Alt+J,Ctrl+Alt+P"), 2);
         let mode = h.state().eff.view.mode.clone();
         *k.os.pressed.borrow_mut() = vec![0, 1, 2];
         h.step();

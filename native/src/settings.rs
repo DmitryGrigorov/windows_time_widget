@@ -31,6 +31,9 @@ pub struct SettingsUi {
     /// Включён ли автозапуск и когда это читали из реестра: не каждый кадр, а раз в 2 секунды (и сразу после
     /// переключения) — так видно и переключение из трея
     autostart: Option<(bool, Instant)>,
+    /// Поле горячей клавиши (номер), которое ждёт нажатия; `true` — последнее нажатие назначить нельзя
+    recording: Option<usize>,
+    recording_refused: bool,
 }
 
 impl SettingsUi {
@@ -187,6 +190,15 @@ fn seg<T: PartialEq + Clone>(ui: &mut Ui, m: &M3, value: &mut T, items: &[(T, St
         }
     });
     changed
+}
+
+/// Горячая клавиша по номеру строки в настройках (тот же порядок, что `Hotkeys::list`).
+fn hotkey_slot(h: &mut crate::config::Hotkeys, i: usize) -> &mut String {
+    match i {
+        0 => &mut h.cycle_mode,
+        1 => &mut h.quick_add,
+        _ => &mut h.pomodoro_toggle,
+    }
 }
 
 fn str_items(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -1183,13 +1195,66 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             }
         });
     });
-    section(ui, m, ic::TUNE, "Горячие клавиши", Some("Работают в любой программе. Пустое поле — не назначено"), |ui| {
+    section(ui, m, ic::TUNE, "Горячие клавиши", Some("Работают в любой программе. Нажмите на поле и затем нужное сочетание; × — сбросить"), |ui| {
         let ok = app.hotkeys_ok();
-        let h = &mut app.cfg.hotkeys;
-        for (i, (label, value)) in [("Следующий режим виджета", &mut h.cycle_mode), ("Быстрая задача", &mut h.quick_add), ("Pomodoro: старт / пауза", &mut h.pomodoro_toggle)].into_iter().enumerate() {
-            let bad = !value.trim().is_empty() && !ok.get(i).copied().unwrap_or(true);
-            row(ui, m, label, bad.then_some("Сочетание занято другой программой или записано неверно"), |ui| {
-                ui.add(TextEdit::singleline(value).hint_text("Ctrl+Alt+W").desired_width(160.0).margin(vec2(10.0, 8.0)).text_color(if bad { m.error } else { m.on_surface }));
+        // поле ждёт нажатия: клавиши забираем раньше всех (Tab, Enter и прочее не уходят окну), свои глобальные
+        // сочетания на это время отпущены — иначе нажатие перехватила бы Windows
+        if let Some(i) = st.recording {
+            app.pause_hotkeys();
+            let pressed = ui.ctx().input_mut(|inp| {
+                let mut got = None;
+                inp.events.retain(|e| match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        got = got.or(Some((*key, *modifiers)));
+                        false
+                    }
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+                    _ => true,
+                });
+                got
+            });
+            match pressed {
+                Some((egui::Key::Escape, _)) => st.recording = None,
+                Some((key, mods)) => match crate::hotkeys::from_key(key, mods) {
+                    Some(acc) => {
+                        *hotkey_slot(&mut app.cfg.hotkeys, i) = acc;
+                        st.recording = None;
+                        st.recording_refused = false;
+                    }
+                    None => st.recording_refused = true,
+                },
+                None => {}
+            }
+        }
+        for (i, label) in ["Следующий режим виджета", "Быстрая задача", "Pomodoro: старт / пауза"].into_iter().enumerate() {
+            let value = hotkey_slot(&mut app.cfg.hotkeys, i);
+            let rec = st.recording == Some(i);
+            let bad = !rec && !value.trim().is_empty() && !ok.get(i).copied().unwrap_or(true);
+            let hint = if rec && st.recording_refused {
+                Some("Буквы, цифры и стрелки — только вместе с Ctrl, Alt или Shift. Esc — отмена")
+            } else if rec {
+                Some("Esc — отмена")
+            } else {
+                bad.then_some("Сочетание занято другой программой или записано неверно")
+            };
+            row(ui, m, label, hint, |ui| {
+                // справа налево: сначала кнопка сброса, потом поле
+                if !value.is_empty() && !rec && ui.add(Button::new(RichText::new("×").size(18.0).color(m.on_surface_variant)).frame(false)).on_hover_text(t("Сбросить")).clicked() {
+                    value.clear();
+                }
+                let (text, color) = if rec {
+                    (t("Нажмите клавишу или сочетание…"), m.primary)
+                } else if value.trim().is_empty() {
+                    (t("Не назначено"), m.on_surface_variant)
+                } else {
+                    (crate::hotkeys::display(value), if bad { m.error } else { m.on_surface })
+                };
+                let stroke = if rec { Stroke::new(2.0, m.primary) } else { Stroke::new(1.0, m.outline_variant) };
+                let field = Button::new(RichText::new(text).color(color)).min_size(vec2(200.0, 34.0)).fill(m.surface_container_highest).stroke(stroke);
+                if ui.add(field).on_hover_text(t("Нажмите, чтобы записать сочетание")).clicked() {
+                    st.recording = if rec { None } else { Some(i) };
+                    st.recording_refused = false;
+                }
             });
         }
         // клавиша, а не сочетание: работает, пока зажата (просьба пользователя 03.12 — искал её здесь)
@@ -1836,8 +1901,30 @@ mod ui_tests {
         switch(&mut h, "Автозапуск с Windows");
         assert!(has(&h, "нет доступа к реестру"));
         // горячая клавиша
-        retype(&mut h, "Ctrl+Alt+N", "Ctrl+Alt+Q");
-        assert_eq!(cfg(&h).hotkeys.quick_add, "Ctrl+Alt+Q");
+        // запись: нажать на поле, потом сочетание; буква без модификатора не принимается, Esc — отмена
+        click(&mut h, "Ctrl + Alt + N");
+        assert!(has(&h, "Нажмите клавишу или сочетание"));
+        h.key_press(egui::Key::W);
+        h.run();
+        assert!(has(&h, "Буквы, цифры и стрелки — только вместе"));
+        assert_eq!(cfg(&h).hotkeys.quick_add, "Ctrl+Alt+N");
+        h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Q);
+        h.run();
+        assert_eq!(cfg(&h).hotkeys.quick_add, "Alt+Q");
+        assert!(has(&h, "Alt + Q"));
+        click(&mut h, "Alt + Q");
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert_eq!(cfg(&h).hotkeys.quick_add, "Alt+Q", "Esc — без изменений");
+        assert!(!has(&h, "Нажмите клавишу или сочетание"));
+        click(&mut h, "Alt + Q");
+        click(&mut h, "Нажмите клавишу или сочетание…");
+        assert!(!has(&h, "Нажмите клавишу или сочетание"), "повторное нажатие на поле — отмена");
+        // × сбрасывает сочетание
+        h.get_all_by_label("×").nth(1).unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).hotkeys.quick_add, "");
+        assert!(has(&h, "Не назначено"));
         // обновления
         switch(&mut h, "Проверять новую версию");
         assert_ne!(cfg(&h).check_updates, AppConfig::default().check_updates);
