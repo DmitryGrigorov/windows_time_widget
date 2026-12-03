@@ -1,6 +1,6 @@
 [package]
 name = "world-clock-widget"
-version = "0.0.9"
+version = "0.0.10"
 edition = "2021"
 description = "Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
