@@ -71,36 +71,32 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Число из одной-двух цифр.
+fn small_num(s: &str) -> Option<u32> {
+    (digits(s) && s.len() <= 2).then(|| s.bytes().fold(0, |n, b| n * 10 + u32::from(b - b'0')))
+}
+
 /// «15:30», «15.30», «3pm», «3:15pm», «15ч» → «ЧЧ:ММ».
 fn parse_time(s: &str) -> Option<String> {
     let w = lower(s);
     for (suffix, pm) in [("am", false), ("pm", true)] {
         if let Some(body) = w.strip_suffix(suffix) {
             let (h, m) = body.split_once([':', '.']).unwrap_or((body, "00"));
-            if !digits(h) || h.len() > 2 || m.len() != 2 || !digits(m) {
-                return None;
-            }
-            let h = h.parse::<u32>().ok()? % 12 + if pm { 12 } else { 0 };
-            return Some(format!("{h:02}:{m}"));
+            let h = small_num(h).filter(|_| m.len() == 2 && digits(m))?;
+            return Some(format!("{:02}:{m}", h % 12 + if pm { 12 } else { 0 }));
         }
     }
     if let Some((h, m)) = w.split_once([':', '.']) {
-        if digits(h) && h.len() <= 2 && m.len() == 2 && digits(m) && h.parse::<u32>().ok()? < 24 && m.parse::<u32>().ok()? < 60 {
-            return Some(format!("{:02}:{m}", h.parse::<u32>().ok()?));
-        }
-        return None;
+        let h = small_num(h).filter(|&h| h < 24 && m.len() == 2 && small_num(m).is_some_and(|m| m < 60))?;
+        return Some(format!("{h:02}:{m}"));
     }
-    if let Some(h) = w.strip_suffix('ч') {
-        if digits(h) && h.len() <= 2 && h.parse::<u32>().ok()? < 24 {
-            return Some(format!("{:02}:00", h.parse::<u32>().ok()?));
-        }
-    }
-    None
+    let h = small_num(w.strip_suffix('ч')?).filter(|&h| h < 24)?;
+    Some(format!("{h:02}:00"))
 }
 
 /// Часы без минут («10») — допустимы только рядом с предлогом.
 fn bare_hour(s: &str) -> Option<String> {
-    (digits(s) && s.len() <= 2).then(|| s.parse::<u32>().ok()).flatten().filter(|h| *h < 24).map(|h| format!("{h:02}:00"))
+    small_num(s).filter(|h| *h < 24).map(|h| format!("{h:02}:00"))
 }
 
 /// Выглядит ли слово как время (форма, а не значение): «12.11», «3pm», «15ч».
@@ -432,6 +428,13 @@ mod tests {
         assert_eq!(p("купить 5 яблок").time, None);
         assert_eq!(p("купить 5 яблок").title, "купить 5 яблок");
         assert_eq!(p("Созвон 25:99").time, None);
+        assert_eq!(p("Созвон 23:60").time, None);
+        assert_eq!(p("Созвон 9:5").time, None);
+        assert_eq!(p("call at 123pm").time, None);
+        assert_eq!(p("call at 3:5pm").time, None);
+        assert_eq!(p("call at xpm").time, None);
+        assert_eq!(p("встреча в 24ч").time, None);
+        assert_eq!(p("встреча в 123ч").time, None);
     }
 
     #[test]
@@ -442,6 +445,9 @@ mod tests {
         assert_eq!((t.time.as_deref(), t.end_time.as_deref(), t.title.as_str()), (Some("10:00"), Some("11:00"), "планёрка"));
         let t = p("meeting from 9:30 to 10:15");
         assert_eq!((t.time.as_deref(), t.end_time.as_deref(), t.title.as_str()), (Some("09:30"), Some("10:15"), "meeting"));
+        // «с 10-12» одним словом: голые часы после предлога
+        let t = p("приём с 10-12");
+        assert_eq!((t.time.as_deref(), t.end_time.as_deref(), t.title.as_str()), (Some("10:00"), Some("12:00"), "приём"));
         let t = p("обед 13:00 – 14:00");
         assert_eq!((t.time.as_deref(), t.end_time.as_deref(), t.title.as_str()), (Some("13:00"), Some("14:00"), "обед"));
         // «3-4» без предлога — не время, а часть названия
@@ -517,6 +523,7 @@ mod tests {
         assert_eq!(p("(Созвон 20:30)").title, "(Созвон)");
         assert_eq!(p("(Созвон 20:30)").time.as_deref(), Some("20:30"));
         assert_eq!(p("Созвон (20:30)").title, "Созвон");
+        assert_eq!(p("Созвон [20:30]").title, "Созвон");
         assert_eq!(p("отчёт, завтра").title, "отчёт,");
         assert_eq!(p("#работа #срочно-важно отчёт").tags, vec!["работа".to_string(), "срочно-важно".to_string()]);
     }

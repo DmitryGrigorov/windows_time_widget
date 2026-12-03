@@ -40,7 +40,8 @@ pub fn parse_hex(hex: &str) -> Option<Color32> {
     if h.len() != 6 {
         return None;
     }
-    let n = u32::from_str_radix(h, 16).ok()?;
+    // по цифре: `from_str_radix` пропустил бы знак («#+12345»)
+    let n = h.chars().try_fold(0u32, |n, c| Some(n * 16 + c.to_digit(16)?))?;
     Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
 }
 
@@ -147,6 +148,8 @@ mod tests {
         assert_eq!(parse_hex("3F51B5"), None);
         assert_eq!(parse_hex("#3F5"), None);
         assert_eq!(parse_hex("red"), None);
+        assert_eq!(parse_hex("#GG0000"), None);
+        assert_eq!(parse_hex("#+12345"), None);
     }
 
     #[test]

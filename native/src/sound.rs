@@ -48,8 +48,8 @@ fn strike(out: &mut [f32], partials: &[(f32, f32, f32)], gain: f32, at: f32) {
     let start = (at * RATE as f32) as usize;
     for &(f, g, d) in partials {
         let n = ((d + 0.05) * RATE as f32) as usize;
-        for i in 0..n {
-            let Some(s) = out.get_mut(start + i) else { break };
+        // хвост, не влезший в буфер, отбрасывается
+        for (i, s) in out.iter_mut().skip(start).take(n).enumerate() {
             let t = i as f32 / RATE as f32;
             // атака 15 мс, затем экспоненциальное затухание до тишины к `d`
             let env = if t < 0.015 { t / 0.015 } else { (-(t - 0.015) / d * 9.2).exp() } * g;

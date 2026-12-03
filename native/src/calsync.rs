@@ -244,6 +244,14 @@ mod tests {
         // запись с испорченным временем пропускается, остальное читается
         let broken = text.replace("2026-12-01T11:30:00", "когда-нибудь");
         assert_eq!(cache_from_json(&broken, &sources)[0].2.len(), 0);
+        // без начала, с испорченным началом, без конца — тоже пропускаются
+        let partial = r#"{"a":{"url":"https://example.com/a.ics","events":[
+            {"id":"1","end":"2026-12-01T11:30:00"},
+            {"id":"2","start":"вчера","end":"2026-12-01T11:30:00"},
+            {"id":"3","start":"2026-12-01T10:30:00"},
+            {"id":"4","start":"2026-12-01T10:30:00","end":"2026-12-01T11:30:00"}]}}"#;
+        let back = cache_from_json(partial, &sources);
+        assert_eq!(back[0].2.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["4"]);
     }
 
     #[test]

@@ -67,7 +67,8 @@ pub fn day_relation_label(rel: i32, en: bool) -> String {
         0 => translate("Сегодня", en),
         1 => translate("Завтра", en),
         -1 => translate("Вчера", en),
-        n => fill(translate("{n} дн.", en), &[("n", &if n > 0 { format!("+{n}") } else { n.to_string() })]),
+        // минус — типографский «−», как в разнице часов (`format_diff`)
+        n => fill(translate("{n} дн.", en), &[("n", &format!("{}{}", if n > 0 { "+" } else { "−" }, n.abs()))]),
     }
 }
 
@@ -191,6 +192,10 @@ mod tests {
         assert_eq!(day_relation_label(1, true), "Tomorrow");
         assert_eq!(day_relation_label(-1, false), "Вчера");
         assert_eq!(day_relation_label(2, false), "+2 дн.");
+        // между Киритимати (UTC+14) и островом Бейкер (UTC−12) — двое суток
+        let rel = day_relation(at(2026, 11, 30, 10, 30, 0), "Etc/GMT+12", "Pacific/Kiritimati");
+        assert_eq!(rel, -2);
+        assert_eq!(day_relation_label(rel, false), "−2 дн.");
     }
 
     #[test]
