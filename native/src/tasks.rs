@@ -259,6 +259,23 @@ mod tests {
         assert!(notes.is_empty());
     }
 
+    #[test]
+    fn actions_on_missing_day_or_task_change_nothing() {
+        let mut notes = NotesData::new();
+        let base = d(2026, 11, 30);
+        add(&mut notes, base, Note { id: "one".into(), text: "Разовая".into(), ..Default::default() });
+        let before = notes.clone();
+        // день без задач и чужой id — ни паники, ни новых записей
+        assert!(find_mut(&mut notes, d(2026, 12, 1), "one").is_none());
+        toggle_done(&mut notes, d(2026, 12, 1), "one", base);
+        toggle_done(&mut notes, base, "нет-такой", base);
+        move_to(&mut notes, d(2026, 12, 1), "one", d(2026, 12, 5));
+        move_to(&mut notes, base, "нет-такой", d(2026, 12, 5));
+        move_to(&mut notes, base, "one", base);
+        remove(&mut notes, d(2026, 12, 1), "one");
+        assert_eq!(notes, before);
+    }
+
     fn note(id: &str, text: &str) -> Note {
         Note { id: id.into(), text: text.into(), created_at: 1, ..Default::default() }
     }

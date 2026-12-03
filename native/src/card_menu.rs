@@ -267,7 +267,7 @@ mod tests {
         assert_eq!((cfg.card_scale.calendar, cfg.card_scale.clocks), (130.0, 100.0));
         assert!(apply_scale(&mut cfg, "s:clocks:999"));
         assert_eq!(cfg.card_scale.clocks, 200.0, "не больше 200 %");
-        assert!(!apply_scale(&mut cfg, "s:radar:100") && !apply_scale(&mut cfg, "m:lock"));
+        assert!(!apply_scale(&mut cfg, "s:radar:100") && !apply_scale(&mut cfg, "m:lock") && !apply_scale(&mut cfg, "s:calendar"));
         reset_cards_look(&mut cfg);
         assert_eq!(cfg.card_scale, crate::config::CardScale::default());
     }

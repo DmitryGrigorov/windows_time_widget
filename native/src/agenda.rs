@@ -462,6 +462,15 @@ mod tests {
     }
 
     #[test]
+    fn notes_under_a_broken_date_key_are_ignored() {
+        let today = d(2026, 11, 30);
+        let mut s = snap(vec![(d(2026, 11, 29), note("y", "Вчера", None, None)), (today, note("t", "Сегодня", None, None))]);
+        s.notes.insert("не-дата".into(), vec![note("x", "Мусор", None, None)]);
+        assert_eq!(titles(&items_for_day(&s, true, false, today)), vec!["Сегодня"]);
+        assert_eq!(titles(&overdue_items(&s, true, today, 30)), vec!["Вчера"]);
+    }
+
+    #[test]
     fn external_events_overlap_days() {
         let day = d(2026, 11, 30);
         let mut s = Snapshot::default();
@@ -521,7 +530,7 @@ mod tests {
     #[test]
     fn badly_written_time_makes_an_all_day_task() {
         let day = d(2026, 12, 3);
-        for bad in ["9", "9:5", "123:00", ":30", "9:300"] {
+        for bad in ["9", "9:5", "123:00", ":30", "9:300", "ab:00", "10:xx", "25:00", "10:61"] {
             let s = snap(vec![(day, note("a", "Задача", Some(bad), None))]);
             let it = &items_for_day(&s, true, false, day)[0];
             assert!(it.all_day && it.start.is_none(), "время «{bad}» не разобрано — задача на весь день");
@@ -570,5 +579,7 @@ mod tests {
     #[test]
     fn plain_http_meeting_links_are_found_too() {
         assert_eq!(find_meeting_link(&["Созвон http://zoom.us/j/123"]).map(|l| l.1), Some("Zoom"));
+        // «http» без схемы (httpbin, слово в тексте) пропускается, ссылка дальше находится
+        assert_eq!(find_meeting_link(&["см. httpbin и https://meet.jit.si/room"]).map(|l| l.1), Some("Jitsi"));
     }
 }

@@ -95,12 +95,14 @@ fn parse_date_value(value: &str, tzid: Option<&str>, value_type: Option<&str>) -
     if !digits(v) {
         return None;
     }
-    let date = NaiveDate::from_ymd_opt(v[0..4].parse().ok()?, v[4..6].parse().ok()?, v[6..8].parse().ok()?)?;
+    // только из цифр (проверено выше и ниже) — число без разбора строки
+    let num = |s: &str| s.bytes().fold(0u32, |n, b| n * 10 + u32::from(b - b'0'));
+    let date = NaiveDate::from_ymd_opt(num(&v[0..4]) as i32, num(&v[4..6]), num(&v[6..8]))?;
     if v.len() == 8 || value_type == Some("DATE") {
         return Some(DateProp { wall: date.and_time(NaiveTime::MIN), zone: Zone::Floating, all_day: true });
     }
-    let t = v.get(9..15)?;
-    let time = NaiveTime::from_hms_opt(t[0..2].parse().ok()?, t[2..4].parse().ok()?, t[4..6].parse().ok()?)?;
+    let t = v.get(9..15).filter(|t| t.bytes().all(|b| b.is_ascii_digit()))?;
+    let time = NaiveTime::from_hms_opt(num(&t[0..2]), num(&t[2..4]), num(&t[4..6]))?;
     let zone = if v.ends_with('Z') { Zone::Named(chrono_tz::UTC) } else { resolve_tz(tzid) };
     Some(DateProp { wall: date.and_time(time), zone, all_day: false })
 }
@@ -181,7 +183,8 @@ fn parse_line(line: &str) -> Option<(String, HashMap<String, String>, String)> {
     })?;
     let (head, value) = (&line[..colon.0], &line[colon.0 + 1..]);
     let mut parts = head.split(';');
-    let name = parts.next()?.trim().to_uppercase();
+    // `split` всегда даёт хотя бы один кусок
+    let name = parts.next().unwrap_or_default().trim().to_uppercase();
     let params = parts.filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_uppercase(), v.trim().trim_matches('"').to_string())).collect();
     Some((name, params, value.to_string()))
 }
@@ -238,12 +241,21 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     next.and_then(|d| d.pred_opt()).map(|d| d.day()).unwrap_or(28)
 }
 
-/// День месяца для «n-го дня недели» (n < 0 — с конца): «2TU» — второй вторник, «-1FR» — последняя пятница.
-fn nth_weekday(y: i32, m: u32, wd: u32, n: i32) -> Option<u32> {
+/// n-й элемент списка (с 1; n < 0 — с конца; 0 — нет).
+fn nth<T: Copy>(list: &[T], n: i32) -> Option<T> {
+    let i = if n > 0 { n as usize - 1 } else { list.len().checked_sub(n.unsigned_abs() as usize)? };
+    list.get(i).copied()
+}
+
+/// Дни месяца с днём недели `wd`: n-й (n < 0 — с конца) или все (n = 0).
+/// «2TU» — второй вторник, «-1FR» — последняя пятница, «MO» — каждый понедельник.
+fn weekdays_in_month(y: i32, m: u32, wd: u32, n: i32) -> Vec<u32> {
     let dim = days_in_month(y, m);
     let days: Vec<u32> = (1..=dim).filter(|d| NaiveDate::from_ymd_opt(y, m, *d).is_some_and(|x| x.weekday().num_days_from_monday() == wd)).collect();
-    let i = if n > 0 { n as usize - 1 } else { days.len().checked_sub((-n) as usize)? };
-    days.get(i).copied()
+    if n == 0 {
+        return days;
+    }
+    nth(&days, n).into_iter().collect()
 }
 
 /// Экземпляры повторения: «настенные» времена в зоне события, не позже `limit` (во времени зоны `out`).
@@ -251,6 +263,9 @@ fn expand_rule(rule: &str, start: DateProp, limit: NaiveDateTime, out: Tz) -> Ve
     let parts: HashMap<String, String> = rule.split(';').filter_map(|p| p.split_once('=')).map(|(k, v)| (k.trim().to_uppercase(), v.trim().to_uppercase())).collect();
     let freq = parts.get("FREQ").map(String::as_str).unwrap_or("");
     let interval: i64 = parts.get("INTERVAL").and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(1);
+    // шаг больше всего промежутка до края окна даёт тот же результат (только первый экземпляр),
+    // а огромный шаг переполнял бы даты — ограничиваем; запас в 3 дня — на разницу зон (до 26 ч)
+    let interval = interval.min((limit - start.wall).num_days().max(0) + 3);
     let count: usize = parts.get("COUNT").and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
     let mut limit = limit;
     if let Some(until) = parts.get("UNTIL").and_then(|v| parse_date_value(v, None, None)) {
@@ -269,6 +284,8 @@ fn expand_rule(rule: &str, start: DateProp, limit: NaiveDateTime, out: Tz) -> Ve
     }).collect()).unwrap_or_default();
     let by_month_day: Vec<i32> = parts.get("BYMONTHDAY").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
     let by_month: Vec<u32> = parts.get("BYMONTH").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
+    // BYSETPOS (Outlook: «первый понедельник» = BYDAY=MO;BYSETPOS=1) — номера среди дней периода
+    let by_set_pos: Vec<i32> = parts.get("BYSETPOS").map(|v| v.split(',').filter_map(|d| d.trim().parse().ok()).collect()).unwrap_or_default();
 
     let s = start.wall;
     let time = s.time();
@@ -325,7 +342,7 @@ fn expand_rule(rule: &str, start: DateProp, limit: NaiveDateTime, out: Tz) -> Ve
                 for m in months {
                     let dim = days_in_month(y, m);
                     let mut days: Vec<u32> = if !by_day.is_empty() {
-                        by_day.iter().filter_map(|(wd, n)| if *n != 0 { nth_weekday(y, m, *wd, *n) } else { None }).collect()
+                        by_day.iter().flat_map(|(wd, n)| weekdays_in_month(y, m, *wd, *n)).collect()
                     } else if !by_month_day.is_empty() {
                         by_month_day.iter().map(|d| if *d < 0 { dim as i32 + d + 1 } else { *d }).filter(|d| *d >= 1 && *d <= dim as i32).map(|d| d as u32).collect()
                     } else if s.day() <= dim {
@@ -334,6 +351,12 @@ fn expand_rule(rule: &str, start: DateProp, limit: NaiveDateTime, out: Tz) -> Ve
                         vec![]
                     };
                     days.sort_unstable();
+                    days.dedup();
+                    if !by_set_pos.is_empty() {
+                        days = by_set_pos.iter().filter_map(|p| nth(&days, *p)).collect();
+                        days.sort_unstable();
+                        days.dedup();
+                    }
                     for d in days {
                         let Some(date) = NaiveDate::from_ymd_opt(y, m, d) else { continue };
                         if !push(date.and_time(time), &mut result) {
@@ -341,7 +364,8 @@ fn expand_rule(rule: &str, start: DateProp, limit: NaiveDateTime, out: Tz) -> Ve
                         }
                     }
                 }
-                let first = NaiveDate::from_ymd_opt(y, if yearly { 1 } else { ((s.month0() as i64 + k * interval) % 12) as u32 + 1 }, 1).unwrap_or(s.date());
+                // год за пределами календаря — тем более за краем окна
+                let Some(first) = NaiveDate::from_ymd_opt(y, if yearly { 1 } else { ((s.month0() as i64 + k * interval) % 12) as u32 + 1 }, 1) else { break };
                 if to_out(first.and_time(time), start.zone, out) > limit {
                     break;
                 }
@@ -427,10 +451,9 @@ pub fn parse_ics(text: &str, source_id: &str, from: NaiveDateTime, to: NaiveDate
             if excluded.contains(&at) {
                 continue;
             }
-            match overrides.get(&(uid.clone(), at)) {
-                Some(&oi) => {
-                    let o = &raw[oi];
-                    let Some(os) = date(o, "DTSTART") else { continue };
+            // переопределение без начала не годится — показываем обычный экземпляр
+            match overrides.get(&(uid.clone(), at)).and_then(|&oi| Some((&raw[oi], date(&raw[oi], "DTSTART")?))) {
+                Some((o, os)) => {
                     let o_start = to_out(os.wall, os.zone, out);
                     let o_dur = if o.props.contains_key("DTEND") { duration_of(o, &os, o_start) } else { dur };
                     emit(o, o_start, o_dur, os.all_day, &uid);
@@ -570,9 +593,11 @@ mod tests {
         assert_eq!(parse_duration("P1D"), Duration::days(1));
         assert_eq!(parse_duration("P1W"), Duration::days(7));
         assert_eq!(parse_duration("P1DT2H"), Duration::hours(26));
-        assert_eq!(nth_weekday(2026, 11, 4, -1), Some(27), "последняя пятница ноября 2026");
-        assert_eq!(nth_weekday(2026, 11, 0, 5), Some(30));
-        assert_eq!(nth_weekday(2026, 11, 1, 5), None);
+        assert_eq!(weekdays_in_month(2026, 11, 4, -1), vec![27], "последняя пятница ноября 2026");
+        assert_eq!(weekdays_in_month(2026, 11, 0, 5), vec![30]);
+        assert!(weekdays_in_month(2026, 11, 1, 5).is_empty());
+        assert!(weekdays_in_month(2026, 11, 4, -6).is_empty(), "шестой пятницы с конца нет");
+        assert_eq!(weekdays_in_month(2026, 11, 0, 0), vec![2, 9, 16, 23, 30], "без номера — все понедельники");
         assert!(parse("мусор, а не календарь").is_empty());
     }
 
@@ -606,8 +631,8 @@ mod tests {
 
     #[test]
     fn daily_rule_filters_and_bad_byday() {
-        // по будням декабря, «X» в BYDAY пропускается
-        let ev = parse("BEGIN:VEVENT\nUID:d\nDTSTART:20261130T100000\nRRULE:FREQ=DAILY;BYDAY=MO,X,WE;BYMONTH=12;COUNT=3\nSUMMARY:Будни\nEND:VEVENT");
+        // по будням декабря, «X» и «XY» в BYDAY пропускаются
+        let ev = parse("BEGIN:VEVENT\nUID:d\nDTSTART:20261130T100000\nRRULE:FREQ=DAILY;BYDAY=MO,X,XY,WE;BYMONTH=12;COUNT=3\nSUMMARY:Будни\nEND:VEVENT");
         assert_eq!(starts(&ev), vec![dt(2026, 12, 2, 10, 0), dt(2026, 12, 7, 10, 0), dt(2026, 12, 9, 10, 0)]);
         // BYDAY раньше начала серии в первую неделю не попадает
         let ev = parse("BEGIN:VEVENT\nUID:w\nDTSTART:20261202T100000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=2\nSUMMARY:С середины недели\nEND:VEVENT");
@@ -654,5 +679,68 @@ mod tests {
         );
         assert_eq!(ev.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), vec!["Альфа", "Бета"], "одно время — по названию");
         assert_ne!(ev[0].id, ev[1].id, "без UID id собирается из времени и названия");
+    }
+    #[test]
+    fn malformed_dates_skip_the_event() {
+        for bad in ["20261332", "20261130T15", "20261130T1x0000", "20261130T250000"] {
+            let ev = parse(&format!("BEGIN:VEVENT\nUID:a\nDTSTART:{bad}\nSUMMARY:Плохая дата\nEND:VEVENT\nBEGIN:VEVENT\nUID:b\nDTSTART:20261201T100000Z\nEND:VEVENT"));
+            assert_eq!(ev.len(), 1, "«{bad}» — событие пропущено, соседнее читается");
+            assert_eq!(ev[0].title, "—", "событие без названия");
+        }
+        // строка без имени свойства до двоеточия не мешает
+        assert_eq!(parse("BEGIN:VEVENT\n:пусто\nDTSTART:20261201T100000Z\nSUMMARY:Целое\nEND:VEVENT")[0].title, "Целое");
+    }
+
+    #[test]
+    fn until_as_date_or_floating_time() {
+        // UNTIL датой — включая весь этот день
+        let ev = parse("BEGIN:VEVENT\nUID:a\nDTSTART:20261201T100000\nRRULE:FREQ=DAILY;UNTIL=20261203\nSUMMARY:До даты\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 1, 10, 0), dt(2026, 12, 2, 10, 0), dt(2026, 12, 3, 10, 0)]);
+        // UNTIL без «Z» — в зоне начала события (Москва 10:00 = Хельсинки 09:00)
+        let ev = parse("BEGIN:VEVENT\nUID:b\nDTSTART;TZID=Europe/Moscow:20261201T100000\nRRULE:FREQ=DAILY;UNTIL=20261202T100000\nSUMMARY:До времени\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 1, 9, 0), dt(2026, 12, 2, 9, 0)]);
+    }
+
+    #[test]
+    fn yearly_by_month_and_monthly_every_weekday() {
+        let ev = parse("BEGIN:VEVENT\nUID:y\nDTSTART:20260110T100000\nRRULE:FREQ=YEARLY;BYMONTH=1,12\nSUMMARY:Дважды в год\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 10, 10, 0), dt(2027, 1, 10, 10, 0)]);
+        // BYDAY без номера в месячном правиле — каждый такой день (раньше не было ни одного)
+        let ev = parse("BEGIN:VEVENT\nUID:m\nDTSTART:20261207T100000\nRRULE:FREQ=MONTHLY;BYDAY=MO;COUNT=4\nSUMMARY:Понедельники\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 7, 10, 0), dt(2026, 12, 14, 10, 0), dt(2026, 12, 21, 10, 0), dt(2026, 12, 28, 10, 0)]);
+        // Outlook: «последний рабочий день месяца» = BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1
+        let ev = parse("BEGIN:VEVENT\nUID:o\nDTSTART:20261130T100000\nRRULE:FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1\nSUMMARY:Последний рабочий\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 11, 30, 10, 0), dt(2026, 12, 31, 10, 0), dt(2027, 1, 29, 10, 0)]);
+        // несуществующий номер дня в месяце — экземпляров нет, без паники
+        let ev = parse("BEGIN:VEVENT\nUID:n\nDTSTART:20261130T100000\nRRULE:FREQ=MONTHLY;BYDAY=-6FR\nSUMMARY:Нет такого\nEND:VEVENT");
+        assert!(ev.iter().all(|e| e.title != "Нет такого"));
+    }
+
+    #[test]
+    fn huge_interval_gives_only_the_first_instance() {
+        // раньше огромный шаг переполнял дату — паника
+        for freq in ["DAILY", "WEEKLY", "MONTHLY", "YEARLY"] {
+            let ev = parse(&format!("BEGIN:VEVENT\nUID:a\nDTSTART:20261201T100000\nRRULE:FREQ={freq};INTERVAL=9223372036854775807\nSUMMARY:Раз\nEND:VEVENT"));
+            assert_eq!(starts(&ev), vec![dt(2026, 12, 1, 10, 0)], "{freq}");
+        }
+        // начало в первом году: шаг выводит за пределы календаря
+        let start = DateProp { wall: dt(1, 1, 1, 10, 0), zone: Zone::Floating, all_day: false };
+        assert_eq!(expand_rule("FREQ=YEARLY;INTERVAL=999999999", start, dt(2027, 1, 31, 0, 0), helsinki()), vec![dt(1, 1, 1, 10, 0)]);
+        // шаг чуть больше окна — второй экземпляр всё так же за краем, и в соседней зоне тоже
+        let ev = parse("BEGIN:VEVENT\nUID:k\nDTSTART;TZID=Pacific/Kiritimati:20261130T230000\nRRULE:FREQ=DAILY;INTERVAL=62\nSUMMARY:Шаг\nEND:VEVENT");
+        assert_eq!(ev.len(), 1);
+    }
+
+    #[test]
+    fn all_day_exdate_and_overrides_without_start_or_end() {
+        let ev = parse("BEGIN:VEVENT\nUID:a\nDTSTART;VALUE=DATE:20261201\nRRULE:FREQ=DAILY;COUNT=3\nEXDATE;VALUE=DATE:20261202\nSUMMARY:Весь день\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 1, 0, 0), dt(2026, 12, 3, 0, 0)]);
+        let ev = parse(
+            "BEGIN:VEVENT\nUID:r\nDTSTART:20261201T100000Z\nDTEND:20261201T110000Z\nRRULE:FREQ=DAILY;COUNT=3\nSUMMARY:Серия\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:r\nRECURRENCE-ID:20261202T100000Z\nSUMMARY:Без начала\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:r\nRECURRENCE-ID:20261203T100000Z\nDTSTART:20261203T140000Z\nSUMMARY:Без конца\nEND:VEVENT",
+        );
+        assert_eq!(ev.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), vec!["Серия", "Серия", "Без конца"], "переопределение без начала не прячет экземпляр");
+        assert_eq!(ev[2].end - ev[2].start, Duration::hours(1), "без конца — длительность серии");
     }
 }

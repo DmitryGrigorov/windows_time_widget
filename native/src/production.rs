@@ -135,7 +135,8 @@ fn load_cache(path: &std::path::Path) -> HashMap<String, (String, i64)> {
     map.into_iter()
         .filter_map(|(k, v)| {
             let codes = v.get("codes")?.as_str()?.to_string();
-            let year: i32 = k.rsplit('-').next()?.parse().ok()?;
+            // `rsplit` всегда даёт хотя бы один кусок
+            let year: i32 = k.rsplit('-').next().unwrap_or_default().parse().ok()?;
             valid_codes(&codes, year).then(|| (k, (codes, v.get("fetchedAt").and_then(|t| t.as_i64()).unwrap_or(0))))
         })
         .collect()
@@ -287,6 +288,8 @@ mod tests {
     fn broken_answer_falls_back_to_fixed_holidays() {
         let y = classify_year(2026, "ru", Some("мусор"), true);
         assert_eq!(y, classify_year(2026, "ru", None, true));
+        // год вне календаря chrono — пусто, без паники
+        assert!(classify_year(400_000, "ru", None, true).is_empty());
     }
 
     #[test]
@@ -311,8 +314,12 @@ mod tests {
         save_cache(&path, &map);
         let back = load_cache(&path);
         assert_eq!(back.len(), 1, "испорченный ответ не загружается");
-        assert_eq!(back["ru-2026"], (good, 1_700_000_000));
+        assert_eq!(back["ru-2026"], (good.clone(), 1_700_000_000));
         assert!(load_cache(&dir.join("missing.json")).is_empty());
+        // записи без кодов, с кодами не строкой и с ключом без года пропускаются
+        let text = format!(r#"{{"ru-2026":{{"codes":"{good}"}},"ru-2027":{{"fetchedAt":1}},"by-2026":{{"codes":5}},"ru-xx":{{"codes":"{good}"}}}}"#);
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(load_cache(&path).into_iter().collect::<Vec<_>>(), vec![("ru-2026".to_string(), (good.clone(), 0))]);
         std::fs::write(&path, "{ not json").unwrap();
         assert!(load_cache(&path).is_empty());
     }
