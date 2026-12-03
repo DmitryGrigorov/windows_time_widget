@@ -56,7 +56,6 @@ pub fn has_translation(key: &str) -> bool {
 const EXTRA: &[(&str, &str)] = &[
     ("Показать / скрыть виджет", "Show / hide widget"),
     ("Автозапуск с Windows", "Start with Windows"),
-    ("Мировое время", "World Clock"),
     ("Ряд", "Row"),
     ("Выделять главные часы", "Emphasize the main clock"),
     ("Первые часы крупнее и на цветной подложке", "The first clock is larger and on a coloured background"),

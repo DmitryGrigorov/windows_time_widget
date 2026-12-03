@@ -30,7 +30,7 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let more = n.saturating_sub(SHOWN);
     let size = vec2(WIDTH, CARD_H * n.min(SHOWN) as f32 + 12.0 + if more > 0 { MORE_H } else { 0.0 });
     let builder = ViewportBuilder::default()
-        .with_title(t("Мировое время"))
+        .with_title("Windows Time Widget")
         .with_decorations(false)
         .with_taskbar(false)
         .with_resizable(false)

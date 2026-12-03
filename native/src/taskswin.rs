@@ -122,7 +122,7 @@ fn clean_time(s: &str) -> Option<String> {
 pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
     let (rgba, w, h) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
     let builder = ViewportBuilder::default()
-        .with_title(t("Календарь — Мировое время"))
+        .with_title(t("Календарь — Windows Time Widget"))
         .with_inner_size([860.0, 620.0])
         .with_min_inner_size([640.0, 460.0])
         .with_icon(egui::IconData { rgba, width: w, height: h });

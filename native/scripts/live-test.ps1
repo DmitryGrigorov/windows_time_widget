@@ -9,7 +9,7 @@
 # Своя папка настроек и своё имя «единственного экземпляра» — запущенную копию пользователя тест не трогает.
 # Состояние программа пишет сама (WCW_TEST_STATE). Двигает настоящий курсор ~1 мин и возвращает его на место.
 param(
-    [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\world-clock-widget.exe'),
+    [string]$Exe = (Join-Path $PSScriptRoot '..\target\debug\windows-time-widget.exe'),
     [string]$Config = '',
     [string]$Only = ''
 )

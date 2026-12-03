@@ -272,7 +272,7 @@ const GROUPS: [(&str, &[usize]); 3] = [("Главное", &[0, 1]), ("Функц
 pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
     let (rgba, w, h) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
     let builder = ViewportBuilder::default()
-        .with_title(t("Мировое время — Настройки"))
+        .with_title(t("Windows Time Widget — Настройки"))
         // высоту можно задать для проверки снимком (WCW_SETTINGS_HEIGHT), чтобы видеть вкладку целиком
         .with_inner_size([1040.0, app.hooks.settings_height.unwrap_or(740.0)])
         .with_min_inner_size([860.0, 520.0])
@@ -1169,7 +1169,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
         });
     });
     // вопрос — поверх окна настроек, а не где-то за ним
-    if clear && app.os.confirm(app.os.find_window(&t("Мировое время — Настройки")), &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
+    if clear && app.os.confirm(app.os.find_window(&t("Windows Time Widget — Настройки")), &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
         app.clear_pomo_history();
     }
 }

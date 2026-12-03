@@ -1,4 +1,4 @@
-//! World Clock Widget — нативный виджет мирового времени для Windows на Rust + egui (без Electron и WebView).
+//! Windows Time Widget — нативный виджет мирового времени для Windows на Rust + egui (без Electron и WebView).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 // Покрытие тестами (`cargo +nightly llvm-cov`): `coverage(off)` — только у тестовых модулей. Живой слой (трей, меню,
 // звук, реестр, запуск программ, точка входа) покрывает живой прогон настоящей программы: scripts/coverage.ps1.
@@ -185,7 +185,7 @@ fn start_args(args: &[String]) -> (bool, Option<usize>) {
 fn main_viewport(cfg: &config::AppConfig) -> egui::ViewportBuilder {
     let (rgba, width, height) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("World Clock Widget")
+        .with_title("Windows Time Widget")
         .with_app_id("WorldClockWidgetNative")
         .with_transparent(true)
         .with_decorations(false)
@@ -266,7 +266,7 @@ fn main() {
     // настройки читаются один раз: для окна и для приложения
     let cfg = config::load();
     let options = eframe::NativeOptions { viewport: main_viewport(&cfg), renderer: eframe::Renderer::Glow, ..Default::default() };
-    let result = eframe::run_native("World Clock Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, start_hidden, settings_tab)))));
+    let result = eframe::run_native("Windows Time Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, start_hidden, settings_tab)))));
     let (code, line) = exit_report(result.as_ref().err().map(ToString::to_string));
     crash_log(&line);
     // Например, видеодрайвер сбросил OpenGL во время полноэкранной игры — запускаемся заново

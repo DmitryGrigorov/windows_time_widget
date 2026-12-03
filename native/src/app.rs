@@ -1017,7 +1017,7 @@ impl App {
                 "normal" => WindowLevel::Normal,
                 _ => WindowLevel::AlwaysOnTop,
             };
-            let title = format!("World Clock Widget · {}", kind.key());
+            let title = format!("Windows Time Widget · {}", kind.key());
             let builder = egui::ViewportBuilder::default()
                 .with_title(&title)
                 .with_transparent(true)
@@ -1254,7 +1254,7 @@ impl App {
         if !self.test_menu && after(self.hooks.menu_after) {
             self.test_menu = true;
             if self.free_mode() {
-                let h = self.os.find_window("World Clock Widget · clocks");
+                let h = self.os.find_window("Windows Time Widget · clocks");
                 self.os.show_context_menu(h, &self.context_menu(Some(crate::view_cards::Card::Clocks)));
             } else {
                 self.os.show_context_menu(self.hwnd, &self.context_menu(None));
@@ -1513,7 +1513,7 @@ impl App {
             // фон — на самой малой громкости, которую программа не считает тишиной (1%)
             "ambient" => self.os.set_ambient(arg, 0.01),
             "confirm" => {
-                let _ = self.os.confirm(self.hwnd, "World Clock Widget", arg);
+                let _ = self.os.confirm(self.hwnd, "Windows Time Widget", arg);
             }
             "update" => self.os.check_update(&egui::Context::default(), self.update.clone()),
             "hotkeys" => self.cfg.hotkeys.cycle_mode = arg.to_string(),
@@ -2355,7 +2355,7 @@ mod app_tests {
         assert!(k.os.called("glass 42"), "стекло на окне карточки");
         assert!(std::fs::read_to_string(format!("{}.cards", state.display())).unwrap().contains("card\tclocks"));
         // правая кнопка по карточке — меню этой карточки
-        let clocks = h.get_by_label("World Clock Widget · clocks").rect();
+        let clocks = h.get_by_label("Windows Time Widget · clocks").rect();
         press_at(&h, clocks.center() + vec2(0.0, 20.0), PointerButton::Secondary);
         h.run_steps(3);
         assert_eq!(k.os.menus.borrow().last().map(|m| m.0), Some(42));
@@ -2373,7 +2373,7 @@ mod app_tests {
         // (в тесте все окна карточек — одно окно, поэтому смотрим только на часы, которые программа переставила)
         assert!(!h.state().cfg.card_windows.contains_key("clocks"));
         // свёрнутый бейдж: нажатие начинает перенос, отпускание на месте — раскрывает
-        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        let cal = h.get_by_label("Windows Time Widget · calendar").rect();
         let at = h.state().card_place.get(&Card::Calendar).unwrap().0;
         h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().outer_rect = Some(egui::Rect::from_min_size(at, vec2(100.0, 100.0)));
         k.os.left.set(true);
@@ -2417,7 +2417,7 @@ mod app_tests {
         });
         let mut h = harness(app);
         h.step();
-        assert!(h.query_by_label("World Clock Widget · pomodoro").is_some());
+        assert!(h.query_by_label("Windows Time Widget · pomodoro").is_some());
         h.state_mut().act(Action::Pomodoro(crate::pomodoro::Cmd::Toggle));
         h.step();
         assert!(k.os.called("ambient rain"));
@@ -2814,7 +2814,7 @@ mod app_tests {
         });
         let mut h = harness(app);
         h.run_steps(3);
-        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        let cal = h.get_by_label("Windows Time Widget · calendar").rect();
         let at = h.state().card_place.get(&Card::Calendar).unwrap().0;
         let root = |h: &mut egui_kittest::Harness<'_, App>, r: Option<egui::Rect>| h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().outer_rect = r;
         // окно не сообщило своё положение — нажатие не запоминается, перенос всё равно начинается
@@ -2980,16 +2980,16 @@ mod app_tests {
         });
         let mut h = harness(app);
         h.step();
-        assert!(h.query_by_label("World Clock Widget · pomodoro").is_none(), "таймер не запущен — окна нет");
+        assert!(h.query_by_label("Windows Time Widget · pomodoro").is_none(), "таймер не запущен — окна нет");
         h.state_mut().act(Action::Pomodoro(crate::pomodoro::Cmd::Toggle));
         h.run_steps(3);
         assert!(h.state().pomo.running);
-        assert!(h.query_by_label("World Clock Widget · pomodoro").is_some(), "запущен — окно таймера есть");
+        assert!(h.query_by_label("Windows Time Widget · pomodoro").is_some(), "запущен — окно таймера есть");
         // виджет на рабочем столе скрыли — скрыто и окно таймера
         h.state_mut().cfg.contexts.desktop.enabled = false;
         h.run_steps(3);
         assert!(h.state().root_tiny);
-        assert!(h.query_by_label("World Clock Widget · pomodoro").is_none());
+        assert!(h.query_by_label("Windows Time Widget · pomodoro").is_none());
     }
 
     #[test]
@@ -3032,7 +3032,7 @@ mod app_tests {
         std::fs::write(&quit, "").unwrap();
         h.step();
         assert!(k.os.called("exit"));
-        for call in ["url https://example.com/x", "folder", "beep", "chime gong", "ambient rain", "confirm World Clock Widget", "update"] {
+        for call in ["url https://example.com/x", "folder", "beep", "chime gong", "ambient rain", "confirm Windows Time Widget", "update"] {
             assert!(k.os.called(call), "{call}");
         }
     }
@@ -3123,12 +3123,12 @@ mod app_tests_more {
         let mut h = harness(app);
         h.run_steps(2);
         // закреплённый свёрнутый бейдж по клику просто раскрывается
-        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        let cal = h.get_by_label("Windows Time Widget · calendar").rect();
         press_at(&h, cal.center() + vec2(0.0, 10.0), PointerButton::Primary);
         h.run_steps(3);
         assert!(h.state().expanded.contains(&Card::Calendar));
         // курсор над кнопкой раскрытой карточки — рука; клик мимо кнопок у закреплённой — ничего
-        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        let cal = h.get_by_label("Windows Time Widget · calendar").rect();
         for x in 1..20 {
             h.event(egui::Event::PointerMoved(cal.min + vec2(20.0 * x as f32, 60.0)));
             h.step();

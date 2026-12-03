@@ -2962,6 +2962,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "windows-time-widget"
+version = "0.0.11"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "iana-time-zone",
+ "image",
+ "log",
+ "material-colors",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "tray-icon",
+ "ureq",
+ "windows-sys 0.61.2",
+ "winreg",
+ "winresource",
+]
+
+[[package]]
 name = "windows_aarch64_gnullvm"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3076,29 +3099,6 @@ checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
 dependencies = [
  "toml",
  "version_check",
-]
-
-[[package]]
-name = "world-clock-widget"
-version = "0.0.11"
-dependencies = [
- "chrono",
- "chrono-tz",
- "eframe",
- "egui",
- "egui_kittest",
- "iana-time-zone",
- "image",
- "log",
- "material-colors",
- "raw-window-handle",
- "serde",
- "serde_json",
- "tray-icon",
- "ureq",
- "windows-sys 0.61.2",
- "winreg",
- "winresource",
 ]
 
 [[package]]

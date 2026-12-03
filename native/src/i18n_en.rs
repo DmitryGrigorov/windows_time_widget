@@ -1,7 +1,7 @@
 // Английский словарь: русская строка → перевод. Перенесён из версии на Electron; новые строки — сюда или в `EXTRA` (i18n.rs).
 pub const EN: &[(&str, &str)] = &[
-    ("Мировое время — Настройки", "World Clock — Settings"),
-    ("Календарь — Мировое время", "Calendar — World Clock"),
+    ("Windows Time Widget — Настройки", "Windows Time Widget — Settings"),
+    ("Календарь — Windows Time Widget", "Calendar — Windows Time Widget"),
     ("Рабочая зона", "Working time zone"),
     ("Календарь и заметки…", "Calendar & notes…"),
     ("Экспорт настроек", "Export settings"),
@@ -9,7 +9,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Файл не похож на настройки виджета.", "This file does not look like widget settings."),
     ("Список пуст — добавьте пояса в настройках", "The list is empty — add time zones in settings"),
     ("Показать все ({n})", "Show all ({n})"),
-    ("Мировое время", "World Clock"),
     ("Настройки…", "Settings…"),
     ("Уровень окна", "Window level"),
     ("Поверх всех окон", "Always on top"),

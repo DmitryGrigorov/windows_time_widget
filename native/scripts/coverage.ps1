@@ -32,7 +32,7 @@ cmd /c 'cargo +nightly build 2>&1'
 if ($LASTEXITCODE) { throw 'build failed' }
 cmd /c 'cargo +nightly test 2>&1' | Select-String 'test result|FAILED|panicked'
 if ($LASTEXITCODE) { throw 'tests failed' }
-$exe = Join-Path $root 'target\debug\world-clock-widget.exe'
+$exe = Join-Path $root 'target\debug\windows-time-widget.exe'
 $env:WCW_TEST_LAUNCHER = Join-Path $env:SystemRoot 'System32\where.exe'
 
 function New-Run([string]$name, [hashtable]$config) {
@@ -70,7 +70,7 @@ $env:WCW_TEST_SKIP_VIEWPORT = '2'
 # автозапуск этой тестовой копии указывает на удалённый файл — программа должна его починить (запись — своя, тестовая)
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = "WorldClockWidgetNative.$env:WCW_INSTANCE"
-Set-ItemProperty $runKey $runName '"C:\nonexistent\WorldClockWidget-0.0.1.exe" --autostart'
+Set-ItemProperty $runKey $runName '"C:\nonexistent\WindowsTimeWidget-0.0.1.exe" --autostart'
 $p = Start-Process $exe -ArgumentList '--tasks', '--settings', '1' -PassThru
 Start-Sleep 5
 # второй запуск той же копии: показывает первую и сразу выходит
@@ -80,10 +80,10 @@ Wait-Exit $second 15
 # закрыть отменой (WM_CANCELMODE владельцу — клавиша Esc ушла бы в другое окно)
 $deadline = (Get-Date).AddSeconds(45)
 while (-not $p.HasExited -and (Get-Date) -lt $deadline) {
-    $box = Window-Of '#32770' 'World Clock Widget' $p.Id
+    $box = Window-Of '#32770' 'Windows Time Widget' $p.Id
     if ($box -ne [IntPtr]::Zero) { [CovWin]::PostMessage($box, 0x0111, [IntPtr]7, [IntPtr]::Zero) | Out-Null }
     if ((Window-Of '#32768' ([NullString]::Value) $p.Id) -ne [IntPtr]::Zero) {
-        [CovWin]::PostMessage((Window-Of ([NullString]::Value) 'World Clock Widget' $p.Id), 0x001F, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
+        [CovWin]::PostMessage((Window-Of ([NullString]::Value) 'Windows Time Widget' $p.Id), 0x001F, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     }
     Start-Sleep -Milliseconds 300
 }
@@ -99,7 +99,7 @@ $env:WCW_RESTARTS = '4'
 $p = Start-Process $exe -PassThru
 Wait-Exit $p 20
 Start-Sleep 8
-Get-Process world-clock-widget -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object { Wait-Exit $_ 15 }
+Get-Process windows-time-widget -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object { Wait-Exit $_ 15 }
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 
 # окружение сценариев не должно попасть в живой тест (иначе, например, паника через 3 секунды)

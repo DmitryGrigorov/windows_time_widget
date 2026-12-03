@@ -1,8 +1,8 @@
 [package]
-name = "world-clock-widget"
+name = "windows-time-widget"
 version = "0.0.11"
 edition = "2021"
-description = "Material You world clock desktop widget for Windows (native, no Electron)"
+description = "Windows Time Widget: Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
 build = "build.rs"
 

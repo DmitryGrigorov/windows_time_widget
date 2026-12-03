@@ -1,8 +1,13 @@
-# World Clock Widget — заметки для Claude
+# Windows Time Widget — заметки для Claude
 
 Десктопный виджет мирового времени для Windows 10/11 в стиле Material Design 3 (Material You).
 Пользователь общается по-русски; интерфейс двуязычный (RU/EN). Подробное описание возможностей — в [README.md](README.md)
 (на английском, снимки — тоже с английским интерфейсом).
+
+## Название
+
+Программа — **Windows Time Widget** (до 03.12.2026 — World Clock Widget): заголовки окон, трей, exe
+(`windows-time-widget.exe`, выпуски `WindowsTimeWidget-<версия>.exe`).
 
 ## Версия
 
@@ -14,9 +19,9 @@
 
 ## Команды (из папки `native`)
 
-- `cargo build` (без предупреждений), `cargo test`, `cargo build --release` → `target\release\world-clock-widget.exe`.
-  Перед сборкой остановить запущенный `world-clock-widget.exe` (если он из `target`).
-- Выпуск: exe копируется в `release\WorldClockWidget-<версия>.exe` (папка не в git), версия — в `Cargo.toml`;
+- `cargo build` (без предупреждений), `cargo test`, `cargo build --release` → `target\release\windows-time-widget.exe`.
+  Перед сборкой остановить запущенный `windows-time-widget.exe` (если он из `target`).
+- Выпуск: exe копируется в `release\WindowsTimeWidget-<версия>.exe` (папка не в git), версия — в `Cargo.toml`;
   публикация — `gh release create v<версия>` с этим файлом, описание на английском. Нумерация начата заново с 0.0.0
   (01.12.2026). Публиковать и пушить — только после согласия пользователя.
 - Тестовый запуск — с отдельным `%APPDATA%` и `WCW_INSTANCE=<имя>` (своё имя «единственного экземпляра»), чтобы не трогать
@@ -63,7 +68,8 @@ immediate viewport), логика с тестами: `timecore`, `cities`, `conf
 `hotkeys` (глобальные сочетания, `RegisterHotKey` в своём потоке), `update` (уведомление о новой версии, ничего не
 скачивает), `i18n` (+ тест «у каждой русской строки есть перевод»). Словарь — `i18n_en.rs` и `EXTRA` в `i18n.rs`,
 названия городов — `cities_data.rs`; правятся руками (раньше генерировались из TypeScript).
-Данные — `%APPDATA%\WorldClockWidgetNative`: `config.json`, `notes.json`, `pomodoro.json`, `events-cache.json`,
+Данные — `%APPDATA%\WorldClockWidgetNative` (старое имя оставлено, как и имена записи автозапуска и «единственного
+экземпляра»: иначе терялись бы настройки и автозапуск): `config.json`, `notes.json`, `pomodoro.json`, `events-cache.json`,
 `production-cache.json`, `crash.log`.
 
 ## Ловушки, на которые уже наступили

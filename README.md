@@ -1,4 +1,4 @@
-# World Clock Widget — world time, calendar and focus for Windows
+# Windows Time Widget — world time, calendar and focus for Windows
 
 A transparent desktop widget in **Material Design 3 (Material You)** style: clocks for any IANA time zone, a calendar
 with an agenda and tasks, external calendars (.ics), an official holiday calendar, meeting reminders and a live tray icon,
@@ -16,7 +16,7 @@ usually live only inside one operating system, and I wanted the same thing on Wi
 
 ## Download
 
-Download `WorldClockWidget-<version>.exe` from [Releases](https://github.com/DmitryGrigorov/windows_time_widget/releases)
+Download `WindowsTimeWidget-<version>.exe` from [Releases](https://github.com/DmitryGrigorov/windows_time_widget/releases)
 and run it; there is no installer. The build is not signed, so SmartScreen warns on first start ("More info" → "Run anyway").
 Settings and tasks live in `%APPDATA%\WorldClockWidgetNative`; on first start they are imported from the earlier Electron
 version of the widget, if it was installed.
@@ -257,7 +257,7 @@ Requires Rust (stable). From the `native` folder:
 cargo build --release
 ```
 
-The file is `native\target\release\world-clock-widget.exe`. Tests:
+The file is `native\target\release\windows-time-widget.exe`. Tests:
 
 ```powershell
 cargo test

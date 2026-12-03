@@ -39,7 +39,7 @@ fn agent() -> &'static ureq::Agent {
     A.get_or_init(|| {
         let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
         ureq::Agent::config_builder()
-            .user_agent(concat!("WorldClockWidget/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("WindowsTimeWidget/", env!("CARGO_PKG_VERSION")))
             .timeout_connect(Some(Duration::from_secs(8)))
             .timeout_global(Some(Duration::from_secs(25)))
             .http_status_as_error(false)

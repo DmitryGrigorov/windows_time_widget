@@ -269,7 +269,7 @@ impl Tray {
         let items = TrayMenu::new(locked, click_through, autostart_enabled());
         // без картинки Windows значок не создаёт — картинка нужна уже при сборке (своя, из программы)
         let (rgba, w, h) = icon_rgba(include_bytes!("../assets/tray.png"));
-        let builder = TrayIconBuilder::new().with_menu(Box::new(items.menu.clone())).with_menu_on_left_click(false).with_tooltip(t("Мировое время"));
+        let builder = TrayIconBuilder::new().with_menu(Box::new(items.menu.clone())).with_menu_on_left_click(false).with_tooltip("Windows Time Widget");
         let built = tray_icon::Icon::from_rgba(rgba, w, h).into_iter().fold(builder, |b, icon| b.with_icon(icon)).build();
         // не создан (например, Проводник ещё не запустился) — программа работает дальше без значка, причина — в журнале
         built.map_err(tray_failed).ok().map(|icon| Self::wire(icon, items, ctx))
@@ -298,7 +298,7 @@ impl Tray {
     /// Переводит подписи, если язык поменялся.
     pub fn set_lang(&mut self, en: bool) {
         self.items.set_lang(en);
-        let _ = self.icon.set_tooltip(Some(t("Мировое время")));
+        let _ = self.icon.set_tooltip(Some("Windows Time Widget"));
     }
 }
 
@@ -370,7 +370,7 @@ fn autostart_value(exe: &std::path::Path) -> String {
     format!("\"{}\" --autostart", exe.display())
 }
 
-/// Путь программы из команды автозапуска: `"C:\…\WorldClockWidget-0.0.7.exe" --autostart` → путь.
+/// Путь программы из команды автозапуска: `"C:\…\WindowsTimeWidget-0.0.7.exe" --autostart` → путь.
 fn autostart_path(value: &str) -> Option<std::path::PathBuf> {
     let v = value.trim();
     let path = match v.strip_prefix('"') {
@@ -380,7 +380,7 @@ fn autostart_path(value: &str) -> Option<std::path::PathBuf> {
     (!path.trim().is_empty()).then(|| std::path::PathBuf::from(path.trim()))
 }
 
-/// Автозапуск указывает на файл, которого больше нет (выпуски называются `WorldClockWidget-<версия>.exe`: после
+/// Автозапуск указывает на файл, которого больше нет (выпуски называются `WindowsTimeWidget-<версия>.exe`: после
 /// перехода на новую версию запись вела на удалённый старый файл, а переключатель всё равно показывал «вкл.»).
 fn autostart_is_stale(value: &str, exists: &dyn Fn(&std::path::Path) -> bool) -> bool {
     autostart_path(value).is_some_and(|p| !exists(&p))
@@ -1112,8 +1112,8 @@ mod tests {
 
     #[test]
     fn autostart_pointing_to_a_removed_exe_is_detected() {
-        let v = autostart_value(std::path::Path::new(r"C:\Apps\WorldClockWidget-0.0.7.exe"));
-        assert_eq!(autostart_path(&v), Some(std::path::PathBuf::from(r"C:\Apps\WorldClockWidget-0.0.7.exe")));
+        let v = autostart_value(std::path::Path::new(r"C:\Apps\WindowsTimeWidget-0.0.7.exe"));
+        assert_eq!(autostart_path(&v), Some(std::path::PathBuf::from(r"C:\Apps\WindowsTimeWidget-0.0.7.exe")));
         assert_eq!(autostart_path(r"C:\Apps\w.exe --autostart"), Some(std::path::PathBuf::from(r"C:\Apps\w.exe")), "без кавычек");
         assert_eq!(autostart_path("  "), None);
         assert!(autostart_is_stale(&v, &|_| false), "старого файла нет — пора переписать");
