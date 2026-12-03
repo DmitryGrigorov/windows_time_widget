@@ -1827,6 +1827,8 @@ mod ui_tests {
         let hist = app.pomo_history_for_test();
         hist.push(crate::pomodoro::Session { start: now - 3_000_000, end: now - 1_000_000, ms: 25 * 60_000, title: "Отчёт #работа".into() });
         hist.push(crate::pomodoro::Session { start: now - 9_000_000, end: now - 4_000_000, ms: 70 * 60_000, title: String::new() });
+        // и вчерашний фокус — столбик прошлого дня
+        hist.push(crate::pomodoro::Session { start: now - 86_400_000, end: now - 86_400_000 + 1_500_000, ms: 25 * 60_000, title: String::new() });
         app.hooks.settings_height = Some(3600.0);
         app.put_settings(SettingsUi::with_tab(7));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
@@ -1863,7 +1865,7 @@ mod ui_tests {
         // очистка истории — только после подтверждения
         click(&mut h, "Очистить историю");
         assert!(k.os.called("confirm"));
-        assert_eq!(h.state_mut().pomo_history_for_test().len(), 2);
+        assert_eq!(h.state_mut().pomo_history_for_test().len(), 3, "не подтвердили — история на месте");
         k.os.confirm.set(true);
         click(&mut h, "Очистить историю");
         assert!(h.state_mut().pomo_history_for_test().is_empty());

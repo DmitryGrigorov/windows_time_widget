@@ -180,7 +180,8 @@ pub fn clock_badge_date(cfg: &crate::config::AppConfig, now: chrono::DateTime<ch
     let b = &cfg.badges.clocks;
     let tz = clock_models(cfg, en).into_iter().next().map(|m| m.time_zone).unwrap_or_else(|| main_zone(cfg));
     let p = tc::zone_parts(now, &tz);
-    let Some(day) = chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day) else { return vec![] };
+    // части даты — из настоящего момента в поясе, поэтому дата всегда существует
+    let day = chrono::NaiveDate::from_ymd_opt(p.year, p.month, p.day).unwrap_or(now.date_naive());
     let mut out = vec![];
     if b.weekday {
         out.push(cal::weekday_short(day, en).to_string());

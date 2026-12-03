@@ -56,7 +56,9 @@ impl TrayMenu {
             lang_en: None,
             menu,
         };
-        m.menu
+        // новые пункты в новом меню добавляются всегда (ошибка — только если пункт уже есть в меню)
+        let _ = m
+            .menu
             .append_items(&[
                 &m.calendar,
                 &m.settings,
@@ -70,8 +72,7 @@ impl TrayMenu {
                 &m.autostart,
                 &PredefinedMenuItem::separator(),
                 &m.quit,
-            ])
-            .ok()?;
+            ]);
         m.set_click_through(click_through);
         Some(m)
     }
@@ -179,11 +180,15 @@ pub fn small_icon_size() -> u32 {
 /// Покрытие текста (0..255) в квадрате `size`: жирный Segoe UI, по центру прямоугольника `rect` (лево, верх,
 /// право, низ). Рисует Windows (GDI) со сглаживанием — так цифры значка такие же, как остальной текст системы.
 pub fn text_mask(size: u32, text: &str, px: f32, rect: [i32; 4]) -> Vec<u8> {
+    text_mask_on(unsafe { windows_sys::Win32::Graphics::Gdi::CreateCompatibleDC(std::ptr::null_mut()) }, size, text, px, rect)
+}
+
+/// `text_mask` на готовом контексте рисования `dc` (нулевой — GDI исчерпан: пустая маска). Контекст освобождается здесь.
+fn text_mask_on(dc: windows_sys::Win32::Graphics::Gdi::HDC, size: u32, text: &str, px: f32, rect: [i32; 4]) -> Vec<u8> {
     use windows_sys::Win32::Foundation::RECT;
     use windows_sys::Win32::Graphics::Gdi::*;
     let mut mask = vec![0u8; (size * size) as usize];
     unsafe {
-        let dc = CreateCompatibleDC(std::ptr::null_mut());
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = size as i32;
@@ -507,8 +512,13 @@ pub fn cursor_over(hwnd: isize) -> bool {
     unsafe {
         let mut p = POINT { x: 0, y: 0 };
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        GetCursorPos(&mut p) != 0 && GetWindowRect(hwnd as _, &mut r) != 0 && p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+        GetCursorPos(&mut p) != 0 && GetWindowRect(hwnd as _, &mut r) != 0 && rect_contains((p.x, p.y), [r.left, r.top, r.right, r.bottom])
     }
+}
+
+/// Точка внутри прямоугольника [левый, верхний, правый, нижний) — правый и нижний края не входят, как у окон Windows.
+fn rect_contains(p: (i32, i32), r: [i32; 4]) -> bool {
+    p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3]
 }
 
 /// Активное окно: имя его класса и принадлежит ли оно этой программе (для авто-переключения).
@@ -1071,5 +1081,23 @@ mod tests {
         assert!(!autostart_is_stale("", |_| false));
         // чтение настоящей записи ничего не меняет
         assert_eq!(autostart_enabled(), autostart_command().is_some());
+    }
+
+    #[test]
+    fn point_in_window_rect_excludes_right_and_bottom_edges() {
+        let r = [10, 20, 110, 70];
+        assert!(rect_contains((10, 20), r));
+        assert!(rect_contains((109, 69), r));
+        for p in [(9, 30), (110, 30), (50, 19), (50, 70)] {
+            assert!(!rect_contains(p, r), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn number_mask_without_a_drawing_context_is_empty() {
+        // GDI исчерпан (контекст не создан) — значок рисуется без числа, без сбоя
+        let mask = text_mask_on(std::ptr::null_mut(), 16, "7", 10.0, [0, 0, 16, 16]);
+        assert_eq!(mask.len(), 256);
+        assert!(mask.iter().all(|&m| m == 0));
     }
 }

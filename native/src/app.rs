@@ -793,7 +793,8 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos2(-30000.0, -30000.0)));
                 self.root_parked = true;
             }
-            let kinds = if self.free_mode() { view::free_cards(&self.cfg) } else if self.pomo_window_shown() { vec![crate::view_cards::Card::Pomodoro] } else { vec![] };
+            // корневое окно не нужно: «Отдельные карточки» — или виджет скрыт, тогда скрыты и все его окна, таймер тоже
+            let kinds = if self.free_mode() { view::free_cards(&self.cfg) } else { vec![] };
             self.cards_ui(ctx, kinds, &snap, now, local_now, now_ms);
             return;
         }
@@ -2845,6 +2846,43 @@ mod app_tests {
         h.run_steps(3);
         let text = std::fs::read_to_string(format!("{}.cards", state.display())).unwrap();
         assert!(text.contains("at=[300"), "{text}");
+    }
+
+
+    #[test]
+    fn detached_timer_shows_while_running_and_hides_with_the_widget() {
+        let (app, _k) = with("app-pomo-idle", |c| {
+            c.view.mode = "month".into();
+            c.pomodoro.enabled = true;
+            c.pomodoro.display = "detached".into();
+            c.pomodoro.show_when_idle = false;
+        });
+        let mut h = harness(app);
+        h.step();
+        assert!(h.query_by_label("World Clock Widget · pomodoro").is_none(), "таймер не запущен — окна нет");
+        h.state_mut().act(Action::Pomodoro(crate::pomodoro::Cmd::Toggle));
+        h.run_steps(3);
+        assert!(h.state().pomo.running);
+        assert!(h.query_by_label("World Clock Widget · pomodoro").is_some(), "запущен — окно таймера есть");
+        // виджет на рабочем столе скрыли — скрыто и окно таймера
+        h.state_mut().cfg.contexts.desktop.enabled = false;
+        h.run_steps(3);
+        assert!(h.state().root_tiny);
+        assert!(h.query_by_label("World Clock Widget · pomodoro").is_none());
+    }
+
+    #[test]
+    fn light_theme_draws_dark_handles() {
+        for mode in ["month", "free"] {
+            let (app, _k) = with(&format!("app-light-{mode}"), |c| {
+                c.view.mode = mode.into();
+                c.theme.mode = "light".into();
+                c.window.drag_handle = true;
+            });
+            let mut h = harness(app);
+            h.run_steps(3);
+            assert!(!h.state().wm3.dark, "{mode}");
+        }
     }
 
 }

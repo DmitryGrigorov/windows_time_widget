@@ -492,6 +492,8 @@ mod tests {
         assert_eq!(clean_time(""), None);
         assert_eq!(clean_time("25:00"), None);
         assert_eq!(clean_time("полдень"), None);
+        assert_eq!(clean_time("ab:10"), None);
+        assert_eq!(clean_time("10:xx"), None);
     }
 }
 

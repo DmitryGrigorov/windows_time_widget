@@ -68,10 +68,6 @@ impl Block {
         self
     }
 
-    pub fn empty() -> Self {
-        Block { shapes: vec![], size: Vec2::ZERO, hits: vec![] }
-    }
-
     /// Блок целиком в `k` раз крупнее (масштаб карточки).
     pub fn scaled(mut self, k: f32) -> Self {
         if (k - 1.0).abs() < 0.001 {
@@ -964,8 +960,9 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
         c.text(&mut shapes, origin.to_pos2() + vec2(8.0, 8.0), &g, inp.m3.on_surface);
         size = g.size() + vec2(16.0, 16.0);
     } else {
-        let a = if left.is_empty() { Block::empty() } else { column(&left, l.gap) };
-        let b = if right.is_empty() { Block::empty() } else { column(&right, l.gap) };
+        // пустая колонка — пустой блок нулевого размера
+        let a = column(&left, l.gap);
+        let b = column(&right, l.gap);
         let (aw, ah, bh) = (a.size.x, a.size.y, b.size.y);
         let bw = b.size.x;
         a.place(origin, &mut shapes, &mut hits);
@@ -1237,7 +1234,7 @@ mod tests {
         big.widen(400.0).place(vec2(100.0, 0.0), &mut shapes, &mut hits);
         assert_eq!(click(&hits, pos2(140.0, 40.0)), Some(Action::ThisMonth));
         assert_eq!(click(&hits, pos2(40.0, 40.0)), None);
-        assert_eq!(Block::empty().size, Vec2::ZERO);
+        assert_eq!(column(&[], 4.0).size, Vec2::ZERO, "пустая колонка — нулевого размера");
     }
 
     #[test]
