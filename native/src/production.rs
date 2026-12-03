@@ -129,8 +129,8 @@ fn cache_path() -> std::path::PathBuf {
     crate::config::data_dir().join("production-cache.json")
 }
 
-fn load_cache() -> HashMap<String, (String, i64)> {
-    let Ok(text) = std::fs::read_to_string(cache_path()) else { return HashMap::new() };
+fn load_cache(path: &std::path::Path) -> HashMap<String, (String, i64)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return HashMap::new() };
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text) else { return HashMap::new() };
     map.into_iter()
         .filter_map(|(k, v)| {
@@ -141,9 +141,20 @@ fn load_cache() -> HashMap<String, (String, i64)> {
         .collect()
 }
 
-fn save_cache(codes: &HashMap<String, (String, i64)>) {
+fn save_cache(path: &std::path::Path, codes: &HashMap<String, (String, i64)>) {
     let map: serde_json::Map<String, serde_json::Value> = codes.iter().map(|(k, (c, t))| (k.clone(), serde_json::json!({ "codes": c, "fetchedAt": t }))).collect();
-    let _ = std::fs::write(cache_path(), serde_json::Value::Object(map).to_string());
+    let _ = std::fs::write(path, serde_json::Value::Object(map).to_string());
+}
+
+/// Что делать с ответом сервиса за год `year`: `Ok(Some(коды))` — сохранить, `Ok(None)` — пропустить
+/// (следующий год сервис может ещё не знать — это не ошибка), `Err` — показать ошибку.
+fn take_answer(answer: Result<String, String>, year: i32, this_year: i32) -> Result<Option<String>, String> {
+    match answer {
+        Ok(body) if valid_codes(body.trim(), year) => Ok(Some(body.trim().to_string())),
+        Ok(_) if year > this_year => Ok(None),
+        Ok(_) => Err("неожиданный ответ сервиса".into()),
+        Err(e) => Err(e),
+    }
 }
 
 /// Фоновый поток: загружает текущий и следующий год выбранной страны, раз в неделю обновляет.
@@ -152,7 +163,7 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String
     let (tx, rx) = channel::<String>();
     {
         let mut s = shared.lock().unwrap();
-        s.codes = load_cache();
+        s.codes = load_cache(&cache_path());
         s.version += 1;
     }
     std::thread::spawn(move || {
@@ -176,20 +187,19 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String
                 if fresh {
                     continue;
                 }
-                match crate::calsync::fetch(&format!("https://isdayoff.ru/api/getdata?year={year}&cc={country}&pre=1")) {
-                    Ok(body) if valid_codes(body.trim(), year) => {
-                        shared.lock().unwrap().codes.insert(key, (body.trim().to_string(), now.timestamp()));
+                let answer = crate::calsync::fetch(&format!("https://isdayoff.ru/api/getdata?year={year}&cc={country}&pre=1"));
+                match take_answer(answer, year, now.year()) {
+                    Ok(Some(codes)) => {
+                        shared.lock().unwrap().codes.insert(key, (codes, now.timestamp()));
                         changed = true;
                     }
-                    // следующий год сервис может ещё не знать — это не ошибка
-                    Ok(_) if year > now.year() => {}
-                    Ok(_) => error = "неожиданный ответ сервиса".into(),
+                    Ok(None) => {}
                     Err(e) => error = e,
                 }
             }
             let mut s = shared.lock().unwrap();
             if changed {
-                save_cache(&s.codes);
+                save_cache(&cache_path(), &s.codes);
             }
             if changed || s.error != error {
                 s.error = error;
@@ -265,5 +275,42 @@ mod tests {
     fn broken_answer_falls_back_to_fixed_holidays() {
         let y = classify_year(2026, "ru", Some("мусор"), true);
         assert_eq!(y, classify_year(2026, "ru", None, true));
+    }
+
+    #[test]
+    fn other_countries_have_their_own_fixed_holidays() {
+        let name = |c: &str, m, day| classify_year(2026, c, None, true).get(&d(2026, m, day)).map(|i| i.name);
+        assert_eq!(name("kz", 3, 22), Some("Наурыз мейрамы"));
+        assert_eq!(name("uz", 9, 1), Some("День независимости"));
+        assert_eq!(name("by", 11, 7), Some("День Октябрьской революции"));
+        assert_eq!(name("by", 6, 12), None, "День России — только в России");
+        // неизвестная страна — российский список
+        assert_eq!(classify_year(2026, "xx", None, true), classify_year(2026, "ru", None, true));
+    }
+
+    #[test]
+    fn cache_keeps_only_valid_answers_between_runs() {
+        let dir = crate::config::test_dir("production-cache");
+        let path = dir.join("production-cache.json");
+        let good = codes(2026, "ru", &[]);
+        let mut map = HashMap::new();
+        map.insert("ru-2026".to_string(), (good.clone(), 1_700_000_000));
+        map.insert("ru-2027".to_string(), ("мусор".to_string(), 1));
+        save_cache(&path, &map);
+        let back = load_cache(&path);
+        assert_eq!(back.len(), 1, "испорченный ответ не загружается");
+        assert_eq!(back["ru-2026"], (good, 1_700_000_000));
+        assert!(load_cache(&dir.join("missing.json")).is_empty());
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(load_cache(&path).is_empty());
+    }
+
+    #[test]
+    fn service_answers_are_sorted_into_save_skip_and_error() {
+        let good = "0".repeat(365);
+        assert_eq!(take_answer(Ok(format!("{good}\n")), 2026, 2026), Ok(Some(good)));
+        assert_eq!(take_answer(Ok("100".into()), 2027, 2026), Ok(None), "следующий год ещё не опубликован");
+        assert_eq!(take_answer(Ok("100".into()), 2026, 2026), Err("неожиданный ответ сервиса".into()));
+        assert_eq!(take_answer(Err("HTTP 503".into()), 2026, 2026), Err("HTTP 503".into()));
     }
 }

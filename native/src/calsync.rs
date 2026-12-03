@@ -130,22 +130,35 @@ fn sync_one(src: &CalendarSource, shared: &Arc<Mutex<Shared>>, ctx: &egui::Conte
     let now = chrono::Local::now().naive_local();
     let (from, to) = window(now);
     let result = fetch(&src.url).map(|text| ics::parse_ics(&text, &src.id, from, to, out_zone()));
-    let mut s = shared.lock().unwrap();
-    let st = s.status.entry(src.id.clone()).or_default();
+    apply_result(&mut shared.lock().unwrap(), &src.id, result, now);
+    ctx.request_repaint();
+}
+
+/// Итог загрузки источника `id` → общее состояние.
+fn apply_result(s: &mut Shared, id: &str, result: Result<Vec<ExtEvent>, String>, now: NaiveDateTime) {
+    let st = s.status.entry(id.to_string()).or_default();
     st.loading = false;
     match result {
         Ok(events) => {
             st.count = events.len();
             st.synced = Some(now);
             st.error.clear();
-            s.events.insert(src.id.clone(), events);
+            s.events.insert(id.to_string(), events);
         }
         // при ошибке остаются события прошлой удачной загрузки
         Err(e) => st.error = e,
     }
     s.version += 1;
-    drop(s);
-    ctx.request_repaint();
+}
+
+/// Новый список источников из настроек: события удалённых и выключенных убираются сразу.
+/// `true` — появился включённый источник или сменилась ссылка: пора загружать.
+fn apply_sources(s: &mut Shared, old: &[CalendarSource], list: &[CalendarSource]) -> bool {
+    let keep: Vec<&str> = list.iter().filter(|x| x.enabled).map(|x| x.id.as_str()).collect();
+    s.events.retain(|id, _| keep.contains(&id.as_str()));
+    s.status.retain(|id, _| list.iter().any(|x| x.id == *id));
+    s.version += 1;
+    list.iter().filter(|n| n.enabled).any(|n| !old.iter().any(|o| o.id == n.id && o.url == n.url && o.enabled))
 }
 
 /// Фоновый поток: синхронизация по таймеру, при смене списка источников и по команде «сейчас».
@@ -165,15 +178,7 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<Ca
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Config(list, mins)) => {
-                    // удалённые и выключенные источники — убрать из повестки сразу
-                    let keep: Vec<&str> = list.iter().filter(|s| s.enabled).map(|s| s.id.as_str()).collect();
-                    {
-                        let mut s = shared.lock().unwrap();
-                        s.events.retain(|id, _| keep.contains(&id.as_str()));
-                        s.status.retain(|id, _| list.iter().any(|x| x.id == *id));
-                        s.version += 1;
-                    }
-                    let changed = list.iter().filter(|n| n.enabled).any(|n| !sources.iter().any(|o| o.id == n.id && o.url == n.url && o.enabled));
+                    let changed = apply_sources(&mut shared.lock().unwrap(), &sources, &list);
                     sources = list;
                     minutes = mins;
                     ctx.request_repaint();
@@ -242,5 +247,58 @@ mod tests {
         let (from, to) = window(now);
         assert_eq!((now - from).num_days(), 31);
         assert_eq!((to - now).num_days(), 400);
+    }
+
+    fn src(id: &str, url: &str, enabled: bool) -> CalendarSource {
+        CalendarSource { id: id.into(), url: url.into(), enabled, ..Default::default() }
+    }
+
+    fn event(id: &str, source: &str) -> ExtEvent {
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap().and_hms_opt(10, 0, 0).unwrap();
+        ExtEvent { id: id.into(), source_id: source.into(), title: "Событие".into(), start: at, end: at, all_day: false, description: String::new(), location: String::new(), url: String::new() }
+    }
+
+    #[test]
+    fn failed_download_keeps_previous_events_and_shows_the_error() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let mut s = Shared::default();
+        s.status.entry("a".into()).or_default().loading = true;
+        apply_result(&mut s, "a", Ok(vec![event("1", "a"), event("2", "a")]), now);
+        let st = &s.status["a"];
+        assert_eq!((st.count, st.synced, st.loading, st.error.as_str()), (2, Some(now), false, ""));
+        let v = s.version;
+        apply_result(&mut s, "a", Err("HTTP 404".into()), now + ChronoDuration::hours(1));
+        assert_eq!(s.events["a"].len(), 2, "события прошлой загрузки остались");
+        assert_eq!((s.status["a"].error.as_str(), s.status["a"].synced), ("HTTP 404", Some(now)));
+        assert!(s.version > v, "окна узнают об ошибке");
+        apply_result(&mut s, "a", Ok(vec![]), now);
+        assert!(s.status["a"].error.is_empty(), "удачная загрузка стирает ошибку");
+    }
+
+    #[test]
+    fn new_source_list_drops_removed_and_disabled_at_once() {
+        let old = vec![src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", true), src("c", "https://x/c.ics", true)];
+        let mut s = Shared::default();
+        for id in ["a", "b", "c"] {
+            s.events.insert(id.into(), vec![event("1", id)]);
+            s.status.insert(id.into(), SourceStatus::default());
+        }
+        // b выключен, c удалён
+        let list = vec![src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", false)];
+        assert!(!apply_sources(&mut s, &old, &list), "новых ссылок нет — загружать незачем");
+        let mut ids: Vec<&String> = s.events.keys().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["a"]);
+        assert!(s.status.contains_key("b") && !s.status.contains_key("c"), "выключенный остаётся в списке состояний");
+    }
+
+    #[test]
+    fn new_enabled_source_or_changed_link_starts_a_download() {
+        let old = vec![src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", false)];
+        let mut s = Shared::default();
+        assert!(apply_sources(&mut s, &old, &[src("a", "https://x/new.ics", true)]), "сменилась ссылка");
+        assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", true)]), "включили источник");
+        assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", true)]), "добавили источник");
+        assert!(!apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", false)]), "добавили выключенный");
     }
 }

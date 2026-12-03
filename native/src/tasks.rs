@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -101,20 +101,27 @@ fn electron_path() -> PathBuf {
 
 /// Загрузка: свой файл → задачи версии на Electron (переносятся один раз) → пусто.
 pub fn load() -> NotesData {
-    if let Ok(text) = std::fs::read_to_string(path()) {
+    load_from(&path(), &electron_path())
+}
+
+fn load_from(path: &Path, electron: &Path) -> NotesData {
+    if let Ok(text) = std::fs::read_to_string(path) {
         return from_json(&text);
     }
-    let notes = std::fs::read_to_string(electron_path()).map(|t| from_json(&t)).unwrap_or_default();
-    save(&notes);
+    let notes = std::fs::read_to_string(electron).map(|t| from_json(&t)).unwrap_or_default();
+    save_to(path, &notes);
     notes
 }
 
 /// Атомарная запись: во временный файл, затем переименование.
 pub fn save(notes: &NotesData) {
-    let p = path();
-    let tmp = p.with_extension("json.tmp");
+    save_to(&path(), notes);
+}
+
+fn save_to(path: &Path, notes: &NotesData) {
+    let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, to_json(notes)).is_ok() {
-        let _ = std::fs::rename(&tmp, &p);
+        let _ = std::fs::rename(&tmp, path);
     }
 }
 
@@ -232,5 +239,85 @@ mod tests {
         assert!(!notes.contains_key("2026-12-05"), "пустой день удаляется из файла");
         remove(&mut notes, base, "rep");
         assert!(notes.is_empty());
+    }
+
+    fn note(id: &str, text: &str) -> Note {
+        Note { id: id.into(), text: text.into(), created_at: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn first_run_moves_electron_notes_once() {
+        let dir = crate::config::test_dir("notes-first");
+        let own = dir.join("notes.json");
+        let electron = dir.join("electron-notes.json");
+        std::fs::write(&electron, r#"{"2026-12-03":[{"id":"a","text":"Созвон","done":false,"createdAt":1}]}"#).unwrap();
+        let notes = load_from(&own, &electron);
+        assert_eq!(notes["2026-12-03"][0].text, "Созвон");
+        assert!(own.exists());
+        // удалённая у нас задача не возвращается из старой папки
+        save_to(&own, &NotesData::new());
+        assert!(load_from(&own, &electron).is_empty());
+    }
+
+    #[test]
+    fn notes_survive_save_and_load() {
+        let dir = crate::config::test_dir("notes-save");
+        let own = dir.join("notes.json");
+        let mut notes = NotesData::new();
+        let mut n = note("a", "Отчёт");
+        n.time = Some("09:15".into());
+        n.priority = Some(2);
+        n.tags = Some(vec!["работа".into()]);
+        add(&mut notes, d(2026, 12, 3), n);
+        let mut r = note("b", "Зарядка");
+        r.repeat = Some(Repeat::Daily);
+        r.done_on = Some(vec!["2026-12-03".into()]);
+        add(&mut notes, d(2026, 12, 1), r);
+        save_to(&own, &notes);
+        assert!(!own.with_extension("json.tmp").exists());
+        assert_eq!(load_from(&own, &dir.join("missing.json")), notes);
+    }
+
+    #[test]
+    fn without_files_the_list_is_empty() {
+        let dir = crate::config::test_dir("notes-none");
+        assert!(load_from(&dir.join("notes.json"), &dir.join("missing.json")).is_empty());
+    }
+
+    #[test]
+    fn move_to_another_day_and_back() {
+        let mut notes = NotesData::new();
+        add(&mut notes, d(2026, 12, 3), note("a", "Отчёт"));
+        add(&mut notes, d(2026, 12, 3), note("b", "Письмо"));
+        move_to(&mut notes, d(2026, 12, 3), "a", d(2026, 12, 5));
+        assert_eq!(notes["2026-12-03"].len(), 1);
+        assert_eq!(notes["2026-12-05"][0].id, "a");
+        move_to(&mut notes, d(2026, 12, 3), "b", d(2026, 12, 5));
+        assert!(!notes.contains_key("2026-12-03"), "опустевший день убран");
+        assert_eq!(notes["2026-12-05"].len(), 2);
+    }
+
+    #[test]
+    fn move_to_ignores_same_day_and_unknown_task() {
+        let mut notes = NotesData::new();
+        add(&mut notes, d(2026, 12, 3), note("a", "Отчёт"));
+        let before = notes.clone();
+        move_to(&mut notes, d(2026, 12, 3), "a", d(2026, 12, 3));
+        move_to(&mut notes, d(2026, 12, 3), "нет", d(2026, 12, 4));
+        move_to(&mut notes, d(2026, 12, 9), "a", d(2026, 12, 4));
+        assert_eq!(notes, before);
+    }
+
+    #[test]
+    fn remove_and_toggle_unknown_task_change_nothing() {
+        let mut notes = NotesData::new();
+        add(&mut notes, d(2026, 12, 3), note("a", "Отчёт"));
+        let before = notes.clone();
+        remove(&mut notes, d(2026, 12, 3), "нет");
+        remove(&mut notes, d(2026, 12, 4), "a");
+        toggle_done(&mut notes, d(2026, 12, 3), "нет", d(2026, 12, 3));
+        assert_eq!(notes, before);
+        remove(&mut notes, d(2026, 12, 3), "a");
+        assert!(notes.is_empty(), "последняя задача дня удалена вместе с днём");
     }
 }

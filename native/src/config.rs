@@ -2,7 +2,7 @@
 //! читается как есть: незнакомые поля пропускаются, недостающие берутся из значений по умолчанию.
 //! Своя папка — `%APPDATA%\WorldClockWidgetNative`; при первом запуске настройки переносятся из версии на Electron.
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -803,26 +803,49 @@ fn electron_config_path() -> PathBuf {
 
 /// Загрузка: свой файл → настройки версии на Electron → значения по умолчанию.
 pub fn load() -> AppConfig {
-    if let Ok(text) = std::fs::read_to_string(config_path()) {
-        return AppConfig::from_json(&text).unwrap_or_else(|e| {
-            // битый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
-            let _ = std::fs::copy(config_path(), config_path().with_extension("json.bad"));
-            crate::crash_log(&format!("config.json не прочитан, взяты значения по умолчанию: {e}"));
-            AppConfig::default()
-        });
+    let (cfg, error) = load_from(&config_path(), &electron_config_path());
+    if let Some(e) = error {
+        crate::crash_log(&format!("config.json не прочитан, взяты значения по умолчанию: {e}"));
     }
-    let cfg = std::fs::read_to_string(electron_config_path()).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
-    save(&cfg);
     cfg
+}
+
+/// `load` для заданных файлов. Второе значение — почему свой файл не прочитан (он тогда сохранён как `.json.bad`).
+fn load_from(path: &Path, electron: &Path) -> (AppConfig, Option<String>) {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        return match AppConfig::from_json(&text) {
+            Ok(cfg) => (cfg, None),
+            Err(e) => {
+                // битый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
+                let _ = std::fs::copy(path, path.with_extension("json.bad"));
+                (AppConfig::default(), Some(e))
+            }
+        };
+    }
+    let cfg = std::fs::read_to_string(electron).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
+    save_to(path, &cfg);
+    (cfg, None)
 }
 
 /// Атомарная запись: во временный файл, затем переименование.
 /// Записать настройки. `false` — записать не удалось (нет прав на папку и т.п.): программа об этом говорит,
 /// а не теряет изменения молча.
 pub fn save(cfg: &AppConfig) -> bool {
-    let path = config_path();
+    save_to(&config_path(), cfg)
+}
+
+fn save_to(path: &Path, cfg: &AppConfig) -> bool {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, cfg.to_json()).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    std::fs::write(&tmp, cfg.to_json()).is_ok() && std::fs::rename(&tmp, path).is_ok()
+}
+
+/// Пустая временная папка для тестов чтения и записи файлов (настоящие данные программы не трогаются).
+#[cfg(test)]
+pub fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wcw-test-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[cfg(test)]
@@ -999,5 +1022,72 @@ mod tests {
         cfg.set_all_cards_on_top(false);
         assert_eq!(cfg.window.level, "desktop");
         assert!(!cfg.card_on_top("clocks"));
+    }
+
+    #[test]
+    fn first_run_takes_electron_settings_and_saves_its_own_file() {
+        let dir = test_dir("cfg-first");
+        let own = dir.join("config.json");
+        let electron = dir.join("electron.json");
+        std::fs::write(&electron, "{\"language\":\"en\",\"unknownField\":1}").unwrap();
+        let (cfg, err) = load_from(&own, &electron);
+        assert!(err.is_none());
+        assert_eq!(cfg.language, "en");
+        assert!(own.exists(), "свой файл создан сразу");
+        // дальше свой файл главнее: правка версии на Electron уже ничего не меняет
+        std::fs::write(&electron, "{\"language\":\"ru\"}").unwrap();
+        assert_eq!(load_from(&own, &electron).0.language, "en");
+    }
+
+    #[test]
+    fn without_any_file_defaults_are_written() {
+        let dir = test_dir("cfg-none");
+        let own = dir.join("config.json");
+        let (cfg, err) = load_from(&own, &dir.join("missing.json"));
+        assert!(err.is_none());
+        assert_eq!(cfg.to_json(), AppConfig::default().to_json());
+        assert!(own.exists());
+    }
+
+    #[test]
+    fn broken_file_is_kept_as_bad_and_not_overwritten() {
+        let dir = test_dir("cfg-broken");
+        let own = dir.join("config.json");
+        std::fs::write(&own, "{ not json").unwrap();
+        let (cfg, err) = load_from(&own, &dir.join("missing.json"));
+        assert!(err.is_some(), "причина ошибки возвращается для crash.log");
+        assert_eq!(cfg.to_json(), AppConfig::default().to_json());
+        assert_eq!(std::fs::read_to_string(own.with_extension("json.bad")).unwrap(), "{ not json");
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "{ not json", "сам файл не затёрт умолчаниями");
+    }
+
+    #[test]
+    fn file_with_bom_is_loaded_from_disk() {
+        let dir = test_dir("cfg-bom");
+        let own = dir.join("config.json");
+        std::fs::write(&own, "\u{feff}{\"language\":\"en\"}").unwrap();
+        let (cfg, err) = load_from(&own, &dir.join("missing.json"));
+        assert!(err.is_none());
+        assert_eq!(cfg.language, "en");
+        assert!(!own.with_extension("json.bad").exists());
+    }
+
+    #[test]
+    fn save_then_load_keeps_settings_and_leaves_no_temp_file() {
+        let dir = test_dir("cfg-save");
+        let own = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        cfg.language = "en".into();
+        cfg.window.ghost = true;
+        assert!(save_to(&own, &cfg));
+        assert!(!own.with_extension("json.tmp").exists());
+        let (back, _) = load_from(&own, &dir.join("missing.json"));
+        assert_eq!(back.to_json(), cfg.to_json());
+    }
+
+    #[test]
+    fn save_reports_failure_instead_of_losing_changes_silently() {
+        let dir = test_dir("cfg-fail");
+        assert!(!save_to(&dir.join("нет такой папки").join("config.json"), &AppConfig::default()));
     }
 }
