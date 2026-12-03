@@ -42,6 +42,16 @@ It can also stack its parts in a column — "Mini badge in a column" in the righ
 - **Split View** — clocks and the grid on the left, the agenda of the selected day on the right: check tasks off and add
   new ones in a single line (`15:30 Call` creates a timed event, plain text creates a task).
 
+**Calendar card: Year | Month | Week and pickers:**
+
+| Month | Week | Year |
+|:---:|:---:|:---:|
+| <img src="docs/calendar-month.png" width="250" alt="Month mode"> | <img src="docs/calendar-week.png" width="250" alt="Week mode"> | <img src="docs/calendar-year.png" width="300" alt="Year mode: twelve mini-calendars"> |
+
+| Month picker | Year picker (paged by decade) |
+|:---:|:---:|
+| <img src="docs/calendar-month-picker.png" width="250" alt="Month picker inside the card"> | <img src="docs/calendar-year-picker.png" width="250" alt="Year picker inside the card"> |
+
 **5. Cards** — a row of equal cards: a clock list, the calendar (month grid or agenda), a simple Pomodoro and a checklist:
 
 <p align="center"><img src="docs/mode5-cards.png" width="760" alt="Cards mode: clocks, calendar, Pomodoro and checklist"></p>
