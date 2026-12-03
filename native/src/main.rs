@@ -207,7 +207,7 @@ fn main_viewport(cfg: &config::AppConfig) -> egui::ViewportBuilder {
 /// «Выход» из трея завершает программу сам, с кодом 0. Сюда доходим, только если цикл окон закончился по
 /// другой причине (закрылось главное окно) — код 3, при ошибке окна — 4: так внешний сторож завершений
 /// (exits.log) различает, кто закрыл программу.
-fn exit_report<E: std::fmt::Display>(result: &Result<(), E>) -> (i32, String) {
+fn exit_report(result: &Result<(), String>) -> (i32, String) {
     match result {
         Ok(()) => (3, "exit: the window loop ended by itself (code 3)".into()),
         Err(e) => (4, format!("exit: window error (code 4): {e}")),
@@ -249,7 +249,7 @@ fn main() {
     let (start_hidden, settings_tab) = start_args(&args);
     let options = eframe::NativeOptions { viewport: main_viewport(&config::load()), renderer: eframe::Renderer::Glow, ..Default::default() };
     let result = eframe::run_native("World Clock Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden, settings_tab)))));
-    let (code, line) = exit_report(&result);
+    let (code, line) = exit_report(&result.map_err(|e| e.to_string()));
     crash_log(&line);
     // Например, видеодрайвер сбросил OpenGL во время полноэкранной игры — запускаемся заново
     restart_self();
@@ -383,8 +383,8 @@ mod tests {
 
     #[test]
     fn exit_codes() {
-        assert_eq!(exit_report::<String>(&Ok(())).0, 3);
-        let (code, line) = exit_report(&Err("no GL"));
+        assert_eq!(exit_report(&Ok(())).0, 3);
+        let (code, line) = exit_report(&Err("no GL".to_string()));
         assert_eq!(code, 4);
         assert!(line.ends_with("(code 4): no GL"));
     }

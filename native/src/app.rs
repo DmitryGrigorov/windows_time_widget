@@ -1376,20 +1376,26 @@ fn should_skip(id: egui::ViewportId, skip: Option<u32>) -> bool {
 }
 
 /// `show_child` с явными «сколько кадров пропустить» и записью в журнал.
-fn show_child_in<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, skip: Option<u32>, log: &dyn Fn(&str), add: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T) -> Option<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+fn show_child_in<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, skip: Option<u32>, log: &dyn Fn(&str), mut add: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T) -> Option<T> {
+    let mut out = None;
+    show_child_dyn(ctx, id, builder, skip, log, &mut |ui, class| out = Some(add(ui, class)));
+    out
+}
+
+/// `show_child_in` без обобщений: перехват сбоя создания окна считается один раз, а не для каждого окна.
+fn show_child_dyn(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, skip: Option<u32>, log: &dyn Fn(&str), add: &mut dyn FnMut(&mut egui::Ui, egui::ViewportClass)) {
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if should_skip(id, skip) {
             std::panic::panic_any(format!("test: {SKIPPED_VIEWPORT}"));
         }
-        ctx.show_viewport_immediate(id, builder, add)
-    })) {
-        Ok(v) => Some(v),
-        Err(e) if panic_message(&*e).contains(SKIPPED_VIEWPORT) => {
-            log(&format!("window {id:?} was not created, frame skipped"));
-            ctx.request_repaint_after(Duration::from_secs(1));
-            None
+        ctx.show_viewport_immediate(id, builder, |ui, class| add(ui, class))
+    }));
+    if let Err(e) = r {
+        if !panic_message(&*e).contains(SKIPPED_VIEWPORT) {
+            std::panic::resume_unwind(e);
         }
-        Err(e) => std::panic::resume_unwind(e),
+        log(&format!("window {id:?} was not created, frame skipped"));
+        ctx.request_repaint_after(Duration::from_secs(1));
     }
 }
 

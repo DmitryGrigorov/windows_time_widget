@@ -91,13 +91,13 @@ fn faces() -> &'static Vec<Face> {
             .into_iter()
             .filter_map(|root| RegKey::predef(root).open_subkey(KEY).ok())
             .flat_map(|key| key.enum_values().flatten().map(|(name, value)| (name, value.to_string())).collect::<Vec<_>>());
-        faces_from(entries, &fonts_dir())
+        faces_from(entries.collect(), &fonts_dir())
     })
 }
 
 /// Записи реестра (название, файл) → начертания. Файл без пути — в папке шрифтов Windows; не TrueType/OpenType
 /// (растровые .fon) egui не прочитает — пропускаются.
-fn faces_from(entries: impl Iterator<Item = (String, String)>, dir: &std::path::Path) -> Vec<Face> {
+fn faces_from(entries: Vec<(String, String)>, dir: &std::path::Path) -> Vec<Face> {
     let mut out = Vec::new();
     for (name, file) in entries {
         let file = file.trim_matches('"');
@@ -240,7 +240,7 @@ mod tests {
             ("Без расширения", "noext"),
         ]
         .map(|(a, b)| (a.to_string(), b.to_string()));
-        let f = faces_from(entries.into_iter(), dir);
+        let f = faces_from(entries.to_vec(), dir);
         assert_eq!(f.len(), 3, "растровые и без расширения пропускаются");
         assert_eq!(f[0].file, dir.join("segoeui.ttf"));
         assert_eq!(f[1].file, dir.join("segoeuib.ttf"), "кавычки снимаются");

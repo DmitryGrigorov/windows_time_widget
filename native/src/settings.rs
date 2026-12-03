@@ -91,6 +91,12 @@ fn bold(text: impl Into<String>, size: f32) -> RichText {
 
 /// Карточка-секция M3: surface-container-low, скругление 16, заголовок со значком.
 fn section(ui: &mut Ui, m: &M3, glyph: char, title: &str, subtitle: Option<&str>, add: impl FnOnce(&mut Ui)) {
+    let mut add = Some(add);
+    section_dyn(ui, m, glyph, title, subtitle, &mut |ui| add.take().into_iter().for_each(|f| f(ui)));
+}
+
+/// `section` без обобщений: ветки считаются один раз, а не у каждого места вызова.
+fn section_dyn(ui: &mut Ui, m: &M3, glyph: char, title: &str, subtitle: Option<&str>, add: &mut dyn FnMut(&mut Ui)) {
     Frame::new().fill(m.surface_container_low).stroke(Stroke::new(1.0, m.outline_variant)).corner_radius(CornerRadius::same(16)).inner_margin(Margin::same(18)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
@@ -113,6 +119,11 @@ fn section(ui: &mut Ui, m: &M3, glyph: char, title: &str, subtitle: Option<&str>
 
 /// Строка настройки: подпись и пояснение слева, элемент управления справа.
 fn row(ui: &mut Ui, m: &M3, label: &str, hint: Option<&str>, control: impl FnOnce(&mut Ui)) {
+    let mut control = Some(control);
+    row_dyn(ui, m, label, hint, &mut |ui| control.take().into_iter().for_each(|f| f(ui)));
+}
+
+fn row_dyn(ui: &mut Ui, m: &M3, label: &str, hint: Option<&str>, control: &mut dyn FnMut(&mut Ui)) {
     ui.horizontal(|ui| {
         let w = ui.available_width();
         ui.allocate_ui_with_layout(vec2(w * 0.5, 0.0), Layout::top_down(Align::Min), |ui| {
@@ -643,7 +654,7 @@ fn clocks_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         for id in search_zones(&st.zone_query, 8) {
             let have = app.cfg.clocks.iter().any(|c| c.time_zone == id);
             if ui.add_enabled(!have, egui::Button::selectable(false, zone_label(id, en))).clicked() {
-                let new_id = crate::config::unique_id("c", |x| app.cfg.clocks.iter().any(|c| c.id == x));
+                let new_id = crate::config::unique_id("c", &|x| app.cfg.clocks.iter().any(|c| c.id == x));
                 app.cfg.clocks.push(ClockEntry { id: new_id, time_zone: id.to_string(), label: String::new() });
                 st.zone_query.clear();
             }
@@ -732,7 +743,7 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             let ok = url.starts_with("https://") && url.len() > 12 && !dup;
             if ui.add_enabled(ok, Button::new(RichText::new(t("Добавить календарь")).color(m.on_primary)).fill(m.primary)).clicked() {
                 let name = if st.cal_name.trim().is_empty() { t("Календарь") } else { st.cal_name.trim().to_string() };
-                let id = crate::config::unique_id("cal", |x| app.cfg.calendar.sources.iter().any(|s| s.id == x));
+                let id = crate::config::unique_id("cal", &|x| app.cfg.calendar.sources.iter().any(|s| s.id == x));
                 app.cfg.calendar.sources.push(crate::config::CalendarSource { id, name, url, enabled: true });
                 st.cal_url.clear();
                 st.cal_name.clear();

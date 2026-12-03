@@ -370,7 +370,7 @@ fn autostart_path(value: &str) -> Option<std::path::PathBuf> {
 
 /// Автозапуск указывает на файл, которого больше нет (выпуски называются `WorldClockWidget-<версия>.exe`: после
 /// перехода на новую версию запись вела на удалённый старый файл, а переключатель всё равно показывал «вкл.»).
-fn autostart_is_stale(value: &str, exists: impl Fn(&std::path::Path) -> bool) -> bool {
+fn autostart_is_stale(value: &str, exists: &dyn Fn(&std::path::Path) -> bool) -> bool {
     autostart_path(value).is_some_and(|p| !exists(&p))
 }
 
@@ -384,7 +384,7 @@ fn autostart_command() -> Option<String> {
 /// рядом (например, тестовую из `target`), запись не перехватывает: она меняется, только если прежнего файла нет.
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn repair_autostart() {
-    if autostart_command().is_some_and(|v| autostart_is_stale(&v, |p| p.exists())) {
+    if autostart_command().is_some_and(|v| autostart_is_stale(&v, &|p| p.exists())) {
         let _ = set_autostart(true);
     }
 }
@@ -703,11 +703,11 @@ pub fn beep() {
 
 /// Окно этого процесса по заголовку (для окон отдельных карточек: стекло и меню требуют HWND).
 pub fn find_window(title: &str) -> isize {
-    find_window_in(0, title, |pid| pid == std::process::id())
+    find_window_in(0, title, &|pid| pid == std::process::id())
 }
 
 /// Окно с заголовком `title` среди дочерних `parent` (0 — верхнего уровня), чей процесс подходит `mine`.
-fn find_window_in(parent: isize, title: &str, mine: impl Fn(u32) -> bool) -> isize {
+fn find_window_in(parent: isize, title: &str, mine: &dyn Fn(u32) -> bool) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     // окна с тем же заголовком бывают и у другой копии программы (тестовой, портативной) — перебираем все,
     // пока не найдётся своё: иначе карточка теряла своё окно («Призрак» и стекло у неё не работали)
@@ -1013,17 +1013,17 @@ mod tests {
         let title = format!("wcw-test-find-{}", std::process::id());
         let (a, b) = (MsgWindow::new(&title), MsgWindow::new(&title));
         let parent = HWND_MESSAGE as isize;
-        let first = find_window_in(parent, &title, |_| true);
+        let first = find_window_in(parent, &title, &|_| true);
         assert!(first == a.0 || first == b.0);
         // «чужое» окно с тем же заголовком пропускается
         let other = if first == a.0 { b.0 } else { a.0 };
         let seen = std::cell::Cell::new(0);
-        let found = find_window_in(parent, &title, |_| {
+        let found = find_window_in(parent, &title, &|_| {
             seen.set(seen.get() + 1);
             seen.get() == 2
         });
         assert_eq!(found, other);
-        assert_eq!(find_window_in(parent, &title, |_| false), 0, "своего нет");
+        assert_eq!(find_window_in(parent, &title, &|_| false), 0, "своего нет");
         assert!([a.0, b.0].contains(&find_window(&title)), "своё окно находится и без родителя");
     }
 
@@ -1076,9 +1076,9 @@ mod tests {
         assert_eq!(autostart_path(&v), Some(std::path::PathBuf::from(r"C:\Apps\WorldClockWidget-0.0.7.exe")));
         assert_eq!(autostart_path(r"C:\Apps\w.exe --autostart"), Some(std::path::PathBuf::from(r"C:\Apps\w.exe")), "без кавычек");
         assert_eq!(autostart_path("  "), None);
-        assert!(autostart_is_stale(&v, |_| false), "старого файла нет — пора переписать");
-        assert!(!autostart_is_stale(&v, |_| true), "файл на месте — запись не трогаем");
-        assert!(!autostart_is_stale("", |_| false));
+        assert!(autostart_is_stale(&v, &|_| false), "старого файла нет — пора переписать");
+        assert!(!autostart_is_stale(&v, &|_| true), "файл на месте — запись не трогаем");
+        assert!(!autostart_is_stale("", &|_| false));
         // чтение настоящей записи ничего не меняет
         assert_eq!(autostart_enabled(), autostart_command().is_some());
     }

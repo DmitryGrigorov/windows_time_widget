@@ -234,7 +234,7 @@ fn checklist(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     });
     let resp = ui.add(TextEdit::singleline(&mut st.check_input).hint_text(t("Новый пункт — Enter")).desired_width(f32::INFINITY).margin(vec2(10.0, 7.0)));
     if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !st.check_input.trim().is_empty() {
-        let id = crate::config::unique_id("ck", |x| app.cfg.checklist.items.iter().any(|c| c.id == x));
+        let id = crate::config::unique_id("ck", &|x| app.cfg.checklist.items.iter().any(|c| c.id == x));
         app.cfg.checklist.items.push(crate::config::ChecklistItem { id, text: st.check_input.trim().to_string(), done: false });
         st.check_input.clear();
         resp.request_focus();
