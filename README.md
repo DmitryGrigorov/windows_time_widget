@@ -2,29 +2,18 @@
 
 A transparent desktop widget in **Material Design 3 (Material You)** style: clocks for any IANA time zone, a calendar
 with an agenda and tasks, external calendars (.ics), an official holiday calendar, meeting reminders and a live tray icon,
-plus a Pomodoro timer with a deep-focus system. Stack: **Electron 41 + React 19 + TypeScript + MUI v6**;
-palette by `@material/material-color-utilities` (HCT, Tonal Spot). The interface is available in English and Russian.
+plus a Pomodoro timer with a deep-focus system. Written in **Rust + egui** — one portable file of about 10 MB and one
+process, no Electron and no bundled browser; the palette comes from Material color utilities (HCT, Tonal Spot).
+The interface is available in English and Russian.
 
 <p align="center"><img src="docs/combined-split.png" width="560" alt="Split View with a shared background: clocks, month grid, Pomodoro and agenda"></p>
 
-## Native version (Rust) — the one in Releases
+## Download
 
-The widget has been rewritten in **Rust + egui** (`native/`): no Electron and no bundled Chromium — **one portable
-file of about 8 MB and one process**. Download `WorldClockWidget-<version>.exe` from
-[Releases](https://github.com/DmitryGrigorov/windows_time_widget/releases) and run it; there is no installer. The build
-is not signed, so SmartScreen warns on first start.
-
-- Same features as described below: clocks, the six layouts, card badges and separate card windows, month grid,
-  agenda and tasks, `.ics` calendars, the official holiday calendar, reminders with do-not-disturb, Pomodoro with
-  statistics and synthesized sounds, glass backdrop and ghost mode, desktop / over-apps states with auto-switch,
-  global hotkeys, a tray icon with today's date, RU / EN.
-- On first start it imports settings and tasks from the Electron version; its own data lives in
-  `%APPDATA%\WorldClockWidgetNative`.
-- Not ported yet: CalDAV (Yandex, iCloud by app password).
-- Build: `cd native`, then `cargo build --release`; tests — `cargo test`.
-
-The rest of this README describes the features in detail; the screenshots are from the native version. A few details of
-the text still describe the original Electron version (`src/`), which the native one follows feature by feature.
+Download `WorldClockWidget-<version>.exe` from [Releases](https://github.com/DmitryGrigorov/windows_time_widget/releases)
+and run it; there is no installer. The build is not signed, so SmartScreen warns on first start ("More info" → "Run anyway").
+Settings and tasks live in `%APPDATA%\WorldClockWidgetNative`; on first start they are imported from the earlier Electron
+version of the widget, if it was installed.
 
 ## Six detail modes
 
@@ -130,7 +119,7 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 <p align="center"><img src="docs/notification.png" width="420" alt="Meeting reminder"></p>
 
 - **Live icon** — a calendar sheet with today's date; the frame and digits are white on a dark taskbar and dark on a light one
-  (read from `SystemUsesLightTheme` in the registry). Drawn on canvas for 100/125/150/200 % scaling.
+  (read from `SystemUsesLightTheme` in the registry). Drawn in code for 100/125/150/200 % scaling.
 - **Flyout** — a left click opens "Clock + calendar + today's tasks" above the icon (aware of the taskbar position);
   it hides when it loses focus.
 - **Tooltip** — full date, ISO week number, time in the chosen zones and the next meeting (Windows limits it to 127 characters).
@@ -160,10 +149,8 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 - **Task menu** — edit, move to today / tomorrow / a week ahead, duplicate, delete. Tasks are sorted by time, then priority.
 - **External calendars** — "Connect a calendar" has a button per service with step-by-step instructions and a link to the
   right settings page: Google Calendar ("Secret address in iCal format"), Outlook / Microsoft 365 ("Publish a calendar"),
-  Yandex and iCloud — either by `.ics` link or by **CalDAV with an app password** (the calendar stays private: the app finds
-  your calendars, you tick the ones to show; the app password is stored only encrypted with Windows DPAPI via `safeStorage`
-  and is sent only to `caldav.yandex.ru` / `caldav.icloud.com`), plus any other `.ics` / `webcal://` link. Color and on/off per calendar, sync every
-  N minutes and on demand. Our own iCalendar parser (`src/shared/ics.ts`) handles IANA zones and Outlook's Windows zone names,
+  Yandex and iCloud by their `.ics` link, plus any other `.ics` / `webcal://` link. Color and on/off per calendar, sync every
+  N minutes and on demand. Our own iCalendar parser (`native/src/ics.rs`) handles IANA zones and Outlook's Windows zone names,
   `RRULE` (DAILY/WEEKLY/MONTHLY/YEARLY, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH), `EXDATE`, moved instances
   (`RECURRENCE-ID`) and all-day events. Importing an `.ics` file copies its events into the planner.
 - **Official holiday calendar** (Russia, Belarus, Kazakhstan, Uzbekistan) — public holidays, moved days off,
@@ -195,7 +182,7 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
   (AFK detector based on the system idle timer; idle time is not counted), auto-resume when you are back;
   during work only reminders for meetings with a video call link pop up.
 - **Time blocking**: a finished session is written to "My planner" as a `🍅 Task` block with the actual time.
-- **Sound** (Web Audio, fully local): soft gong / bell / system sound; background — white, pink or brown noise, rain,
+- **Sound** (synthesized in memory, fully local): soft gong / bell / system sound; background — white, pink or brown noise, rain,
   clock ticking, with volume; optionally only during work.
 - **Tray**: while the timer runs, the icon becomes a progress ring with minutes (orange for work, teal for rest, dimmed when paused);
   the submenu has start/pause, reset, skip, a task picker from today's agenda, built-in / separate window, show/hide.
@@ -204,131 +191,92 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 
 <p align="center"><img src="docs/settings-stats.png" width="720" alt="Focus statistics"></p>
 
-**Drift-free timing.** The engine (`src/main/pomodoro-engine.ts`) stores timestamps, not a tick counter: `startedAt`,
-`accumulated` (time elapsed before the last pause) and `duration`. Remaining = `duration − (accumulated + now − startedAt)`.
-`setTimeout` only wakes the engine near the end of a phase (at most a minute ahead) and rechecks against `Date.now()`,
-so CPU load, system sleep and window throttling cause no drift. Windows receive the state only when it changes
-(`pomodoro:changed`) and recompute the digits once a second themselves.
+**Drift-free timing.** The timer (`native/src/pomodoro.rs`) stores timestamps, not a tick counter: when the phase started,
+the time accumulated before the last pause and the phase length. Remaining = `duration − (accumulated + now − startedAt)`,
+so CPU load, system sleep and skipped frames cause no drift.
 
 ## Data storage
 
-All files live in `%APPDATA%\World Clock Widget\` (in development mode — `World Clock Widget (dev)`):
+All files live in `%APPDATA%\WorldClockWidgetNative\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | All settings (`AppConfig` in `src/shared/config.ts`): clocks, theme, fonts, `view` (modes, block layout, agenda range, auto-switch), `compact` (mini badge), `calendar` (grid, colors, `sources[]`, holiday calendar, sync period), `notifications` (reminders, DND, link detection), `pomodoro`, `hotkeys`, window, autostart. Saved atomically with a 250 ms debounce; older versions are migrated in `normalizeConfig` |
-| `notes.json` | Local planner: `{ "2026-11-27": [{ id, text, done, time?, endTime?, description? }] }` |
-| `calendar-cache.json` | Local cache: expanded events of each subscription (window −60…+400 days) with sync time and error, isdayoff.ru answers per country and year |
-| `pomodoro.json` | Timer state (phase, timestamps, task, session number) and 120 days of session history: `{ start, end, ms, kind, title, tag }` |
-
-The `pomodoro` section of `config.json` ties the timer to the rest of the app: `display` (`embedded`/`detached`), `profileId` and
-`profiles[]`, automation (`autoStartBreaks`, `autoStartWork`, `pauseOnLock`, `pauseOnAfk`, `afkMinutes`), integration
-(`muteDuringFocus`, `logToCalendar`, `autoCompleteAfter`), sound (`sound`, `ambient`, volumes), phase colors (`workColor`/`breakColor`,
-empty — theme Primary/Tertiary) and `window` (style, scale, opacity, on top, click-through, position).
-The timer inherits opacity, blur and fonts from the shared `theme` and `fonts`, and takes tasks from the same agenda (`EventsSnapshot`).
-
-```
-config.json ─┐                                    ┌─▶ widget / flyout / settings / calendar / notify / pomo
-notes.json ──┼─▶ main: CalendarSync.snapshot() ───┤   (IPC events:changed)
-cache.json ──┘   = notes + external + days        └─▶ tray (tooltip), Reminders (every 20 s)
-
-pomodoro.json ─▶ main: PomodoroEngine ─(pomodoro:changed)─▶ all windows; widget: sound + tray icon
-                  ▲ powerMonitor (lock/suspend/idle)   └─▶ session → notes.json (time blocking), task auto-complete
-```
+| `config.json` | All settings: clocks, theme, fonts, layout and blocks, badges, mini badge, calendar and its sources, reminders, Pomodoro, hotkeys, window, autostart. Unknown fields are ignored and values are normalized on load; a file that can't be read is kept as `config.json.bad` |
+| `notes.json` | Local planner: `{ "2026-11-27": [{ id, text, done, time?, endTime?, description?, priority?, tags?, repeat? }] }` |
+| `events-cache.json` | Expanded events of each calendar subscription with sync time and error |
+| `production-cache.json` | isdayoff.ru answers per country and year (holiday calendar) |
+| `pomodoro.json` | Timer state and session history |
+| `crash.log` | Errors and the reason of an unexpected exit; after a crash the widget restarts itself |
 
 ## Project structure
 
 ```
-src/shared/            code shared by main and the windows
-  config.ts            AppConfig, defaults, merge/normalize/migrations, modes (effectiveMode, modePatch), window.api type
-  events.ts            unified agenda: itemsForDay, agendaDays, nextEvent, countdown, meeting links, isoWeek
-  ics.ts               .ics parsing and recurrence expansion
-  production.ts        holiday calendar: isdayoff codes → holidays, moved days, shortened days
-  pomodoro.ts          phases, presets, state, remaining/progress math, "task #tag" parsing
-  i18n.ts / i18n-en.ts tr(), language, English dictionary
-src/main/
-  index.ts             windows, IPC, applying config, tray actions
-  calendar-sync.ts     .ics and holiday calendar download, cache, periodic sync
-  reminders.ts         reminders, snooze, do not disturb
-  popups.ts            tray flyout, quick event, reminder cards window
-  auto-switch.ts       desktop ⇄ app detection for the automatic mini badge
-  pomodoro-engine.ts   drift-free timer, cycles and Flowtime, auto-pause (lock/AFK), history, pomodoro.json
-  pomo-window.ts       separate floating Pomodoro window
-  system-integration.ts  taskbar theme, global hotkeys
-  tray.ts              menu, tooltip, icon; config-store / notes-store / autostart / win32 / fonts
-src/renderer/          pages: widget, settings, calendar, flyout, quick, notify, pomo
-  src/widget/          WorldClock, CompactClock (mini badge), DetailView (modes 2–4), CalendarBlocks, Pomodoro (card,
-                       pill, Focus button), trayIcon (date / progress ring)
-  src/settings/tabs/   Clocks, Theme, Fonts (+modes), System (+hotkeys), Top (mini badge), Calendar, Notify, Pomodoro
-  src/lib/             time, cities, compact, calendar (+useEvents), audio (Web Audio), usePomodoro, theme, pageTheme, useConfig
+native/
+  src/main.rs          window, crash log and self-restart
+  src/app.rs           state, frame, tray, menus, saving
+  src/view.rs          widget scene from blocks (clocks, mini badge, Pomodoro, grid, agenda, day tasks); clicks → Action
+  src/view_cal.rs      month grid and agenda;  view_cards.rs — badges and separate cards
+  src/settings.rs      settings window;  taskswin.rs — tasks;  notifywin.rs — reminders
+  src/menu.rs          right-click menu;  card_menu.rs — card menu items;  platform.rs — Win32, tray, glass
+  logic with tests:    timecore, cities, config, tasks, agenda, taskparse, calendar, pomodoro, reminders, ics,
+                       calsync, presets, theme, contexts (desktop / over apps), hotkeys, update, i18n
+  scripts/live-test.ps1    live test with the real mouse (Ghost, badges, clicks toggle)
+  scripts/compose-shots.py README screenshots on a wallpaper backdrop
 ```
 
 ## Time math
 
-There are no offset tables: `Intl.DateTimeFormat({ timeZone }).formatToParts()` gives the calendar parts of a moment,
-from which the UTC offset, the difference from local time, Today / Yesterday / Tomorrow and day/night are computed.
-Daylight saving time comes from the ICU database automatically. Seconds tick on the second boundary; digits use `tabular-nums`.
+There are no offset tables: the IANA time zone database is built in (`chrono-tz`), and the UTC offset, the difference
+from local time, Today / Yesterday / Tomorrow and day/night are computed from it. Daylight saving time is handled by the
+same database.
 
-## Run and build
+## Build
 
-Requires Node.js 20+.
+Requires Rust (stable). From the `native` folder:
 
 ```powershell
-npm install
+cargo build --release
 ```
 
+The file is `native\target\release\world-clock-widget.exe`. Tests:
+
 ```powershell
-npm run dev
+cargo test
 ```
 
-Installer and portable build:
+Live test with the real mouse (moves the cursor for about a minute and a half; uses its own settings folder):
 
 ```powershell
-npm run dist
-```
-
-`release\` will contain `World Clock Widget Setup 1.1.5.exe` (NSIS) and `WorldClockWidget-1.1.5-portable.exe`.
-If the portable target hangs or waits for "output file is locked", build the targets one by one:
-
-```powershell
-npx electron-vite build; npx electron-builder --win nsis; npx electron-builder --win portable --prepackaged release/win-unpacked
-```
-
-Checks: `npm run typecheck`, `npm run check-i18n`. Screenshots of every window and mode plus the tray menu tree (`menus.txt`),
-in English, using a clean data folder:
-
-```powershell
-$env:WCW_LANG = "en"; $env:WCW_USERDATA = "$PWD\shots-data"; $env:WCW_CAPTURE = "$PWD\shots"; npm start
+powershell -ExecutionPolicy Bypass -File scripts\live-test.ps1
 ```
 
 README images: transparent screenshots are placed on a wallpaper backdrop by a script (requires Pillow):
 
 ```powershell
-python scripts/compose-shots.py shots docs
+python scripts/compose-shots.py <screenshots folder> ..\docs
 ```
-
-The build is not code-signed, so SmartScreen warns on first launch.
 
 ## Autostart
 
-`app.setLoginItemSettings({ openAtLogin, path, args: ['--hidden'] })` → `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
-With `--hidden` only the widget and the tray icon open; for the portable build the path from `PORTABLE_EXECUTABLE_FILE` is used.
+Settings → System → "Start with Windows" writes the path to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with
+`--hidden`: only the widget and the tray icon open.
 
 ## Updates and privacy
 
 The app checks GitHub for a newer release a minute after start and then every 6 hours, and only **notifies**: a card in the
 corner with "Download" (opens the release page in the browser), "Later" and "Skip this version", plus an item in the tray menu.
 Nothing is downloaded or installed automatically; the check can be turned off in Settings → System → Updates.
-There is no telemetry: the app contacts only `api.github.com` (update check), your calendar links / CalDAV servers and `isdayoff.ru`.
+There is no telemetry: the app contacts only `api.github.com` (update check), your calendar links and `isdayoff.ru`.
 
 
 ## Known limitations
 
 - **Google / Microsoft sign-in (OAuth) is not supported** — it needs registered apps and keys; use the secret `.ics` link.
-  External calendars (`.ics` and CalDAV) are read-only: their events can't be edited in the widget.
+  External calendars are read-only: their events can't be edited in the widget. CalDAV (Yandex, iCloud by app password)
+  is not supported — use the calendar's `.ics` link.
 - **The holiday calendar** depends on isdayoff.ru being reachable; on errors only fixed holidays are shown.
-- **Blur** (`backdrop-filter`) does not blur the desktop behind a transparent window — a Chromium limitation.
+- **Glass** blurs the whole window rectangle (Windows composition), so window corners are at most slightly rounded.
 - **"On the desktop"** pushes the window below the others (`SetWindowPos(HWND_BOTTOM)`); Win+D hides it as well.
 - **The mini badge** is dragged manually by its handle; clicks on the rest of it go through to the window below.
 - A hotkey may already be taken by another app — the settings show it ("Taken by another app").
-- Google Sans is not bundled (license); Roboto is used instead when it isn't installed.
+- Fonts come from those installed in Windows; none are bundled (Google Sans has a restrictive license).

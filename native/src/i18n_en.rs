@@ -1,4 +1,4 @@
-// Сгенерировано scripts/gen-tables.mjs из src/shared/i18n-en.ts — не править руками.
+// Английский словарь: русская строка → перевод. Перенесён из версии на Electron; новые строки — сюда или в `EXTRA` (i18n.rs).
 pub const EN: &[(&str, &str)] = &[
     ("Мировое время — Настройки", "World Clock — Settings"),
     ("Календарь — Мировое время", "Calendar — World Clock"),
