@@ -1,9 +1,8 @@
 //! World Clock Widget — нативный виджет мирового времени для Windows на Rust + egui (без Electron и WebView).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// Покрытие тестами (`cargo +nightly llvm-cov`): функции с пометкой `coverage(off)` — тонкий слой, который делает с
-// Windows что-то видимое, слышимое или постоянное (трей, меню, звук, реестр, запуск программ, точка входа). В тестах его
-// не запускают; решения, которые он исполняет, вынесены в отдельные функции и покрыты.
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+// Покрытие тестами (`cargo +nightly llvm-cov`): `coverage(off)` — только у тестовых модулей. Живой слой (трей, меню,
+// звук, реестр, запуск программ, точка входа) покрывает живой прогон настоящей программы: scripts/coverage.ps1.
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 
 // Часть функций повестки понадобится следующим шагам (мини-бейдж, напоминания)
 #[allow(dead_code)]
@@ -108,7 +107,6 @@ impl log::Log for AppLog {
     fn flush(&self) {}
 }
 
-static STARTED: std::sync::OnceLock<(std::time::Instant, u32)> = std::sync::OnceLock::new();
 
 /// Перезапускаться ли после неожиданной остановки: Ok(номер перезапуска) или причина отказа.
 /// Не при выходе из Windows и не по кругу: после 5 перезапусков подряд (каждый прожил меньше 10 минут) — стоп.
@@ -149,16 +147,19 @@ fn restart_command(exe: &std::path::Path, args: Vec<String>, n: u32, pid: u32) -
 }
 
 /// Запустить программу заново после неожиданной остановки (паника или цикл окон закончился сам).
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn restart_self() {
-    let Some(&(started, restarts)) = STARTED.get() else { return };
+/// `started` и `restarts` — когда запущена эта копия и какой это по счёту перезапуск подряд.
+fn restart_self(started: std::time::Instant, restarts: u32) {
     match restart_plan(started.elapsed(), restarts, platform::session_ending()) {
         Err(why) => crash_log(why),
-        Ok(n) => {
-            let r = std::env::current_exe().and_then(|exe| restart_command(&exe, restart_args(&std::env::args().skip(1).collect::<Vec<_>>()), n, std::process::id()).spawn());
-            crash_log(&format!("restart #{n}: {}", if r.is_ok() { "started" } else { "failed" }));
-        }
+        Ok(n) => crash_log(&format!("restart #{n}: {}", spawn_restart(std::env::current_exe(), n))),
     }
+}
+
+/// Запустить новую копию программы `exe`: «started» или «failed» (файла нет, запуск не удался).
+fn spawn_restart(exe: std::io::Result<std::path::PathBuf>, n: u32) -> &'static str {
+    let spawned = exe.and_then(|exe| restart_command(&exe, restart_args(&std::env::args().skip(1).collect::<Vec<_>>()), n, std::process::id()).spawn());
+    // без ветвления: ошибка запуска — «failed»
+    ["failed", "started"][spawned.is_ok() as usize]
 }
 
 /// Строка о панике для crash.log. None — пропущенный кадр дочернего окна: его ловит `app::show_child`.
@@ -207,10 +208,23 @@ fn main_viewport(cfg: &config::AppConfig) -> egui::ViewportBuilder {
 /// «Выход» из трея завершает программу сам, с кодом 0. Сюда доходим, только если цикл окон закончился по
 /// другой причине (закрылось главное окно) — код 3, при ошибке окна — 4: так внешний сторож завершений
 /// (exits.log) различает, кто закрыл программу.
-fn exit_report(result: &Result<(), String>) -> (i32, String) {
-    match result {
-        Ok(()) => (3, "exit: the window loop ended by itself (code 3)".into()),
-        Err(e) => (4, format!("exit: window error (code 4): {e}")),
+fn exit_report(error: Option<String>) -> (i32, String) {
+    match error {
+        None => (3, "exit: the window loop ended by itself (code 3)".into()),
+        Some(e) => (4, format!("exit: window error (code 4): {e}")),
+    }
+}
+
+/// Сборка со счётчиками покрытия (`cargo llvm-cov`) записывает их при выходе из `main`; `abort` и
+/// `process::exit` (на Windows — `ExitProcess`) этот шаг пропускают — перед ними записываем сами.
+/// В обычной сборке функция пустая.
+pub fn flush_coverage() {
+    #[cfg(coverage)]
+    {
+        extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        unsafe { __llvm_profile_write_file() };
     }
 }
 
@@ -218,7 +232,6 @@ fn env_num(name: &str) -> Option<u32> {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn main() {
     // Перезапуск после сбоя: подождать, пока старый процесс завершится (иначе он ещё держит «единственный экземпляр»)
     if let Some(pid) = env_num("WCW_WAIT_PID") {
@@ -229,7 +242,7 @@ fn main() {
         return;
     }
     let restarts = env_num("WCW_RESTARTS").unwrap_or(0);
-    let _ = STARTED.set((std::time::Instant::now(), restarts));
+    let started = std::time::Instant::now();
     if restarts > 0 {
         crash_log(&format!("started again after a failure (#{restarts})"));
     }
@@ -237,11 +250,12 @@ fn main() {
     log::set_max_level(log::LevelFilter::Error);
     // Паника: причина — в crash.log, программа запускается заново, процесс завершается (как раньше с
     // panic = "abort": не живём дальше с упавшим потоком).
-    std::panic::set_hook(Box::new(|info| {
+    std::panic::set_hook(Box::new(move |info| {
         let msg = app::panic_message(info.payload());
         if let Some(line) = panic_line(std::thread::current().name(), info.location().map(|l| (l.file(), l.line())), &msg) {
             crash_log(&line);
-            restart_self();
+            restart_self(started, restarts);
+            flush_coverage();
             std::process::abort();
         }
     }));
@@ -249,10 +263,10 @@ fn main() {
     let (start_hidden, settings_tab) = start_args(&args);
     let options = eframe::NativeOptions { viewport: main_viewport(&config::load()), renderer: eframe::Renderer::Glow, ..Default::default() };
     let result = eframe::run_native("World Clock Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, start_hidden, settings_tab)))));
-    let (code, line) = exit_report(&result.map_err(|e| e.to_string()));
+    let (code, line) = exit_report(result.as_ref().err().map(ToString::to_string));
     crash_log(&line);
     // Например, видеодрайвер сбросил OpenGL во время полноэкранной игры — запускаемся заново
-    restart_self();
+    restart_self(started, restarts);
     std::process::exit(code)
 }
 
@@ -332,9 +346,11 @@ mod tests {
         assert!(envs.contains(&("WCW_RESTARTS".into(), Some("2".into()))));
         assert!(envs.contains(&("WCW_WAIT_PID".into(), Some("77".into()))));
         // пять перезапусков подряд: новая копия не запускается, причина — в crash.log
-        let _ = STARTED.set((Instant::now(), 5));
-        restart_self();
+        restart_self(Instant::now(), 5);
         assert!(log_text().contains("not restarting: 5 restarts in a row"));
+        // новая копия не запустилась (нет файла программы) — так и пишем
+        assert_eq!(spawn_restart(Err(std::io::Error::other("нет файла")), 1), "failed");
+        assert_eq!(spawn_restart(Ok(std::path::PathBuf::from(r"C:\нет такой папки\w.exe")), 1), "failed");
     }
 
     #[test]
@@ -383,8 +399,8 @@ mod tests {
 
     #[test]
     fn exit_codes() {
-        assert_eq!(exit_report(&Ok(())).0, 3);
-        let (code, line) = exit_report(&Err("no GL".to_string()));
+        assert_eq!(exit_report(None).0, 3);
+        let (code, line) = exit_report(Some("no GL".to_string()));
         assert_eq!(code, 4);
         assert!(line.ends_with("(code 4): no GL"));
     }

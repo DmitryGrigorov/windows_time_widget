@@ -800,7 +800,13 @@ pub fn appdata() -> PathBuf {
     #[cfg(test)]
     return std::env::temp_dir().join(format!("wcw-test-appdata-{}", std::process::id()));
     #[cfg(not(test))]
-    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+    appdata_from(std::env::var_os("APPDATA"))
+}
+
+/// `%APPDATA%` из значения переменной; её нет — текущая папка.
+#[cfg_attr(not(test), allow(dead_code))]
+fn appdata_from(v: Option<std::ffi::OsString>) -> PathBuf {
+    v.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Папка данных: `%APPDATA%\WorldClockWidgetNative`.
@@ -1270,5 +1276,11 @@ mod tests {
         assert_eq!(uniq.len(), 5, "пять добавлений подряд — пять разных id");
         // занятые id пропускаются по порядку
         assert!(unique_id("x", &|x| !x.ends_with("-2")).ends_with("-2"));
+    }
+
+    #[test]
+    fn without_appdata_the_current_folder_is_used() {
+        assert_eq!(appdata_from(None), PathBuf::from("."));
+        assert_eq!(appdata_from(Some("D:\\Data".into())), PathBuf::from("D:\\Data"));
     }
 }

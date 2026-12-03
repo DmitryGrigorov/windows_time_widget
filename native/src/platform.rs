@@ -40,7 +40,7 @@ struct TrayMenu {
 }
 
 impl TrayMenu {
-    fn new(locked: bool, click_through: bool, autostart: bool) -> Option<Self> {
+    fn new(locked: bool, click_through: bool, autostart: bool) -> Self {
         let menu = Menu::new();
         let m = Self {
             settings: MenuItem::with_id("settings", t("Настройки…"), true, None),
@@ -74,7 +74,7 @@ impl TrayMenu {
                 &m.quit,
             ]);
         m.set_click_through(click_through);
-        Some(m)
+        m
     }
 
     fn set_locked(&self, v: bool) {
@@ -226,6 +226,11 @@ fn text_mask_on(dc: windows_sys::Win32::Graphics::Gdi::HDC, size: u32, text: &st
     mask
 }
 
+/// Значок трея не создался — записать причину.
+fn tray_failed(e: tray_icon::Error) {
+    crate::crash_log(&format!("tray icon not created: {e}"));
+}
+
 /// Значок трея (RGBA) размера `size` с числом `day`.
 pub fn calendar_icon_rgba(size: u32, day: u32, light: bool) -> Vec<u8> {
     // число — по центру листка
@@ -250,30 +255,32 @@ fn calendar_icon_sized(size: u32, day: u32, light: bool, save_to: Option<std::ff
     tray_icon::Icon::from_rgba(rgba, size, size).ok()
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 impl Tray {
     /// Значок с числом: день или тема панели задач сменились.
     pub fn set_calendar_icon(&self, day: u32, light: bool) {
-        if let Some(icon) = calendar_icon(day, light) {
+        // значок не нарисовался — остаётся прежний (а не пропадает)
+        calendar_icon(day, light).into_iter().for_each(|icon| {
             let _ = self.icon.set_icon(Some(icon));
-        }
+        });
     }
 
     /// Создаётся после старта цикла событий (в окне на главном потоке).
     pub fn new(ctx: egui::Context, locked: bool, click_through: bool) -> Option<Self> {
-        let items = TrayMenu::new(locked, click_through, autostart_enabled())?;
+        let items = TrayMenu::new(locked, click_through, autostart_enabled());
+        // без картинки Windows значок не создаёт — картинка нужна уже при сборке (своя, из программы)
         let (rgba, w, h) = icon_rgba(include_bytes!("../assets/tray.png"));
-        let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(items.menu.clone()))
-            .with_menu_on_left_click(false)
-            .with_tooltip(t("Мировое время"))
-            .with_icon(tray_icon::Icon::from_rgba(rgba, w, h).ok()?)
-            .build()
-            .ok()?;
+        let builder = TrayIconBuilder::new().with_menu(Box::new(items.menu.clone())).with_menu_on_left_click(false).with_tooltip(t("Мировое время"));
+        let built = tray_icon::Icon::from_rgba(rgba, w, h).into_iter().fold(builder, |b, icon| b.with_icon(icon)).build();
+        // не создан (например, Проводник ещё не запустился) — программа работает дальше без значка, причина — в журнале
+        built.map_err(tray_failed).ok().map(|icon| Self::wire(icon, items, ctx))
+    }
+
+    /// Подключить обработчики меню и щелчков к созданному значку.
+    fn wire(icon: TrayIcon, items: TrayMenu, ctx: egui::Context) -> Self {
         let (tx, rx) = channel();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(menu_handler(tx.clone(), ctx.clone()))));
         TrayIconEvent::set_event_handler(Some(icon_handler(tx, ctx)));
-        Some(Self { icon, items, rx })
+        Self { icon, items, rx }
     }
 
     pub fn set_locked(&self, v: bool) {
@@ -290,9 +297,8 @@ impl Tray {
 
     /// Переводит подписи, если язык поменялся.
     pub fn set_lang(&mut self, en: bool) {
-        if self.items.set_lang(en) {
-            let _ = self.icon.set_tooltip(Some(t("Мировое время")));
-        }
+        self.items.set_lang(en);
+        let _ = self.icon.set_tooltip(Some(t("Мировое время")));
     }
 }
 
@@ -332,7 +338,6 @@ fn build_menu(entries: &[MenuEntry]) -> Menu {
 }
 
 /// Показать меню у курсора. Меню нативное: окно виджета подогнано под содержимое, своё меню обрезалось бы краем.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn show_context_menu(hwnd: isize, entries: &[MenuEntry]) {
     use tray_icon::menu::ContextMenu;
     if hwnd == 0 {
@@ -347,7 +352,14 @@ pub fn show_context_menu(hwnd: isize, entries: &[MenuEntry]) {
 /* ───────────────────────────── автозапуск ───────────────────────────── */
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "WorldClockWidgetNative";
+/// Имя записи автозапуска. У тестовой копии (WCW_INSTANCE) — своё: она не трогает автозапуск пользователя.
+fn run_name() -> String {
+    run_name_with(std::env::var("WCW_INSTANCE").ok().as_deref())
+}
+
+fn run_name_with(instance: Option<&str>) -> String {
+    instance.map_or_else(|| "WorldClockWidgetNative".to_string(), |i| format!("WorldClockWidgetNative.{i}"))
+}
 
 pub fn autostart_enabled() -> bool {
     autostart_command().is_some()
@@ -377,12 +389,11 @@ fn autostart_is_stale(value: &str, exists: &dyn Fn(&std::path::Path) -> bool) ->
 /// Текущая команда автозапуска из реестра (только чтение).
 fn autostart_command() -> Option<String> {
     use winreg::enums::HKEY_CURRENT_USER;
-    winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(RUN_NAME)).ok()
+    winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(run_name())).ok()
 }
 
 /// При запуске: автозапуск включён, но ведёт на удалённый файл — переписать на эту программу. Копию, запущенную
 /// рядом (например, тестовую из `target`), запись не перехватывает: она меняется, только если прежнего файла нет.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn repair_autostart() {
     if autostart_command().is_some_and(|v| autostart_is_stale(&v, &|p| p.exists())) {
         let _ = set_autostart(true);
@@ -398,15 +409,20 @@ fn missing_is_ok(r: std::io::Result<()>) -> Result<(), String> {
 }
 
 /// Запись в HKCU\…\Run. Виджет при автозапуске показывается как обычно (скрытый старт — только `--hidden`).
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
-    let key = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE).map_err(|e| e.to_string())?;
+    write_autostart(winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE), std::env::current_exe(), on, &run_name())
+}
+
+/// Записать или удалить автозапуск в открытом ключе `Run`. Ошибки (ключ не открылся, нет прав, неизвестен путь
+/// программы) — текстом для окна настроек.
+fn write_autostart(key: std::io::Result<winreg::RegKey>, exe: std::io::Result<std::path::PathBuf>, on: bool, name: &str) -> Result<(), String> {
+    let key = key.map_err(|e| e.to_string())?;
     if on {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        key.set_value(RUN_NAME, &autostart_value(&exe)).map_err(|e| e.to_string())
+        let exe = exe.map_err(|e| e.to_string())?;
+        key.set_value(name, &autostart_value(&exe)).map_err(|e| e.to_string())
     } else {
-        missing_is_ok(key.delete_value(RUN_NAME))
+        missing_is_ok(key.delete_value(name))
     }
 }
 
@@ -447,7 +463,6 @@ pub fn session_ending() -> bool {
 }
 
 /// true — мы первый экземпляр. Иначе просим первый показать виджет и выходим.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn claim_single_instance() -> bool {
     claim_named(&instance_name("SingleInstance"), &instance_name("Show"))
 }
@@ -469,7 +484,6 @@ fn claim_named(mutex: &str, show: &str) -> bool {
 }
 
 /// Поток ждёт сигнала от повторного запуска и вызывает `on_signal`.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn listen_second_instance(on_signal: impl Fn() + Send + 'static) {
     listen_named(&instance_name("Show"), Box::new(on_signal));
 }
@@ -559,7 +573,6 @@ fn key_down(vk: u16) -> bool {
 }
 
 /// Вопрос «Да / Нет» в системном окне. true — «Да».
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn confirm(hwnd: isize, title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
     let (title, text) = (wide(title), wide(text));
@@ -677,16 +690,21 @@ fn is_web_url(url: &str) -> bool {
     rest.is_some_and(|r| !r.is_empty()) && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Программа, которой открываются ссылки и папки. WCW_TEST_LAUNCHER — подменить её в живом тесте безвредной
+/// (браузер и Проводник тогда не открываются, а путь запуска проверяется целиком).
+fn launcher(program: &str) -> std::process::Command {
+    std::process::Command::new(std::env::var("WCW_TEST_LAUNCHER").unwrap_or_else(|_| program.to_string()))
+}
+
 fn url_command(url: &str) -> Option<std::process::Command> {
     is_web_url(url).then(|| {
-        let mut c = std::process::Command::new("rundll32");
+        let mut c = launcher("rundll32");
         c.args(["url.dll,FileProtocolHandler", url]);
         c
     })
 }
 
 /// Открыть ссылку в браузере по умолчанию (только http/https: остальное молча не открывается).
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn open_url(url: &str) {
     if let Some(mut c) = url_command(url) {
         let _ = c.spawn();
@@ -694,7 +712,6 @@ pub fn open_url(url: &str) {
 }
 
 /// Системный звуковой сигнал (конец фазы Pomodoro, напоминание).
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn beep() {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
@@ -730,13 +747,12 @@ fn find_window_in(parent: isize, title: &str, mine: &dyn Fn(u32) -> bool) -> isi
 }
 
 fn folder_command(path: &std::path::Path) -> std::process::Command {
-    let mut c = std::process::Command::new("explorer");
+    let mut c = launcher("explorer");
     c.arg(path);
     c
 }
 
 /// Открыть папку в Проводнике.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn open_folder(path: &std::path::Path) {
     let _ = folder_command(path).spawn();
 }
@@ -785,7 +801,7 @@ mod tests {
 
     #[test]
     fn tray_menu_items_and_states() {
-        let mut m = TrayMenu::new(true, true, false).unwrap();
+        let mut m = TrayMenu::new(true, true, false);
         let items = m.menu.items();
         let ids: Vec<String> = items.iter().map(|k| k.id().as_ref().to_string()).collect();
         let order: Vec<&str> = ids.iter().map(|s| s.as_str()).filter(|s| menu_action(s).is_some()).collect();
@@ -1099,5 +1115,39 @@ mod tests {
         let mask = text_mask_on(std::ptr::null_mut(), 16, "7", 10.0, [0, 0, 16, 16]);
         assert_eq!(mask.len(), 256);
         assert!(mask.iter().all(|&m| m == 0));
+    }
+
+    #[test]
+    fn test_copies_use_their_own_autostart_entry() {
+        assert_eq!(run_name_with(None), "WorldClockWidgetNative");
+        assert_eq!(run_name_with(Some("livetest-1")), "WorldClockWidgetNative.livetest-1");
+        assert!(run_name().starts_with("WorldClockWidgetNative"));
+    }
+
+    #[test]
+    fn without_a_tray_icon_the_program_goes_on() {
+        // значок не создался (Проводник ещё не запущен и т.п.) — трея нет, но и сбоя нет
+        tray_failed(tray_icon::Error::NotMainThread);
+        assert!(std::fs::read_to_string(crate::config::data_dir().join("crash.log")).unwrap().contains("tray icon not created"));
+    }
+
+    #[test]
+    fn autostart_errors_are_reported_not_swallowed() {
+        // запись — под своим тестовым именем: автозапуск пользователя не трогается
+        let name = format!("WorldClockWidgetNative.unit-test-{}", std::process::id());
+        let denied = || Err(std::io::Error::other("нет доступа"));
+        assert_eq!(write_autostart(denied(), Ok("w.exe".into()), true, &name), Err("нет доступа".to_string()));
+        // ключ открыт только для чтения: записать нельзя — ошибка, а не тихий успех
+        let read_only = || winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey(RUN_KEY);
+        assert!(write_autostart(read_only(), Ok("w.exe".into()), true, &name).is_err());
+        assert!(write_autostart(read_only(), Ok("w.exe".into()), false, &name).is_err() || read_only().unwrap().get_value::<String, _>(&name).is_err());
+        assert_eq!(write_autostart(read_only(), Err(std::io::Error::other("путь неизвестен")), true, &name), Err("путь неизвестен".to_string()));
+        // включить, выключить, выключить ещё раз (записи уже нет — не ошибка)
+        let writable = || winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_SET_VALUE | winreg::enums::KEY_QUERY_VALUE);
+        assert_eq!(write_autostart(writable(), Ok(r"C:\w.exe".into()), true, &name), Ok(()));
+        assert_eq!(read_only().unwrap().get_value::<String, _>(&name).unwrap(), autostart_value(std::path::Path::new(r"C:\w.exe")));
+        assert_eq!(write_autostart(writable(), Ok("w.exe".into()), false, &name), Ok(()));
+        assert_eq!(write_autostart(writable(), Ok("w.exe".into()), false, &name), Ok(()));
+        assert!(read_only().unwrap().get_value::<String, _>(&name).is_err());
     }
 }

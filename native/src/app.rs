@@ -125,27 +125,21 @@ impl Os for RealOs {
     fn find_window(&self, title: &str) -> isize {
         platform::find_window(title)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn set_glass(&self, hwnd: isize, on: bool, corners: &str) {
         platform::set_glass(hwnd, on, corners)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn show_context_menu(&self, hwnd: isize, entries: &[MenuEntry]) {
         platform::show_context_menu(hwnd, entries)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn confirm(&self, hwnd: isize, title: &str, text: &str) -> bool {
         platform::confirm(hwnd, title, text)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn open_url(&self, url: &str) {
         platform::open_url(url)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn open_folder(&self, path: &std::path::Path) {
         platform::open_folder(path)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn beep(&self) {
         platform::beep()
     }
@@ -155,60 +149,48 @@ impl Os for RealOs {
     fn autostart_enabled(&self) -> bool {
         platform::autostart_enabled()
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn set_autostart(&self, on: bool) -> Result<(), String> {
         platform::set_autostart(on)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn play_chime(&self, kind: &str, volume: f32) {
         crate::sound::play_chime(kind, volume)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn set_ambient(&self, kind: &str, volume: f32) {
         crate::sound::set_ambient(kind, volume)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn check_update(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>) {
         crate::update::check_now(ctx.clone(), state)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn spawn_update_checker(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>) {
         crate::update::spawn(ctx.clone(), state)
     }
     fn set_lang(&self, lang: &str) {
         i18n::set_lang(lang)
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn tray_actions(&self) -> Vec<TrayAction> {
         self.tray.borrow().as_ref().map(|t| t.rx.try_iter().collect()).unwrap_or_default()
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn tray(&self, cmd: TrayCmd) {
-        let Some(tr) = &mut *self.tray.borrow_mut() else { return };
-        match cmd {
+        // значка может не быть (Проводник не запущен) — тогда команде некуда идти
+        self.tray.borrow_mut().iter_mut().for_each(|tr| match cmd {
             TrayCmd::Locked(v) => tr.set_locked(v),
             TrayCmd::ClickThrough(v) => tr.set_click_through(v),
             TrayCmd::Autostart(v) => tr.set_autostart(v),
             TrayCmd::Lang(en) => tr.set_lang(en),
             TrayCmd::CalendarIcon(day, light) => tr.set_calendar_icon(day, light),
-        }
+        });
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn hotkeys_update(&self, keys: Vec<String>) {
-        if let Some(h) = &self.hotkeys {
-            h.update(keys);
-        }
+        self.hotkeys.iter().for_each(|h| h.update(keys.clone()));
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn hotkeys_pressed(&self) -> Vec<usize> {
         self.hotkeys.as_ref().map(|h| h.rx.try_iter().collect()).unwrap_or_default()
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn hotkeys_ok(&self) -> Vec<bool> {
         self.hotkeys.as_ref().map(|h| h.ok.lock().unwrap().clone()).unwrap_or_default()
     }
-    #[cfg_attr(coverage_nightly, coverage(off))]
     fn exit(&self) {
+        crate::flush_coverage();
         std::process::exit(0)
     }
 }
@@ -233,6 +215,16 @@ pub struct Hooks {
     /// WCW_SETTINGS_HEIGHT — высота окна настроек; WCW_SETTINGS_SCROLL — прокрутка вкладки (снимки для README)
     pub settings_height: Option<f32>,
     pub settings_scroll: Option<f32>,
+    /// WCW_TEST_STEPS=«сек:команда;…» — живой прогон: действия трея, меню, звуки, вопрос, выход (`App::test_step`)
+    pub steps: Vec<(f32, String)>,
+    /// WCW_TEST_QUIT=<файл> — файл появился: выйти как из трея (живой тест завершает программу штатно, и её
+    /// счётчики покрытия записываются)
+    pub quit_file: Option<String>,
+}
+
+/// «1.5:tray:Lock;3:beep» → [(1.5, "tray:Lock"), (3.0, "beep")]; записи без числа пропускаются.
+fn parse_steps(v: &str) -> Vec<(f32, String)> {
+    v.split(';').filter_map(|s| s.split_once(':')).filter_map(|(t, c)| Some((t.trim().parse().ok()?, c.trim().to_string()))).collect()
 }
 
 impl Hooks {
@@ -252,8 +244,26 @@ impl Hooks {
             expand: var("WCW_TEST_EXPAND"),
             settings_height: num("WCW_SETTINGS_HEIGHT"),
             settings_scroll: num("WCW_SETTINGS_SCROLL"),
+            steps: parse_steps(&var("WCW_TEST_STEPS").unwrap_or_default()),
+            quit_file: var("WCW_TEST_QUIT"),
         }
     }
+}
+
+/// Действие трея по имени (шаги живого прогона): «Lock», «Toggle», «Quit»…
+fn tray_action_named(name: &str) -> Option<TrayAction> {
+    Some(match name {
+        "Show" => TrayAction::Show,
+        "Settings" => TrayAction::Settings,
+        "Calendar" => TrayAction::Calendar,
+        "Toggle" => TrayAction::Toggle,
+        "Lock" => TrayAction::Lock,
+        "ClickThrough" => TrayAction::ClickThrough,
+        "Rescue" => TrayAction::Rescue,
+        "Autostart" => TrayAction::Autostart,
+        "Quit" => TrayAction::Quit,
+        _ => return None,
+    })
 }
 
 /// Из чего собирается приложение: в программе — настоящие файлы, потоки и система, в тестах — свои.
@@ -352,6 +362,10 @@ pub struct App {
     badge_press: Option<(crate::view_cards::Card, egui::Pos2, Instant)>,
     test_arranged: bool,
     test_menu: bool,
+    /// Сколько шагов WCW_TEST_STEPS уже выполнено
+    steps_done: usize,
+    /// Действия трея из шагов живого прогона — обрабатываются вместе с настоящими
+    test_tray: Vec<TrayAction>,
     /// Идёт ли фоновая проверка новой версии (включается и выключается вместе с настройкой)
     updates_running: bool,
     /// Внешние календари: общий с фоновым потоком список событий и канал команд
@@ -372,7 +386,6 @@ pub struct App {
 }
 
 impl App {
-    #[cfg_attr(coverage_nightly, coverage(off))]
     pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, settings_tab: Option<usize>) -> Self {
         let cfg = config::load();
         platform::repair_autostart();
@@ -450,6 +463,8 @@ impl App {
             badge_press: None,
             test_arranged: false,
             test_menu: false,
+            steps_done: 0,
+            test_tray: vec![],
             updates_running: false,
             hotkeys_saved: keys,
             update: p.update,
@@ -706,7 +721,9 @@ impl App {
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
-        for a in self.os.tray_actions() {
+        let mut actions = std::mem::take(&mut self.test_tray);
+        actions.extend(self.os.tray_actions());
+        for a in actions {
             match a {
                 TrayAction::Show => self.set_visible(ctx, true),
                 TrayAction::Settings => self.settings_open = true,
@@ -1226,6 +1243,22 @@ impl App {
                 self.os.show_context_menu(self.hwnd, &self.context_menu(None));
             }
         }
+        if let Some(f) = &self.hooks.quit_file {
+            if std::path::Path::new(f).exists() {
+                self.test_tray.push(TrayAction::Quit);
+            }
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        let elapsed = self.started.elapsed().as_secs_f32();
+        while let Some((_, cmd)) = self.hooks.steps.get(self.steps_done).filter(|(t, _)| elapsed > *t).cloned() {
+            self.steps_done += 1;
+            crate::crash_log(&format!("test step: {cmd}"));
+            self.test_step(&cmd);
+        }
+        // шаги ждут своего времени, даже если виджету самому перерисовываться незачем
+        if self.steps_done < self.hooks.steps.len() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         self.handle_tray(ctx);
         self.sync_updates(ctx);
         // пока виджет скрыт, ui() не вызывается — а окно настроек живёт внутри него
@@ -1444,6 +1477,38 @@ impl App {
     }
 
     /// Пункт меню правой кнопки: настройки меняет `menu::apply`, окна и вопросы — здесь.
+    /// Шаг живого прогона (WCW_TEST_STEPS): то же, что делают трей, меню и таймер, — настоящими вызовами системы.
+    fn test_step(&mut self, cmd: &str) {
+        let (name, arg) = cmd.split_once(':').unwrap_or((cmd, ""));
+        match name {
+            "tray" => self.test_tray.extend(tray_action_named(arg)),
+            "menu" => self.menu_action(arg),
+            "url" => self.os.open_url(arg),
+            "folder" => self.os.open_folder(&self.data),
+            "beep" => self.os.beep(),
+            // сигнал — на нулевой громкости: путь воспроизведения проходит целиком, но ничего не слышно
+            "chime" => self.os.play_chime(arg, 0.0),
+            // меню без окна (не показывается)
+            "menu0" => self.os.show_context_menu(0, &[]),
+            // фон — на самой малой громкости, которую программа не считает тишиной (1%)
+            "ambient" => self.os.set_ambient(arg, 0.01),
+            "confirm" => {
+                let _ = self.os.confirm(self.hwnd, "World Clock Widget", arg);
+            }
+            "update" => self.os.check_update(&egui::Context::default(), self.update.clone()),
+            "hotkeys" => self.cfg.hotkeys.cycle_mode = arg.to_string(),
+            "set" => {
+                let mut v = serde_json::to_value(&self.cfg).unwrap_or_default();
+                let (path, val) = arg.split_once('=').unwrap_or((arg, ""));
+                if let Some(slot) = v.pointer_mut(path) {
+                    *slot = serde_json::from_str(val).unwrap_or(serde_json::Value::String(val.into()));
+                }
+                self.cfg = serde_json::from_value(v).unwrap_or_else(|_| self.cfg.clone());
+            }
+            _ => crate::crash_log(&format!("test step: unknown «{cmd}»")),
+        }
+    }
+
     fn menu_action(&mut self, id: &str) {
         use crate::menu::Effect;
         let state = self.state();
@@ -2888,6 +2953,37 @@ mod app_tests {
             let mut h = harness(app);
             h.run_steps(3);
             assert!(!h.state().wm3.dark, "{mode}");
+        }
+    }
+
+
+    #[test]
+    fn live_run_steps_drive_the_real_paths() {
+        assert_eq!(parse_steps("1.5:tray:Lock; 3:beep;x:skip;bad"), vec![(1.5, "tray:Lock".to_string()), (3.0, "beep".to_string())]);
+        for n in ["Show", "Settings", "Calendar", "Toggle", "Lock", "ClickThrough", "Rescue", "Autostart", "Quit"] {
+            assert!(tray_action_named(n).is_some(), "{n}");
+        }
+        assert!(tray_action_named("Nope").is_none());
+        let (mut app, k) = testkit::app("app-steps");
+        app.hooks.steps = parse_steps("0:tray:Lock;0:menu:m:handle;0:url:https://example.com/x;0:folder;0:beep;0:chime:gong;0:ambient:rain;0:confirm:вопрос;0:update;0:hotkeys:Ctrl+Alt+F9;0:set:/pomodoro/enabled=true;0:set:/language=en;0:set:/нет=1;0:set:/language=5;0:menu0;0:непонятно;1000:beep");
+        let locked = app.cfg.window.locked;
+        let mut h = harness(app);
+        h.step();
+        let st = h.state();
+        assert_eq!(st.steps_done, 16, "шаг на 1000-й секунде ещё не наступил");
+        assert_ne!(st.cfg.window.locked, locked, "трей: «Закрепить позицию»");
+        assert!(st.cfg.pomodoro.enabled && st.cfg.language == "en");
+        assert_eq!(st.cfg.hotkeys.cycle_mode, "Ctrl+Alt+F9");
+        // файл WCW_TEST_QUIT появился — программа выходит штатно
+        let quit = k.dir.join("quit");
+        h.state_mut().hooks.quit_file = Some(quit.display().to_string());
+        h.step();
+        assert!(!k.os.called("exit"));
+        std::fs::write(&quit, "").unwrap();
+        h.step();
+        assert!(k.os.called("exit"));
+        for call in ["url https://example.com/x", "folder", "beep", "chime gong", "ambient rain", "confirm World Clock Widget", "update"] {
+            assert!(k.os.called(call), "{call}");
         }
     }
 

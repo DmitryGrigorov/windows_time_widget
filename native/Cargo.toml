@@ -49,7 +49,7 @@ panic = "unwind"
 
 [lints.rust]
 # `cargo +nightly llvm-cov` включает `coverage_nightly`: см. пометки coverage(off) в main.rs
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(coverage)"] }
 
 [dev-dependencies]
 egui_kittest = "0.37"

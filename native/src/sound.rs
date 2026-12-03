@@ -191,7 +191,6 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
 static CHIME: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Сигнал конца этапа. `system` — системный звук Windows, `none` и незнакомое название — тишина.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn play_chime(kind: &str, volume: f32) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     match kind {
@@ -202,7 +201,7 @@ pub fn play_chime(kind: &str, volume: f32) {
             if samples.is_empty() {
                 return;
             }
-            let mut buf = CHIME.lock().unwrap_or_else(|e| e.into_inner());
+            let mut buf = CHIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             unsafe {
                 // остановить прежний сигнал, прежде чем менять его буфер
                 PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
@@ -255,7 +254,6 @@ fn plan(playing: Option<&(String, u32)>, failed: Option<(&(String, u32), std::ti
     Plan::Switch(key)
 }
 
-#[cfg_attr(coverage_nightly, coverage(off))]
 fn stop(a: Ambient) {
     use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutReset, waveOutUnprepareHeader, WAVEHDR};
     let mut a = a;
@@ -266,11 +264,18 @@ fn stop(a: Ambient) {
     }
 }
 
+/// Неудачная попытка и сколько с неё прошло.
+fn since(failed: &Option<((String, u32), std::time::Instant)>) -> Option<(&(String, u32), std::time::Duration)> {
+    match failed {
+        Some((k, at)) => Some((k, at.elapsed())),
+        None => None,
+    }
+}
+
 /// Фоновый шум: `off` или вид шума, громкость 0..1. Повторный вызов с тем же видом и громкостью ничего не делает.
-#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn set_ambient(kind: &str, volume: f32) {
-    let mut st = AMBIENT.lock().unwrap_or_else(|e| e.into_inner());
-    let failed = st.failed.as_ref().map(|(k, at)| (k, at.elapsed()));
+    let mut st = AMBIENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let failed = since(&st.failed);
     let Plan::Switch(key) = plan(st.playing.as_ref().map(|a| &a.key), failed, kind, volume) else { return };
     if let Some(old) = st.playing.take() {
         stop(old);
@@ -280,7 +285,16 @@ pub fn set_ambient(kind: &str, volume: f32) {
         st.failed = None;
         return;
     }
-    match start(data) {
+    let started = start(data);
+    started_or_failed(&mut st, key, started);
+}
+
+type Started = (windows_sys::Win32::Media::Audio::HWAVEOUT, Box<windows_sys::Win32::Media::Audio::WAVEHDR>, Vec<i16>);
+
+/// Итог включения фона: играет — запомнить; не вышло (нет устройства вывода) — запомнить неудачу, чтобы повторить
+/// не раньше чем через `RETRY`.
+fn started_or_failed(st: &mut AmbientState, key: (String, u32), started: Option<Started>) {
+    match started {
         Some((device, header, data)) => {
             st.playing = Some(Ambient { key, device, header, _data: data });
             st.failed = None;
@@ -290,26 +304,38 @@ pub fn set_ambient(kind: &str, volume: f32) {
 }
 
 /// Включить петлю на устройстве вывода по умолчанию. None — устройства нет или оно не приняло звук.
-#[cfg_attr(coverage_nightly, coverage(off))]
-fn start(data: Vec<i16>) -> Option<(windows_sys::Win32::Media::Audio::HWAVEOUT, Box<windows_sys::Win32::Media::Audio::WAVEHDR>, Vec<i16>)> {
-    use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutWrite, CALLBACK_NULL, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_BEGINLOOP, WHDR_ENDLOOP};
-    let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+fn start(data: Vec<i16>) -> Option<Started> {
+    start_with(data, &windows_sys::Win32::Media::Audio::WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 })
+}
+
+/// `start` в заданном формате (устройство, которое формат не принимает, — None).
+fn start_with(data: Vec<i16>, fmt: &windows_sys::Win32::Media::Audio::WAVEFORMATEX) -> Option<Started> {
+    use windows_sys::Win32::Media::Audio::{WAVEHDR, WHDR_BEGINLOOP, WHDR_ENDLOOP};
+    let device = open_device(fmt)?;
+    let mut header: Box<WAVEHDR> = Box::new(unsafe { std::mem::zeroed() });
+    header.lpData = data.as_ptr() as *mut u8;
+    header.dwBufferLength = (data.len() * 2) as u32;
+    header.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
+    header.dwLoops = u32::MAX;
+    loop_on(device, &mut header).then_some((device, header, data))
+}
+
+/// Открыть устройство вывода по умолчанию; формат, который оно не принимает (или устройства нет), — None.
+fn open_device(fmt: &windows_sys::Win32::Media::Audio::WAVEFORMATEX) -> Option<windows_sys::Win32::Media::Audio::HWAVEOUT> {
+    use windows_sys::Win32::Media::Audio::{waveOutOpen, CALLBACK_NULL, WAVE_MAPPER};
     let mut device = std::ptr::null_mut();
+    (unsafe { waveOutOpen(&mut device, WAVE_MAPPER, fmt, 0, 0, CALLBACK_NULL) } == 0).then_some(device)
+}
+
+/// Поставить буфер петлёй на устройство. Не принят — устройство закрывается, false.
+fn loop_on(device: windows_sys::Win32::Media::Audio::HWAVEOUT, header: &mut windows_sys::Win32::Media::Audio::WAVEHDR) -> bool {
+    use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutPrepareHeader, waveOutWrite, WAVEHDR};
+    let size = std::mem::size_of::<WAVEHDR>() as u32;
     unsafe {
-        if waveOutOpen(&mut device, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 {
-            return None;
-        }
-        let mut header: Box<WAVEHDR> = Box::new(std::mem::zeroed());
-        header.lpData = data.as_ptr() as *mut u8;
-        header.dwBufferLength = (data.len() * 2) as u32;
-        header.dwFlags = WHDR_BEGINLOOP | WHDR_ENDLOOP;
-        header.dwLoops = u32::MAX;
-        let size = std::mem::size_of::<WAVEHDR>() as u32;
-        if waveOutPrepareHeader(device, &mut *header, size) != 0 || waveOutWrite(device, &mut *header, size) != 0 {
+        (waveOutPrepareHeader(device, header, size) == 0 && waveOutWrite(device, header, size) == 0) || {
             waveOutClose(device);
-            return None;
+            false
         }
-        Some((device, header, data))
     }
 }
 
@@ -384,5 +410,61 @@ mod tests {
         assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), RATE);
         assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 6);
         assert_eq!(w.len(), 50);
+    }
+
+    #[test]
+    fn no_output_device_is_remembered_and_retried_later() {
+        let mut st = AmbientState { playing: None, failed: None };
+        started_or_failed(&mut st, ("rain".into(), 30), None);
+        assert!(st.playing.is_none());
+        assert_eq!(st.failed.as_ref().map(|f| f.0.clone()), Some(("rain".to_string(), 30)));
+        // тот же фон сразу после неудачи не пробуется
+        assert_eq!(plan(None, since(&st.failed), "rain", 0.3), Plan::Keep);
+        assert_eq!(since(&None), None);
+    }
+
+    #[test]
+    fn device_that_rejects_the_format_gives_no_sound_and_no_crash() {
+        use windows_sys::Win32::Media::Audio::WAVEFORMATEX;
+        // формат, которого не бывает: устройство не открывается
+        let bad = WAVEFORMATEX { wFormatTag: 0x7777, nChannels: 1, nSamplesPerSec: 1, nAvgBytesPerSec: 1, nBlockAlign: 1, wBitsPerSample: 3, cbSize: 0 };
+        assert!(start_with(vec![0; 16], &bad).is_none());
+        // устройство пропало (недействительный дескриптор) — буфер не принят, без сбоя и без звука
+        let data = vec![0i16; 64];
+        let mut header: windows_sys::Win32::Media::Audio::WAVEHDR = unsafe { std::mem::zeroed() };
+        header.lpData = data.as_ptr() as *mut u8;
+        header.dwBufferLength = 128;
+        assert!(!loop_on(std::ptr::null_mut(), &mut header));
+    }
+
+    #[test]
+    fn sound_survives_a_panic_in_another_thread() {
+        // поток упал, держа буфер сигнала или состояние фона: звук не должен падать следом
+        let _ = std::thread::spawn(|| {
+            let _g = CHIME.lock().unwrap();
+            let _a = AMBIENT.lock().unwrap();
+            panic!("падение потока в тесте");
+        })
+        .join();
+        play_chime("gong", 0.0);
+        set_ambient("off", 0.0);
+        // недавняя неудача включить фон: тот же фон сразу не пробуется
+        AMBIENT.lock().unwrap_or_else(|e| e.into_inner()).failed = Some((("rain".into(), 1), std::time::Instant::now()));
+        set_ambient("rain", 0.01);
+        assert!(AMBIENT.lock().unwrap_or_else(|e| e.into_inner()).playing.is_none());
+    }
+
+    #[test]
+    fn silent_loop_starts_and_stops_on_the_real_device() {
+        // тишина (нули) на настоящем устройстве: успешный путь включения и выключения фона, ничего не слышно
+        let ok = windows_sys::Win32::Media::Audio::WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
+        let mut st = AmbientState { playing: None, failed: Some((("x".into(), 1), std::time::Instant::now())) };
+        let started = start_with(vec![0; RATE as usize / 10], &ok);
+        let had_device = started.is_some();
+        started_or_failed(&mut st, ("silence".into(), 1), started);
+        if had_device {
+            assert!(st.failed.is_none());
+            stop(st.playing.take().unwrap());
+        }
     }
 }

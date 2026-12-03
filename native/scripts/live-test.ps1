@@ -88,11 +88,14 @@ function Start-Widget([string]$mode) {
     $env:APPDATA = Join-Path $work 'appdata'
     $env:WCW_INSTANCE = "livetest-$PID"
     $env:WCW_TEST_STATE = Join-Path $work 'state.txt'
+    $env:WCW_TEST_QUIT = Join-Path $work 'quit'
     $p = Start-Process $Exe -PassThru
-    @{ p = $p; work = $work; state = $env:WCW_TEST_STATE }
+    @{ p = $p; work = $work; state = $env:WCW_TEST_STATE; quit = $env:WCW_TEST_QUIT }
 }
 function Stop-Widget($w) {
-    if (-not $w.p.HasExited) { Stop-Process -Id $w.p.Id -Force }
+    # штатный выход (как «Выход» в трее): так программа сохраняет данные и записывает счётчики покрытия
+    New-Item -ItemType File -Force $w.quit | Out-Null
+    if (-not $w.p.WaitForExit(15000)) { Stop-Process -Id $w.p.Id -Force }
     Start-Sleep -Milliseconds 400
     Remove-Item $w.work -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -120,7 +123,8 @@ function Test-Widget {
         Check 'бейджи есть на виджете' ($badges.Count -gt 0) 'нет ни одного ExpandBadge'
         foreach ($b in $badges) {
             $kind = ($b.action -replace '.*\((\w+)\).*', '$1').ToLower()
-            $s = Read-State $f
+            # после сворачивания прошлого бейджа виджет меняет размер — координаты берём, когда он устоялся
+            $s = Wait-Stable $f
             $b = $s.hits | Where-Object action -eq $b.action | Select-Object -First 1
             $before = $s.size
             # клик у нижнего края содержимого бейджа, в зоне подсветки значка кликов: раскрыть должен бейдж, а не включить «клики сквозь»
