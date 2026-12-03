@@ -386,8 +386,8 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool, settings_tab: Option<usize>) -> Self {
-        let cfg = config::load();
+    /// `cfg` — настройки, уже прочитанные в `main` для размеров окна (файл читается при запуске один раз).
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, start_hidden: bool, settings_tab: Option<usize>) -> Self {
         platform::repair_autostart();
         i18n::set_lang(&cfg.language);
         cc.egui_ctx.set_fonts(fonts::build(&cfg.fonts.family));
@@ -811,7 +811,7 @@ impl App {
                 self.root_parked = true;
             }
             // корневое окно не нужно: «Отдельные карточки» — или виджет скрыт, тогда скрыты и все его окна, таймер тоже
-            let kinds = if self.free_mode() { view::free_cards(&self.cfg) } else { vec![] };
+            let kinds = if self.free_mode() { view::free_cards(&self.cfg, self.pomo.phase == crate::pomodoro::Phase::Idle) } else { vec![] };
             self.cards_ui(ctx, kinds, &snap, now, local_now, now_ms);
             return;
         }
@@ -1817,6 +1817,7 @@ pub(crate) mod testkit {
             self.0.light.get()
         }
         fn autostart_enabled(&self) -> bool {
+            self.0.log("autostart?".into());
             self.0.autostart.get()
         }
         fn set_autostart(&self, on: bool) -> Result<(), String> {

@@ -12,6 +12,15 @@ const CARD_H: f32 = 104.0;
 const SHOWN: usize = 4;
 const MORE_H: f32 = 34.0;
 
+fn height_id() -> egui::Id {
+    egui::Id::NULL.with("notify-height")
+}
+
+/// Высота, которую окно напоминаний последний раз запросило для себя.
+fn asked_height(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp(height_id())).unwrap_or(0.0)
+}
+
 pub fn show(ctx: &egui::Context, app: &mut App) {
     let n = app.reminders.cards.len();
     if n == 0 {
@@ -38,7 +47,8 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     let mut dismiss_all = false;
     crate::app::show_child(ctx, ViewportId::from_hash_of("notify"), builder, |ui, _class| {
         Frame::new().fill(m.surface_container_high).inner_margin(Margin::same(6)).show(ui, |ui| {
-            ui.set_min_size(ui.available_size());
+            ui.set_min_width(ui.available_width());
+            let content = ui.vertical(|ui| {
             for c in cards.iter().take(SHOWN) {
                 Frame::new().fill(m.surface_container).stroke(Stroke::new(1.0, m.outline_variant)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -82,6 +92,16 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
                     }
                 });
             }
+            });
+            // окно — по настоящей высоте содержимого: оценка заранее обрезала четвёртую карточку и строку «Ещё…»
+            // (запрашиваем, только когда нужная высота изменилась: иначе из-за округления масштаба экрана команда
+            // уходила бы каждый кадр)
+            let want = content.response.rect.height() + 12.0;
+            if (want - asked_height(ui.ctx())).abs() > 1.0 {
+                ui.ctx().data_mut(|d| d.insert_temp(height_id(), want));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(WIDTH, want)));
+            }
+            ui.set_min_height(ui.available_height());
         });
     });
     if dismiss_all {
@@ -167,5 +187,22 @@ mod tests {
         h.get_by_label("Закрыть все").click();
         h.run();
         assert!(h.state().reminders.cards.is_empty());
+    }
+
+    fn requested_height(h: &egui_kittest::Harness<'static, crate::app::App>) -> f32 {
+        super::asked_height(&h.ctx)
+    }
+
+    #[test]
+    fn window_grows_to_fit_all_shown_cards_and_the_more_line() {
+        let (mut app, _k) = testkit::app("notify-size-1");
+        app.reminders.cards = vec![card("0", 10, 10, None)];
+        let one = requested_height(&window(app));
+        let (mut app, _k) = testkit::app("notify-size-6");
+        app.reminders.cards = (0..6).map(|i| card(&i.to_string(), 10, 10 + i, None)).collect();
+        let six = requested_height(&window(app));
+        assert!(one > 0.0);
+        // четыре карточки целиком (у каждой та же высота, что у одиночной) и ещё строка «Ещё напоминаний»
+        assert!(six >= (one - 12.0) * 4.0 + 12.0 + 15.0, "одна {one}, шесть {six}");
     }
 }

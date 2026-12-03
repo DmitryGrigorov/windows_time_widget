@@ -827,9 +827,12 @@ pub fn handle_bar(area: Rect) -> Rect {
 }
 
 /// Карточки, которые показывает режим «Отдельные карточки», по порядку.
-pub fn free_cards(cfg: &AppConfig) -> Vec<Card> {
+/// Карточки «Отдельных карточек». `timer_idle` — таймер не запущен: тогда карточка таймера видна, только если включено
+/// «Показывать таймер, когда он не запущен» (как во всех раскладках; раньше здесь настройка не действовала).
+pub fn free_cards(cfg: &AppConfig, timer_idle: bool) -> Vec<Card> {
     let v = &cfg.view;
-    [(Card::Clocks, v.show_clocks), (Card::Calendar, v.show_calendar), (Card::Pomodoro, cfg.pomodoro.enabled), (Card::Checklist, v.show_checklist)].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect()
+    let pomo = cfg.pomodoro.enabled && (cfg.pomodoro.show_when_idle || !timer_idle);
+    [(Card::Clocks, v.show_clocks), (Card::Calendar, v.show_calendar), (Card::Pomodoro, pomo), (Card::Checklist, v.show_checklist)].into_iter().filter(|(_, on)| *on).map(|(k, _)| k).collect()
 }
 
 pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
@@ -1186,14 +1189,18 @@ mod tests {
     #[test]
     fn free_mode_shows_enabled_cards_in_order() {
         let mut cfg = AppConfig::default();
-        assert_eq!(free_cards(&cfg), vec![Card::Clocks, Card::Calendar, Card::Checklist]);
+        assert_eq!(free_cards(&cfg, true), vec![Card::Clocks, Card::Calendar, Card::Checklist]);
         cfg.pomodoro.enabled = true;
         cfg.view.show_calendar = false;
-        assert_eq!(free_cards(&cfg), vec![Card::Clocks, Card::Pomodoro, Card::Checklist]);
+        assert_eq!(free_cards(&cfg, true), vec![Card::Clocks, Card::Pomodoro, Card::Checklist]);
+        // «Показывать таймер, когда он не запущен» выключено: карточка таймера — только пока он идёт
+        cfg.pomodoro.show_when_idle = false;
+        assert_eq!(free_cards(&cfg, true), vec![Card::Clocks, Card::Checklist]);
+        assert_eq!(free_cards(&cfg, false), vec![Card::Clocks, Card::Pomodoro, Card::Checklist]);
         cfg.view.show_clocks = false;
         cfg.view.show_checklist = false;
         cfg.pomodoro.enabled = false;
-        assert!(free_cards(&cfg).is_empty());
+        assert!(free_cards(&cfg, false).is_empty());
     }
 
     #[test]

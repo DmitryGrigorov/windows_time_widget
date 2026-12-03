@@ -13,7 +13,7 @@ use egui::{
     pos2, vec2, Align, Align2, Button, Color32, ComboBox, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Slider, Stroke,
     TextEdit, Ui, ViewportBuilder, ViewportId,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct SettingsUi {
@@ -28,11 +28,14 @@ pub struct SettingsUi {
     /// Ссылка и название нового календаря
     cal_url: String,
     cal_name: String,
+    /// Включён ли автозапуск и когда это читали из реестра: не каждый кадр, а раз в 2 секунды (и сразу после
+    /// переключения) — так видно и переключение из трея
+    autostart: Option<(bool, Instant)>,
 }
 
 impl SettingsUi {
     pub fn with_tab(tab: usize) -> Self {
-        Self { tab: tab.min(TABS.len() - 1), ..Default::default() }
+        Self { tab: tab_alias(tab.min(TABS.len() - 1)), ..Default::default() }
     }
 
     /// Настройки сброшены не из окна настроек (меню правой кнопки): поле шрифта показывает новое значение.
@@ -235,6 +238,16 @@ const TABS: [(char, &str, &str); 8] = [
     (ic::WINDOW, "Вид", "Вид на рабочем столе и поверх приложений"),
     (ic::CLOCK, "Pomodoro", "Pomodoro"),
 ];
+/// Вкладка «Вид» (6) была отдельной, но её содержимое — раздел «Где показывать виджет» на «Системе», а в меню слева
+/// её нет: `--settings 6` открывал страницу без пункта в меню. Теперь номер 6 ведёт на «Систему».
+fn tab_alias(tab: usize) -> usize {
+    if tab == 6 {
+        1
+    } else {
+        tab
+    }
+}
+
 /// Меню слева — три группы; в группе — номера вкладок из `TABS`.
 const GROUPS: [(&str, &[usize]); 3] = [("Главное", &[0, 1]), ("Функции", &[5, 2, 7]), ("Внешность", &[3, 4])];
 
@@ -291,7 +304,6 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                             2 => clocks_tab(ui, app, st, &m),
                             3 => theme_tab(ui, app, &m),
                             4 => fonts_tab(ui, app, st, &m),
-                            6 => where_section(ui, app, &m),
                             7 => pomodoro_tab(ui, app, &m),
                             _ => calendar_tab(ui, app, st, &m),
                         }
@@ -1153,13 +1165,20 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     // «Где показывать виджет» — сюда из бывшей вкладки «Вид» (просьба пользователя 01.12)
     where_section(ui, app, m);
     section(ui, m, ic::POWER, "Запуск", None, |ui| {
-        let mut on = app.os.autostart_enabled();
+        let fresh = st.autostart.filter(|(_, at)| at.elapsed() < Duration::from_secs(2));
+        let mut on = match fresh {
+            Some((on, _)) => on,
+            None => app.os.autostart_enabled(),
+        };
+        st.autostart = Some((on, fresh.map_or_else(Instant::now, |f| f.1)));
         row(ui, m, "Автозапуск с Windows", None, |ui| {
             if switch(ui, m, &mut on, &t("Автозапуск с Windows")).changed() {
                 if let Err(e) = app.os.set_autostart(on) {
                     st.notify(e);
                 }
-                app.tray_set_autostart(app.os.autostart_enabled());
+                let now_on = app.os.autostart_enabled();
+                st.autostart = Some((now_on, Instant::now()));
+                app.tray_set_autostart(now_on);
             }
         });
     });
@@ -1337,6 +1356,13 @@ mod ui_tests {
         click(&mut h, "EN");
         assert_eq!(k.os.count("lang"), 1);
         assert_eq!(SettingsUi::with_tab(99).tab, TABS.len() - 1);
+        // бывшая вкладка «Вид» — на «Системе», где этот раздел и есть (и подсвечен её пункт меню)
+        assert_eq!(SettingsUi::with_tab(6).tab, 1);
+        // каждая вкладка, которую можно открыть, есть в меню слева
+        for n in 0..TABS.len() {
+            let tab = SettingsUi::with_tab(n).tab;
+            assert!(GROUPS.iter().any(|g| g.1.contains(&tab)), "вкладка {n} → {tab} без пункта в меню");
+        }
     }
 
     #[test]
@@ -1780,7 +1806,11 @@ mod ui_tests {
         switch(&mut h, "Показывать на рабочем столе");
         switch(&mut h, "Показывать поверх приложений");
         assert!(!cfg(&h).contexts.desktop.enabled && !cfg(&h).contexts.app.enabled);
-        // автозапуск: включается, при ошибке — сообщение
+        // автозапуск: реестр читается не каждый кадр
+        let reads = k.os.count("autostart?");
+        h.run_steps(10);
+        assert!(k.os.count("autostart?") <= reads + 1, "реестр — не каждый кадр");
+        // включается, при ошибке — сообщение
         switch(&mut h, "Автозапуск с Windows");
         assert!(k.os.autostart.get());
         assert!(k.os.trays.borrow().contains(&crate::app::TrayCmd::Autostart(true)));
