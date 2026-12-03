@@ -137,8 +137,7 @@ pub fn save(notes: &NotesData) -> bool {
 }
 
 pub(crate) fn save_to(path: &Path, notes: &NotesData) -> bool {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, to_json(notes)).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    crate::config::write_atomic(path, &to_json(notes))
 }
 
 /* ───────────────────────────── операции над списком ───────────────────────────── */

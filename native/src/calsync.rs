@@ -158,12 +158,19 @@ fn apply_result(s: &mut Shared, id: &str, result: Result<Vec<ExtEvent>, String>,
     s.version += 1;
 }
 
-/// Новый список источников из настроек: события удалённых и выключенных убираются сразу.
+/// Новый список источников из настроек: события удалённых, выключенных и со сменённой ссылкой убираются сразу.
 /// `true` — появился включённый источник или сменилась ссылка: пора загружать.
 fn apply_sources(s: &mut Shared, old: &[CalendarSource], list: &[CalendarSource]) -> bool {
     let keep: Vec<&str> = list.iter().filter(|x| x.enabled).map(|x| x.id.as_str()).collect();
-    s.events.retain(|id, _| keep.contains(&id.as_str()));
+    // ссылку заменили — события старой ссылки чужие, даже если новая не загрузится
+    let relinked: Vec<&str> = list.iter().filter(|n| old.iter().any(|o| o.id == n.id && o.url != n.url)).map(|n| n.id.as_str()).collect();
+    s.events.retain(|id, _| keep.contains(&id.as_str()) && !relinked.contains(&id.as_str()));
     s.status.retain(|id, _| list.iter().any(|x| x.id == *id));
+    for id in &relinked {
+        if let Some(st) = s.status.get_mut(*id) {
+            *st = SourceStatus::default();
+        }
+    }
     s.version += 1;
     list.iter().filter(|n| n.enabled).any(|n| !old.iter().any(|o| o.id == n.id && o.url == n.url && o.enabled))
 }
@@ -205,7 +212,7 @@ fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<C
                 sync_one(src, &shared, &ctx, &fetch);
             }
             let text = cache_to_json(&sources, &shared.lock().unwrap());
-            let _ = std::fs::write(&cache, text);
+            crate::config::write_atomic(&cache, &text);
             next = Instant::now() + Duration::from_secs(minutes.clamp(5, 24 * 60) * 60);
         }
     });
@@ -320,6 +327,22 @@ mod tests {
         assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", true)]), "включили источник");
         assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", true)]), "добавили источник");
         assert!(!apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", false)]), "добавили выключенный");
+    }
+
+    #[test]
+    fn changed_link_drops_old_events_even_if_the_new_one_fails() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap().and_hms_opt(9, 0, 0).unwrap();
+        let old = vec![src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", true)];
+        let mut s = Shared::default();
+        for id in ["a", "b"] {
+            apply_result(&mut s, id, Ok(vec![event("1", id)]), now);
+        }
+        assert!(apply_sources(&mut s, &old, &[src("a", "https://x/typo.ics", true), src("b", "https://x/b.ics", true)]));
+        assert!(!s.events.contains_key("a"), "события старой ссылки не показываются под новой");
+        assert_eq!((s.status["a"].count, s.status["a"].synced), (0, None));
+        assert_eq!(s.events["b"].len(), 1, "остальные источники не трогаются");
+        apply_result(&mut s, "a", Err("HTTP 404".into()), now);
+        assert!(!s.events.contains_key("a"), "ошибка новой ссылки не возвращает старые события");
     }
 
     /// Дождаться условия (до 10 с).

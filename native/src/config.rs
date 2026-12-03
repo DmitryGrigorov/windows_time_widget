@@ -885,18 +885,42 @@ pub fn save(cfg: &AppConfig) -> bool {
 }
 
 pub(crate) fn save_to(path: &Path, cfg: &AppConfig) -> bool {
+    write_atomic(path, &cfg.to_json())
+}
+
+/// Атомарная запись файла данных: во временный `<имя>.json.tmp`, затем переименование —
+/// сбой посреди записи не оставляет обрезанный файл. `false` — записать не удалось.
+pub fn write_atomic(path: &Path, text: &str) -> bool {
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, cfg.to_json()).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 /// Пустая временная папка для тестов чтения и записи файлов (настоящие данные программы не трогаются).
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 pub fn test_dir(name: &str) -> PathBuf {
+    remove_stale_test_dirs();
     let dir = std::env::temp_dir().join(format!("wcw-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// Папки `wcw-test-*` прошлых запусков тестов (старше часа) — удалить, чтобы они не копились во временной папке.
+/// Свежие не трогаются: их может прямо сейчас использовать другой запуск тестов.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+fn remove_stale_test_dirs() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return };
+        for e in entries.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+            if old && e.file_name().to_string_lossy().starts_with("wcw-test-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1164,6 +1188,17 @@ mod tests {
         assert!(err.is_some(), "занятый файл — ошибка, а не «первый запуск»");
         drop(lock);
         assert_eq!(std::fs::read_to_string(&own).unwrap(), "{\"language\":\"en\"}");
+    }
+
+    #[test]
+    fn failed_atomic_write_keeps_the_previous_file() {
+        let dir = test_dir("atomic");
+        let path = dir.join("cache.json");
+        assert!(write_atomic(&path, "{\"v\":1}"));
+        // вместо временного файла — папка: запись не удаётся, прежний файл цел
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        assert!(!write_atomic(&path, "{\"v\":2}"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"v\":1}");
     }
 
     #[test]

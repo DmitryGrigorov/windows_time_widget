@@ -144,7 +144,7 @@ fn load_cache(path: &std::path::Path) -> HashMap<String, (String, i64)> {
 
 fn save_cache(path: &std::path::Path, codes: &HashMap<String, (String, i64)>) {
     let map: serde_json::Map<String, serde_json::Value> = codes.iter().map(|(k, (c, t))| (k.clone(), serde_json::json!({ "codes": c, "fetchedAt": t }))).collect();
-    let _ = std::fs::write(path, serde_json::Value::Object(map).to_string());
+    crate::config::write_atomic(path, &serde_json::Value::Object(map).to_string());
 }
 
 /// Что делать с ответом сервиса за год `year`: `Ok(Some(коды))` — сохранить, `Ok(None)` — пропустить
