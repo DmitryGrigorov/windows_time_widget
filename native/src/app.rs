@@ -339,6 +339,9 @@ pub struct App {
     /// Выбранный день и месяц, который показывают сетки
     pub selected: NaiveDate,
     pub month: (i32, u32),
+    /// Режим календаря, выбор месяца / года и начало последнего перехода (с направлением)
+    pub nav: crate::calnav::Nav,
+    cal_anim: Option<(Instant, f32)>,
     /// День, на который выделение сдвигается само в полночь
     today: NaiveDate,
     tasks_ui: TasksUi,
@@ -484,6 +487,8 @@ impl App {
             notes_save_at: None,
             selected: today,
             month: (today.year(), today.month()),
+            nav: crate::calnav::Nav::new(today),
+            cal_anim: None,
             today,
             tasks_ui: TasksUi::default(),
             tasks_open: p.tasks_open,
@@ -796,6 +801,10 @@ impl App {
             self.today = local_now.date();
         }
         let snap = self.snapshot();
+        // календарь листается или меняет вид — кадры до конца перехода
+        if self.cal_anim().0 < 1.0 {
+            ctx.request_repaint();
+        }
         // Pomodoro: время фазы вышло — следующая фаза и сигнал
         let now_ms = now.timestamp_millis();
         if self.cfg.pomodoro.enabled {
@@ -823,7 +832,7 @@ impl App {
             self.cards_ui(ctx, kinds, &snap, now, local_now, now_ms);
             return;
         }
-        let scene = view::build(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en: self.cfg.language == "en", snap: &snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms, expanded: &self.expanded });
+        let scene = view::build(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en: self.cfg.language == "en", snap: &snap, selected: self.selected, month: self.month, nav: self.nav, anim: self.cal_anim(), pomo: &self.pomo, now_ms, expanded: &self.expanded });
         // Виджет больше экрана уменьшается целиком, чтобы помещаться (с небольшим запасом под панель задач)
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
         let look = self.look().clone();
@@ -967,7 +976,7 @@ impl App {
         let test_path = self.hooks.state_file.clone();
         let mut test_lines: Vec<String> = vec![];
         for (i, kind) in kinds.iter().copied().enumerate() {
-            let mut scene = view::build_card(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en, snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms, expanded: &self.expanded }, kind);
+            let mut scene = view::build_card(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en, snap, selected: self.selected, month: self.month, nav: self.nav, anim: self.cal_anim(), pomo: &self.pomo, now_ms, expanded: &self.expanded }, kind);
             if (zoom - 1.0).abs() > 0.001 {
                 let tr = egui::emath::TSTransform::new(egui::Vec2::ZERO, zoom);
                 for s in &mut scene.shapes {
@@ -1465,9 +1474,12 @@ impl App {
     pub fn notes_changed(&mut self) {
         self.notes_save_at = Some(Instant::now() + Duration::from_millis(400));
     }
+    /// Переход календаря: доля пройденного (0…1, за 220 мс) и направление.
+    fn cal_anim(&self) -> (f32, f32) {
+        self.cal_anim.map_or((1.0, 0.0), |(at, dir)| ((at.elapsed().as_secs_f32() / 0.22).min(1.0), dir))
+    }
     pub fn open_tasks(&mut self, day: NaiveDate) {
-        self.selected = day;
-        self.month = (day.year(), day.month());
+        self.nav.apply(crate::calnav::Cmd::Select(day), self.today, &mut self.selected, &mut self.month);
         self.tasks_open = true;
         self.tasks_ui.focus();
     }
@@ -1621,14 +1633,11 @@ impl App {
     fn act(&mut self, action: Action) {
         match action {
             Action::SelectDay(day) => {
-                self.selected = day;
-                self.month = (day.year(), day.month());
+                self.nav.apply(crate::calnav::Cmd::Select(day), self.today, &mut self.selected, &mut self.month);
             }
-            Action::PrevMonth => self.month = crate::calendar::add_months(self.month.0, self.month.1, -1),
-            Action::NextMonth => self.month = crate::calendar::add_months(self.month.0, self.month.1, 1),
-            Action::ThisMonth => {
-                self.selected = self.today;
-                self.month = (self.today.year(), self.today.month());
+            Action::Cal(cmd) => {
+                let dir = self.nav.apply(cmd, self.today, &mut self.selected, &mut self.month);
+                self.cal_anim = Some((Instant::now(), dir));
             }
             Action::ToggleDone { base, id, day } => {
                 tasks::toggle_done(&mut self.notes, base, &id, day);
@@ -2445,6 +2454,17 @@ mod app_tests {
     }
 
     #[test]
+    fn calendar_transition_runs_frames_in_the_window() {
+        let (app, _k) = testkit::app("app-cal-anim");
+        let mut h = harness(app);
+        let month = h.state().month;
+        h.state_mut().act(Action::Cal(crate::calnav::Cmd::Next));
+        h.step();
+        assert_ne!(h.state().month, month);
+        assert!(h.state().cal_anim().0 < 1.0, "переход ещё идёт — окно перерисовывается");
+    }
+
+    #[test]
     fn closing_the_root_window_hides_the_widget() {
         let (app, _k) = testkit::app("app-close");
         let mut h = harness(app);
@@ -2460,13 +2480,20 @@ mod app_tests {
         let d = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
         app.act(Action::SelectDay(d));
         assert_eq!((app.selected, app.month), (d, (2026, 3)));
-        app.act(Action::NextMonth);
+        app.act(Action::Cal(crate::calnav::Cmd::Next));
         assert_eq!(app.month, (2026, 4));
-        app.act(Action::PrevMonth);
-        app.act(Action::PrevMonth);
+        app.act(Action::Cal(crate::calnav::Cmd::Prev));
+        app.act(Action::Cal(crate::calnav::Cmd::Prev));
         assert_eq!(app.month, (2026, 2));
-        app.act(Action::ThisMonth);
+        app.act(Action::Cal(crate::calnav::Cmd::Today));
         assert_eq!(app.selected, app.today);
+        // переход календаря начался и закончится сам
+        let (t, dir) = app.cal_anim();
+        assert!(t < 1.0 && dir == 0.0);
+        app.act(Action::Cal(crate::calnav::Cmd::Mode(crate::calnav::Mode::Week)));
+        assert_eq!(app.nav.mode, crate::calnav::Mode::Week);
+        app.cal_anim = Some((Instant::now() - Duration::from_secs(1), 1.0));
+        assert_eq!(app.cal_anim(), (1.0, 1.0));
         tasks::add(&mut app.notes, d, tasks::Note { id: "t".into(), text: "T".into(), ..Default::default() });
         app.act(Action::ToggleDone { base: d, id: "t".into(), day: d });
         assert!(app.notes[&tasks::date_key(d)][0].done);

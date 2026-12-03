@@ -25,6 +25,10 @@ pub struct Input<'a> {
     /// Выбранный день и месяц, который показывает сетка
     pub selected: NaiveDate,
     pub month: (i32, u32),
+    /// Режим календаря и открытый выбор месяца / года
+    pub nav: crate::calnav::Nav,
+    /// Переход календаря: доля пройденного (0…1) и направление (−1 назад, 1 вперёд, 0 смена вида)
+    pub anim: (f32, f32),
     /// Таймер Pomodoro и время в мс для него
     pub pomo: &'a crate::pomodoro::State,
     pub now_ms: i64,
@@ -36,9 +40,8 @@ pub struct Input<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     SelectDay(NaiveDate),
-    PrevMonth,
-    NextMonth,
-    ThisMonth,
+    /// Навигация календаря: стрелки, «Сегодня», режим, выбор месяца и года
+    Cal(crate::calnav::Cmd),
     /// Отметить задачу выполненной / вернуть (у повтора — экземпляр дня `day`)
     ToggleDone { base: NaiveDate, id: String, day: NaiveDate },
     /// Открыть окно задач на этом дне
@@ -91,6 +94,24 @@ impl Block {
             shapes.push(s);
         }
         hits.extend(self.hits.into_iter().map(|(r, a)| (r.translate(offset), a)));
+    }
+}
+
+/// Фигуры с прозрачностью `k` (0…1) — для плавного появления части блока.
+pub fn fade(shapes: &mut [Shape], k: f32) {
+    for s in shapes {
+        match s {
+            Shape::Text(t) => t.opacity_factor *= k,
+            Shape::Circle(ci) => {
+                ci.fill = ci.fill.gamma_multiply(k);
+                ci.stroke.color = ci.stroke.color.gamma_multiply(k);
+            }
+            Shape::Rect(r) => {
+                r.fill = r.fill.gamma_multiply(k);
+                r.stroke.color = r.stroke.color.gamma_multiply(k);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -752,7 +773,7 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
 
 /// Сетка месяца и под ней короткий список дел выбранного дня — одной карточкой.
 fn grid_with_day_block(c: &Ctx, ci: &CalInput, w: f32) -> Block {
-    let grid = view_cal::month_grid(c, ci);
+    let grid = view_cal::calendar(c, ci);
     if !c.cfg.calendar.show_day_list {
         return panel(c, grid, w);
     }
@@ -773,7 +794,7 @@ const CARD_MARGIN: f32 = 0.0;
 pub fn build_card(egui: &egui::Context, inp: &Input, kind: Card) -> Scene {
     let cfg = inp.cfg;
     let c = Ctx { egui, cfg, m: inp.m3, en: inp.en, text_alpha: cfg.theme.text_opacity / 100.0, card_window: true };
-    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, pomo: inp.pomo };
+    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, nav: inp.nav, anim: inp.anim, pomo: inp.pomo };
     let cal_w = (cfg.fonts.label.size.max(10.0) * 22.0).max(260.0);
     let full = || match kind {
         Card::Clocks if cfg.view.free_clocks == "list" => view_cards::clocks_list_block(&c, inp, 0.0),
@@ -848,7 +869,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
         b.place(Vec2::ZERO, &mut shapes, &mut hits);
         return Scene { shapes, size: size.ceil(), hits };
     }
-    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, pomo: inp.pomo };
+    let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, nav: inp.nav, anim: inp.anim, pomo: inp.pomo };
     let cal_w = (cfg.fonts.label.size.max(10.0) * 22.0).max(260.0);
 
     // Блок или его бейдж: вид «Бейдж» включается у каждой карточки отдельно и работает во всех раскладках.
@@ -868,7 +889,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
     // вид карточки действует во всех раскладках: часы крупными карточками или списком, Pomodoro полный или кольцом
     let clocks_full = |w: f32| if cfg.view.free_clocks == "list" { view_cards::clocks_list_block(&c, inp, w) } else { clocks_block(&c, inp.now, w) };
     let clocks = |w: f32| slot(Card::Clocks, w, &clocks_full);
-    let grid_only_full = |w: f32| panel(&c, view_cal::month_grid(&c, &ci), w);
+    let grid_only_full = |w: f32| panel(&c, view_cal::calendar(&c, &ci), w);
     let grid_with_day_full = |w: f32| grid_with_day_block(&c, &ci, w);
     let agenda_full = |w: f32| panel(&c, view_cal::agenda_list(&c, &ci, cal_w), w);
     let day_full = |w: f32| panel(&c, view_cal::day_panel(&c, &ci, cal_w), w);
@@ -1023,6 +1044,7 @@ pub(crate) mod testkit {
         pub local_now: NaiveDateTime,
         pub selected: NaiveDate,
         pub month: (i32, u32),
+        pub nav: crate::calnav::Nav,
         pub now_ms: i64,
         pub en: bool,
     }
@@ -1044,13 +1066,14 @@ pub(crate) mod testkit {
                 local_now: today().and_hms_opt(12, 0, 0).unwrap(),
                 selected: today(),
                 month: (2026, 12),
+                nav: crate::calnav::Nav::new(today()),
                 now_ms: now.timestamp_millis(),
                 en: false,
             }
         }
 
         pub fn input(&self) -> Input<'_> {
-            Input { cfg: &self.cfg, m3: &self.m3, now: self.now, local_now: self.local_now, en: self.en, snap: &self.snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms: self.now_ms, expanded: &self.expanded }
+            Input { cfg: &self.cfg, m3: &self.m3, now: self.now, local_now: self.local_now, en: self.en, snap: &self.snap, selected: self.selected, month: self.month, nav: self.nav, anim: (1.0, 0.0), pomo: &self.pomo, now_ms: self.now_ms, expanded: &self.expanded }
         }
 
         pub fn scene(&self) -> Scene {
@@ -1067,7 +1090,7 @@ pub(crate) mod testkit {
         }
 
         pub fn cal(&self) -> CalInput<'_> {
-            CalInput { snap: &self.snap, now: self.local_now, selected: self.selected, month: self.month, pomo: &self.pomo }
+            CalInput { snap: &self.snap, now: self.local_now, selected: self.selected, month: self.month, nav: self.nav, anim: (1.0, 0.0), pomo: &self.pomo }
         }
 
         /// Задача на день `d`.
@@ -1167,6 +1190,24 @@ mod tests {
     }
 
     #[test]
+    fn fade_makes_text_and_fills_transparent() {
+        let fx = Fx::new();
+        let g = fx.ctx(false).galley("A", 12.0, 400);
+        let mut shapes = vec![
+            Shape::galley_with_override_text_color(Pos2::ZERO, g, Color32::WHITE),
+            Shape::circle_filled(Pos2::ZERO, 2.0, Color32::WHITE),
+            Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, vec2(4.0, 4.0)), 0, Color32::WHITE, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside)),
+            Shape::line_segment([Pos2::ZERO, pos2(1.0, 1.0)], Stroke::new(1.0, Color32::WHITE)),
+        ];
+        fade(&mut shapes, 0.0);
+        assert!(matches!(&shapes[0], Shape::Text(t) if t.opacity_factor == 0.0));
+        assert!(matches!(&shapes[1], Shape::Circle(c) if c.fill.a() == 0));
+        assert!(matches!(&shapes[2], Shape::Rect(r) if r.fill.a() == 0 && r.stroke.color.a() == 0));
+        // прочие фигуры не меняются
+        assert!(matches!(&shapes[3], Shape::LineSegment { stroke, .. } if stroke.color.a() == 255));
+    }
+
+    #[test]
     fn models_follow_settings() {
         let mut cfg = AppConfig::default();
         cfg.local.show = true;
@@ -1230,16 +1271,16 @@ mod tests {
 
     #[test]
     fn scaled_block_scales_its_click_areas() {
-        let b = Block { shapes: vec![], size: vec2(100.0, 50.0), hits: vec![(Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)), Action::ThisMonth)] };
+        let b = Block { shapes: vec![], size: vec2(100.0, 50.0), hits: vec![(Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)), Action::Cal(crate::calnav::Cmd::Today))] };
         let same = Block { shapes: vec![], size: b.size, hits: b.hits.clone() }.scaled(1.0);
         assert_eq!((same.size, same.hits[0].0), (b.size, b.hits[0].0));
         let big = b.scaled(1.5);
         assert_eq!(big.size, vec2(150.0, 75.0));
-        assert_eq!(click(&big.hits, pos2(40.0, 40.0)), Some(Action::ThisMonth), "та же кнопка — на увеличенном месте");
+        assert_eq!(click(&big.hits, pos2(40.0, 40.0)), Some(Action::Cal(crate::calnav::Cmd::Today)), "та же кнопка — на увеличенном месте");
         // блок, перенесённый в общий список, кликается на новом месте
         let (mut shapes, mut hits) = (vec![], vec![]);
         big.widen(400.0).place(vec2(100.0, 0.0), &mut shapes, &mut hits);
-        assert_eq!(click(&hits, pos2(140.0, 40.0)), Some(Action::ThisMonth));
+        assert_eq!(click(&hits, pos2(140.0, 40.0)), Some(Action::Cal(crate::calnav::Cmd::Today)));
         assert_eq!(click(&hits, pos2(40.0, 40.0)), None);
         assert_eq!(column(&[], 4.0).size, Vec2::ZERO, "пустая колонка — нулевого размера");
     }
@@ -1383,10 +1424,10 @@ mod tests {
         let s = fx.scene();
         // все дни сетки (с соседними месяцами) кликаются
         assert_eq!(count(&s.hits, |a| matches!(a, Action::SelectDay(_))), 42);
-        for a in [sel(today()), sel(day(12, 31)), sel(day(11, 30)), Action::PrevMonth, Action::NextMonth, Action::ThisMonth] {
+        for a in [sel(today()), sel(day(12, 31)), sel(day(11, 30)), Action::Cal(crate::calnav::Cmd::Prev), Action::Cal(crate::calnav::Cmd::Next), Action::Cal(crate::calnav::Cmd::Today)] {
             assert!(can(&s.hits, &a), "{a:?}");
         }
-        assert!(has_text(&s.shapes, "Декабрь 2026"));
+        assert!(has_text(&s.shapes, "Декабрь") && has_text(&s.shapes, "2026"));
         // под сеткой — дела выбранного дня; пустой день — «Свободный день», клик открывает задачи
         assert!(has_text(&s.shapes, "Свободный день") && can(&s.hits, &Action::OpenTasks(today())));
         // список под сеткой можно выключить
@@ -1472,7 +1513,7 @@ mod tests {
         fx.cfg.card_scale.calendar = 150.0;
         let s = fx.scene();
         assert!((width(&s) - normal * 1.5).abs() < 0.5);
-        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::NextMonth));
+        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::Cal(crate::calnav::Cmd::Next)));
     }
 
     #[test]

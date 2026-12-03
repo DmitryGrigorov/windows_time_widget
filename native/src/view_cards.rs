@@ -614,13 +614,13 @@ mod tests {
     #[test]
     fn collapse_button_is_first_and_in_the_top_right_corner() {
         let fx = Fx::new();
-        let inner = Block { shapes: vec![], size: vec2(200.0, 100.0), hits: vec![(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0)), Action::ThisMonth)] };
+        let inner = Block { shapes: vec![], size: vec2(200.0, 100.0), hits: vec![(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0)), Action::Cal(crate::calnav::Cmd::Today))] };
         let b = with_collapse(&fx.ctx(false), inner, Card::Calendar);
         let (r, a) = &b.hits[0];
         assert_eq!(*a, Action::CollapseBadge(Card::Calendar));
         assert!(r.center().x > 150.0 && r.center().y < 30.0);
         assert_eq!(click(&b.hits, r.center()), Some(Action::CollapseBadge(Card::Calendar)));
-        assert_eq!(click(&b.hits, pos2(100.0, 60.0)), Some(Action::ThisMonth), "остальная карточка кликается как раньше");
+        assert_eq!(click(&b.hits, pos2(100.0, 60.0)), Some(Action::Cal(crate::calnav::Cmd::Today)), "остальная карточка кликается как раньше");
     }
 
     #[test]

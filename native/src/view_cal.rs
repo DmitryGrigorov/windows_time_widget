@@ -3,6 +3,7 @@
 use crate::production::DayKind;
 use crate::agenda::{self, AgendaItem, Snapshot};
 use crate::calendar as cal;
+use crate::calnav::{self, Cmd, Mode, Picker};
 use crate::i18n::translate;
 use crate::theme::alpha;
 use crate::view::{Action, Block, Ctx};
@@ -16,6 +17,10 @@ pub struct CalInput<'a> {
     pub selected: NaiveDate,
     /// Месяц, который показывает сетка
     pub month: (i32, u32),
+    /// Режим календаря и открытый выбор месяца / года
+    pub nav: calnav::Nav,
+    /// Переход: доля пройденного (0…1) и направление (−1, 1, 0 — смена вида)
+    pub anim: (f32, f32),
     /// Таймер Pomodoro — для кнопки «фокус на задаче» у строк
     pub pomo: &'a crate::pomodoro::State,
 }
@@ -105,38 +110,74 @@ fn item_row(c: &Ctx, ci: &CalInput, it: &AgendaItem, origin: Pos2, width: f32, t
     h
 }
 
-/// Сетка месяца с точками событий; клик по дню выбирает его, стрелки листают месяцы.
-pub fn month_grid(c: &Ctx, ci: &CalInput) -> Block {
+/// Цвет числа дня: сегодня — на акценте; праздник и перенесённый выходной — красным; выходные — третичным
+/// (производственный календарь: рабочая суббота — как будни).
+fn day_color(c: &Ctx, ci: &CalInput, day: NaiveDate, is_today: bool) -> Color32 {
+    let m = c.m;
+    let special = ci.snap.special.get(&day).map(|s| s.kind);
+    let weekend = match special {
+        Some(DayKind::Holiday | DayKind::DayOff) => true,
+        Some(DayKind::Workday) => false,
+        _ => day.weekday().num_days_from_monday() >= 5,
+    };
+    if is_today {
+        m.on_primary
+    } else if matches!(special, Some(DayKind::Holiday | DayKind::DayOff)) {
+        m.error
+    } else if weekend {
+        m.tertiary
+    } else {
+        m.on_surface
+    }
+}
+
+/// Кружок дня: сегодня — сплошной акцентный, выбранный — тонкая обводка.
+fn day_mark(c: &Ctx, ci: &CalInput, day: NaiveDate, center: Pos2, rad: f32, out: &mut Vec<Shape>) {
+    if day == ci.now.date() {
+        out.push(Shape::circle_filled(center, rad, c.m.primary));
+    } else if day == ci.selected {
+        out.push(Shape::circle_stroke(center, rad, Stroke::new(1.5, c.m.primary)));
+    }
+}
+
+/// Строка сокращений дней недели над колонками шириной `cell`, начиная с `x0`.
+fn weekday_row(c: &Ctx, x0: f32, cell: f32, size: f32, short: bool, out: &mut Vec<Shape>) {
+    for (i, name) in cal::weekday_names(c.en).iter().enumerate() {
+        let name: String = if short { name.chars().take(2).collect() } else { name.to_string() };
+        let g = c.galley(name, size, 600);
+        let col = if i >= 5 { c.m.tertiary } else { c.m.on_surface_variant };
+        c.text(out, pos2(x0 + cell * i as f32 + (cell - g.size().x) / 2.0, 0.0), &g, col);
+    }
+}
+
+/// Точки событий дня (до трёх) по центру `x` на высоте `y`.
+fn day_dots(c: &Ctx, ci: &CalInput, day: NaiveDate, x: f32, y: f32, k: f32, out: &mut Vec<Shape>) {
+    let dots = agenda::day_dots(ci.snap, c.cfg.calendar.local_enabled, day);
+    let total = dots.len() as f32;
+    for (i, local) in dots.iter().enumerate() {
+        let dx = (i as f32 - (total - 1.0) / 2.0) * 5.0;
+        out.push(Shape::circle_filled(pos2(x + dx, y), 1.6, alpha(if *local { c.m.primary } else { c.m.tertiary }, k)));
+    }
+}
+
+/// Кнопка-«таблетка» с надписью по центру. `on` — выбрана (тональная заливка).
+fn pill_button(c: &Ctx, r: Rect, g: &std::sync::Arc<egui::Galley>, on: bool, out: &mut Vec<Shape>) {
+    let m = c.m;
+    if on {
+        out.push(Shape::Rect(RectShape::new(r, 255, alpha(m.secondary_container, 0.95), Stroke::NONE, StrokeKind::Inside)));
+    }
+    c.text(out, r.center() - g.size() / 2.0, g, if on { m.on_secondary_container } else { m.on_surface });
+}
+
+/// Сетка месяца: дни недели и шесть недель; хвосты соседних месяцев приглушены.
+fn month_body(c: &Ctx, ci: &CalInput, week_w: f32, cell: f32) -> Block {
     let m = c.m;
     let f = fs(c);
-    let en = c.en;
-    let today = ci.now.date();
-    let show_weeks = c.cfg.calendar.show_week_numbers;
-    let cell = (f * 2.5).round();
-    let week_w = if show_weeks { (f * 1.8).round() } else { 0.0 };
-    let width = week_w + cell * 7.0;
+    let show_weeks = week_w > 0.0;
     let mut shapes = vec![];
     let mut hits = vec![];
-
-    // шапка: «Ноябрь 2026» и стрелки
-    let title = c.galley(cal::month_title(ci.month.0, ci.month.1, en), f + 2.0, 600);
-    let head_h = (f * 2.0).round();
-    c.text(&mut shapes, pos2(4.0, (head_h - title.size().y) / 2.0), &title, m.on_surface);
-    hits.push((Rect::from_min_size(pos2(0.0, 0.0), vec2(title.size().x + 8.0, head_h)), Action::ThisMonth));
-    for (i, (glyph, action)) in [('\u{E76B}', Action::PrevMonth), ('\u{E76C}', Action::NextMonth)].into_iter().enumerate() {
-        let r = Rect::from_min_size(pos2(width - head_h * (2.0 - i as f32), 0.0), vec2(head_h, head_h));
-        let g = c.icon(glyph, f, m.on_surface_variant);
-        shapes.push(Shape::galley_with_override_text_color(r.center() - crate::view::ink_center(&g), g, c.col(m.on_surface_variant)));
-        hits.push((r, action));
-    }
-    let mut y = head_h + 2.0;
-    for (i, name) in cal::weekday_names(en).iter().enumerate() {
-        let g = c.galley(*name, f - 2.0, 600);
-        let x = week_w + cell * i as f32 + (cell - g.size().x) / 2.0;
-        c.text(&mut shapes, pos2(x, y), &g, if i >= 5 { m.tertiary } else { m.on_surface_variant });
-    }
-    y += f + 4.0;
-
+    weekday_row(c, week_w, cell, f - 2.0, false, &mut shapes);
+    let mut y = f + 4.0;
     for row in cal::month_matrix(ci.month.0, ci.month.1) {
         if show_weeks {
             let g = c.galley(cal::iso_week(row[0].0).to_string(), f - 3.0, 400);
@@ -149,40 +190,228 @@ pub fn month_grid(c: &Ctx, ci: &CalInput) -> Block {
             let r = Rect::from_min_size(pos2(week_w + cell * i as f32, y), vec2(cell, cell));
             let center = pos2(r.center().x, r.center().y - 3.0);
             let rad = cell * 0.36;
-            let is_today = *day == today;
-            let is_selected = *day == ci.selected;
-            if is_today {
-                shapes.push(Shape::circle_filled(center, rad, m.primary));
-            } else if is_selected {
-                shapes.push(Shape::circle_stroke(center, rad, Stroke::new(1.5, m.primary)));
-            }
-            // производственный календарь: праздник и перенесённый выходной — как выходные, рабочая суббота — как будни
-            let special = ci.snap.special.get(day).map(|s| s.kind);
-            let weekend = match special {
-                Some(DayKind::Holiday | DayKind::DayOff) => true,
-                Some(DayKind::Workday) => false,
-                _ => i >= 5,
-            };
-            let color = if is_today { m.on_primary } else if matches!(special, Some(DayKind::Holiday | DayKind::DayOff)) { m.error } else if weekend { m.tertiary } else { m.on_surface };
-            if special == Some(DayKind::Short) {
+            day_mark(c, ci, *day, center, rad, &mut shapes);
+            let is_today = *day == ci.now.date();
+            if ci.snap.special.get(day).map(|s| s.kind) == Some(DayKind::Short) {
                 // сокращённый день — маленькая отметка в углу
                 shapes.push(Shape::circle_filled(pos2(center.x + rad * 0.8, center.y - rad * 0.8), 1.8, alpha(m.error, if *inside { 0.9 } else { 0.4 })));
             }
             let g = c.galley(day.day().to_string(), f, if is_today { 700 } else { 500 });
+            let color = day_color(c, ci, *day, is_today);
             let col = if is_today { color } else { c.col(alpha(color, if *inside { 1.0 } else { 0.4 })) };
             shapes.push(Shape::galley_with_override_text_color(center - crate::view::ink_center(&g), g, col));
-            // точки событий под числом (до трёх)
-            let dots = agenda::day_dots(ci.snap, c.cfg.calendar.local_enabled, *day);
-            let total = dots.len() as f32;
-            for (k, local) in dots.iter().enumerate() {
-                let x = center.x + (k as f32 - (total - 1.0) / 2.0) * 5.0;
-                shapes.push(Shape::circle_filled(pos2(x, r.max.y - 5.0), 1.6, alpha(if *local { m.primary } else { m.tertiary }, if *inside { 1.0 } else { 0.5 })));
-            }
+            day_dots(c, ci, *day, center.x, r.max.y - 5.0, if *inside { 1.0 } else { 0.5 }, &mut shapes);
             hits.push((r, Action::SelectDay(*day)));
         }
         y += cell;
     }
-    Block { shapes, size: vec2(width, y), hits }
+    Block { shapes, size: vec2(week_w + cell * 7.0, y), hits }
+}
+
+/// Неделя: семь дней крупными числами; стрелки листают недели.
+fn week_body(c: &Ctx, ci: &CalInput, week_w: f32, cell: f32) -> Block {
+    let m = c.m;
+    let f = fs(c);
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    weekday_row(c, week_w, cell, f - 2.0, false, &mut shapes);
+    let top = f + 4.0;
+    let big = (cell * 1.35).round();
+    if week_w > 0.0 {
+        let g = c.galley(cal::iso_week(ci.nav.week).to_string(), f - 3.0, 400);
+        c.text(&mut shapes, pos2((week_w - g.size().x) / 2.0, top + (big - g.size().y) / 2.0), &g, alpha(m.on_surface_variant, 0.6));
+    }
+    for i in 0..7 {
+        let day = ci.nav.week + chrono::Duration::days(i);
+        let r = Rect::from_min_size(pos2(week_w + cell * i as f32, top), vec2(cell, big + 8.0));
+        let center = pos2(r.center().x, top + big / 2.0);
+        day_mark(c, ci, day, center, (cell * 0.46).min(big * 0.46), &mut shapes);
+        let is_today = day == ci.now.date();
+        let g = c.galley(day.day().to_string(), (f * 1.45).round(), if is_today { 700 } else { 600 });
+        let col = day_color(c, ci, day, is_today);
+        shapes.push(Shape::galley_with_override_text_color(center - crate::view::ink_center(&g), g, if is_today { col } else { c.col(col) }));
+        // первое число месяца подписано месяцем: неделя на стыке месяцев читается без шапки
+        if day.day() == 1 {
+            let g = c.galley(cal::month_abbr(day.month(), c.en), f - 3.0, 600);
+            c.text(&mut shapes, pos2(center.x - g.size().x / 2.0, top + big - 1.0), &g, m.primary);
+        }
+        day_dots(c, ci, day, center.x, r.max.y - 2.0, 1.0, &mut shapes);
+        hits.push((r, Action::SelectDay(day)));
+    }
+    Block { shapes, size: vec2(week_w + cell * 7.0, top + big + 8.0), hits }
+}
+
+/// Размеры мини-календаря режима «Год»: клетка дня, шрифт чисел, промежуток между месяцами.
+fn mini_metrics(f: f32) -> (f32, f32, f32) {
+    ((f * 1.2).round(), (f * 0.75).round().max(8.0), f.round())
+}
+
+/// Год: двенадцать мини-календарей 3×4; клик по месяцу открывает его в режиме «Месяц».
+fn year_body(c: &Ctx, ci: &CalInput) -> Block {
+    let m = c.m;
+    let f = fs(c);
+    let (mc, mfs, gap) = mini_metrics(f);
+    let year = ci.month.0;
+    let today = ci.now.date();
+    let mini_w = mc * 7.0;
+    let title_h = f + 4.0;
+    let mini_h = title_h + mfs + 4.0 + mc * 6.0;
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    for month in 1..=12u32 {
+        let i = (month - 1) as f32;
+        let o = vec2((i % 3.0) * (mini_w + gap), (i / 3.0).floor() * (mini_h + gap * 0.6));
+        let mut part = vec![];
+        let current = (today.year(), today.month()) == (year, month);
+        let g = c.galley(cal::month_name(month, c.en), f - 1.0, 600);
+        c.text(&mut part, pos2(2.0, 0.0), &g, if current { m.primary } else { m.on_surface });
+        let mut row = vec![];
+        weekday_row(c, 0.0, mc, mfs - 1.0, true, &mut row);
+        for mut s in row {
+            s.translate(vec2(0.0, title_h));
+            part.push(s);
+        }
+        let mut y = title_h + mfs + 4.0;
+        for week in cal::month_matrix(year, month) {
+            for (d, (day, inside)) in week.iter().enumerate() {
+                if !inside {
+                    continue;
+                }
+                let center = pos2(mc * d as f32 + mc / 2.0, y + mc / 2.0);
+                day_mark(c, ci, *day, center, mc * 0.46, &mut part);
+                let is_today = *day == today;
+                let g = c.galley(day.day().to_string(), mfs, if is_today { 700 } else { 500 });
+                let col = day_color(c, ci, *day, is_today);
+                part.push(Shape::galley_with_override_text_color(center - crate::view::ink_center(&g), g, if is_today { col } else { c.col(col) }));
+            }
+            y += mc;
+        }
+        for mut s in part {
+            s.translate(o);
+            shapes.push(s);
+        }
+        hits.push((Rect::from_min_size(o.to_pos2(), vec2(mini_w, mini_h)), Action::Cal(Cmd::OpenMonth(year, month))));
+    }
+    Block { shapes, size: vec2(mini_w * 3.0 + gap * 2.0, mini_h * 4.0 + gap * 1.8), hits }
+}
+
+/// Выбор месяца или года вместо сетки, в той же карточке: 3×4 «таблетки». Текущий месяц (год) — сплошной
+/// акцентный, показанный сейчас — тонкая обводка; годы соседних десятилетий бледнее.
+fn picker_body(c: &Ctx, ci: &CalInput, width: f32, height: f32) -> Block {
+    let m = c.m;
+    let f = fs(c);
+    let today = ci.now.date();
+    let items: Vec<(String, bool, bool, bool, Action)> = if ci.nav.picker == Picker::Years {
+        calnav::decade_years(ci.nav.decade).into_iter().map(|(y, inside)| (y.to_string(), y == today.year(), y == ci.month.0, inside, Action::Cal(Cmd::PickYear(y)))).collect()
+    } else {
+        (1..=12u32).map(|mo| (cal::month_abbr(mo, c.en).to_string(), (today.year(), today.month()) == (ci.month.0, mo), mo == ci.month.1, true, Action::Cal(Cmd::PickMonth(mo)))).collect()
+    };
+    let (cw, ch) = (width / 3.0, height / 4.0);
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    for (i, (label, current, shown, inside, action)) in items.into_iter().enumerate() {
+        let cell = Rect::from_min_size(pos2(cw * (i % 3) as f32, ch * (i / 3) as f32), vec2(cw, ch));
+        let r = Rect::from_center_size(cell.center(), vec2(cw - 8.0, (ch - 6.0).min(f * 2.2)));
+        let k = if inside { 1.0 } else { 0.45 };
+        let color = if current {
+            shapes.push(Shape::Rect(RectShape::new(r, 255, m.primary, Stroke::NONE, StrokeKind::Inside)));
+            m.on_primary
+        } else {
+            if shown {
+                shapes.push(Shape::Rect(RectShape::new(r, 255, Color32::TRANSPARENT, Stroke::new(1.5, m.primary), StrokeKind::Inside)));
+            }
+            c.col(alpha(if shown { m.primary } else { m.on_surface }, k))
+        };
+        let g = c.galley(label, f, if current || shown { 700 } else { 500 });
+        shapes.push(Shape::galley_with_override_text_color(r.center() - crate::view::ink_center(&g), g, color));
+        hits.push((cell, action));
+    }
+    Block { shapes, size: vec2(width, height), hits }
+}
+
+/// Карточка календаря: шапка (месяц и год — открывают выбор, стрелки), переключатель Год | Месяц | Неделя
+/// и «Сегодня», под ними — сетка режима или выбор месяца / года. Смена вида и листание — плавные (`ci.anim`).
+pub fn calendar(c: &Ctx, ci: &CalInput) -> Block {
+    let m = c.m;
+    let f = fs(c);
+    let en = c.en;
+    let nav = ci.nav;
+    let cell = (f * 2.5).round();
+    let week_w = if c.cfg.calendar.show_week_numbers { (f * 1.8).round() } else { 0.0 };
+    let body = match nav.mode {
+        Mode::Year => year_body(c, ci),
+        Mode::Month => month_body(c, ci, week_w, cell),
+        Mode::Week => week_body(c, ci, week_w, cell),
+    };
+
+    // шапка, строка 1: [Декабрь] [2026] … ‹ ›
+    let head_h = (f * 2.0).round();
+    let pad = (f * 0.5).round();
+    let month_g = c.galley(cal::month_name(ci.month.1, en), f + 2.0, 600);
+    let year_text = if nav.picker == Picker::Years { format!("{} – {}", nav.decade, nav.decade + 9) } else { ci.month.0.to_string() };
+    let year_g = c.galley(year_text, f + 2.0, 600);
+    let month_w = if nav.mode == Mode::Year { 0.0 } else { month_g.size().x + pad * 2.0 };
+    let year_w = year_g.size().x + pad * 2.0;
+    let row1_w = month_w + year_w + 8.0 + head_h * 2.0;
+    // строка 2: [Год | Месяц | Неделя]  [Сегодня]
+    let seg_h = (f * 1.9).round();
+    let seg_pad = (f * 0.8).round();
+    let segs: Vec<_> = [("Год", Mode::Year), ("Месяц", Mode::Month), ("Неделя", Mode::Week)].into_iter().map(|(t, mode)| (c.galley(translate(t, en), f - 1.0, if nav.mode == mode { 600 } else { 500 }), mode)).collect();
+    let seg_w = segs.iter().map(|(g, _)| g.size().x).fold(0.0, f32::max) + seg_pad * 2.0;
+    let today_g = c.galley(translate("Сегодня", en), f - 1.0, 600);
+    let today_w = today_g.size().x + seg_pad * 2.0;
+    let row2_w = seg_w * 3.0 + 8.0 + today_w;
+    let width = body.size.x.max(row1_w).max(row2_w);
+
+    let mut shapes = vec![];
+    let mut hits = vec![];
+    let mut x = 0.0;
+    if nav.mode != Mode::Year {
+        let r = Rect::from_min_size(pos2(0.0, 0.0), vec2(month_w, head_h));
+        pill_button(c, r, &month_g, nav.picker == Picker::Months, &mut shapes);
+        hits.push((r, Action::Cal(Cmd::Picker(Picker::Months))));
+        x = month_w;
+    }
+    let r = Rect::from_min_size(pos2(x, 0.0), vec2(year_w, head_h));
+    pill_button(c, r, &year_g, nav.picker == Picker::Years, &mut shapes);
+    hits.push((r, Action::Cal(Cmd::Picker(Picker::Years))));
+    for (i, (glyph, action)) in [('\u{E76B}', Cmd::Prev), ('\u{E76C}', Cmd::Next)].into_iter().enumerate() {
+        let r = Rect::from_min_size(pos2(width - head_h * (2.0 - i as f32), 0.0), vec2(head_h, head_h));
+        let g = c.icon(glyph, f, m.on_surface_variant);
+        shapes.push(Shape::galley_with_override_text_color(r.center() - crate::view::ink_center(&g), g, c.col(m.on_surface_variant)));
+        hits.push((r, Action::Cal(action)));
+    }
+
+    let y2 = head_h + 4.0;
+    let track = Rect::from_min_size(pos2(0.0, y2), vec2(seg_w * 3.0, seg_h));
+    shapes.push(Shape::Rect(RectShape::new(track, 255, Color32::TRANSPARENT, Stroke::new(1.0, alpha(m.outline_variant, 0.9)), StrokeKind::Inside)));
+    for (i, (g, mode)) in segs.iter().enumerate() {
+        let r = Rect::from_min_size(pos2(seg_w * i as f32, y2), vec2(seg_w, seg_h));
+        let on = nav.mode == *mode;
+        if on {
+            shapes.push(Shape::Rect(RectShape::new(r.shrink(2.0), 255, alpha(m.secondary_container, 0.95), Stroke::NONE, StrokeKind::Inside)));
+        }
+        c.text(&mut shapes, r.center() - g.size() / 2.0, g, if on { m.on_secondary_container } else { m.on_surface_variant });
+        hits.push((r, Action::Cal(Cmd::Mode(*mode))));
+    }
+    let r = Rect::from_min_size(pos2(width - today_w, y2), vec2(today_w, seg_h));
+    shapes.push(Shape::Rect(RectShape::new(r, 255, Color32::TRANSPARENT, Stroke::new(1.0, alpha(m.outline, 0.7)), StrokeKind::Inside)));
+    c.text(&mut shapes, r.center() - today_g.size() / 2.0, &today_g, m.primary);
+    hits.push((r, Action::Cal(Cmd::Today)));
+
+    // тело: сетка режима или выбор — той же высоты, чтобы карточка не прыгала
+    let top = y2 + seg_h + 8.0;
+    let mut body = if nav.picker == Picker::None { body } else { picker_body(c, ci, width, body.size.y.max(f * 2.4 * 4.0)) };
+    let (t, dir) = ci.anim;
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    crate::view::fade(&mut body.shapes, e);
+    let slide = vec2(dir * (1.0 - e) * f * 1.5, if dir == 0.0 { (1.0 - e) * 6.0 } else { 0.0 });
+    for s in &mut body.shapes {
+        s.translate(slide);
+    }
+    let (bw, bh) = (body.size.x, body.size.y);
+    body.place(vec2(((width - bw) / 2.0).round(), top), &mut shapes, &mut hits);
+    Block { shapes, size: vec2(width, top + bh), hits }
 }
 
 /// Короткий список дел выбранного дня под сеткой (до пяти строк).
@@ -346,30 +575,166 @@ mod tests {
         fx.snap.external.push(ext("Встреча", at(today(), 15), at(today(), 16)));
     }
 
+    /// Клик по действию календаря — как в app.rs: навигация меняет выбранный день, месяц и режим.
+    fn press(fx: &mut Fx, a: Action) {
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert!(can(&g.hits, &a), "нельзя нажать {a:?}");
+        let cmd = match a {
+            Action::Cal(cmd) => cmd,
+            Action::SelectDay(d) => Cmd::Select(d),
+            other => panic!("{other:?}"),
+        };
+        fx.nav.apply(cmd, today(), &mut fx.selected, &mut fx.month);
+    }
+
+    fn cal_hits(fx: &Fx, f: impl Fn(&Action) -> bool) -> usize {
+        count(&calendar(&fx.ctx(false), &fx.cal()).hits, f)
+    }
+
     #[test]
     fn month_grid_selects_days_and_flips_months() {
         let mut fx = Fx::new();
         fx.selected = day(12, 10);
-        let g = month_grid(&fx.ctx(false), &fx.cal());
+        let g = calendar(&fx.ctx(false), &fx.cal());
         assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 42, "6 недель вместе с соседними месяцами");
-        for a in [Action::SelectDay(day(11, 30)), Action::SelectDay(today()), Action::SelectDay(day(12, 10)), Action::ThisMonth, Action::PrevMonth, Action::NextMonth] {
+        for a in [Action::SelectDay(day(11, 30)), Action::SelectDay(today()), Action::SelectDay(day(12, 10))] {
             assert!(can(&g.hits, &a), "{a:?}");
         }
-        assert!(has_text(&g.shapes, "Декабрь 2026") && has_text(&g.shapes, "пн"));
+        // шапка: месяц и год — раздельные кнопки, стрелки, «Сегодня» и переключатель режимов
+        for cmd in [Cmd::Prev, Cmd::Next, Cmd::Today, Cmd::Picker(Picker::Months), Cmd::Picker(Picker::Years), Cmd::Mode(Mode::Year), Cmd::Mode(Mode::Month), Cmd::Mode(Mode::Week)] {
+            assert!(can(&g.hits, &Action::Cal(cmd.clone())), "{cmd:?}");
+        }
+        assert!(texts(&g.shapes).contains(&"Декабрь".to_string()) && texts(&g.shapes).contains(&"2026".to_string()));
+        for t in ["Год", "Месяц", "Неделя", "Сегодня", "пн"] {
+            assert!(has_text(&g.shapes, t), "{t}");
+        }
         // номера недель — по настройке
         assert!(texts(&g.shapes).contains(&"49".to_string()));
         fx.cfg.calendar.show_week_numbers = false;
         fx.cfg.calendar.show_adjacent = false;
-        let g = month_grid(&fx.ctx(false), &fx.cal());
+        let g = calendar(&fx.ctx(false), &fx.cal());
         assert!(!texts(&g.shapes).contains(&"49".to_string()));
         // без соседних месяцев — только 31 день декабря
         assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 31);
         assert!(!can(&g.hits, &Action::SelectDay(day(11, 30))));
-        // другой месяц
-        fx.month = (2027, 1);
+        // стрелкой — следующий месяц, по-английски
         fx.en = true;
-        let g = month_grid(&fx.ctx(false), &fx.cal());
-        assert!(has_text(&g.shapes, "January 2027") && can(&g.hits, &Action::SelectDay(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())));
+        press(&mut fx, Action::Cal(Cmd::Next));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert!(texts(&g.shapes).contains(&"January".to_string()) && texts(&g.shapes).contains(&"2027".to_string()));
+        assert!(has_text(&g.shapes, "Today") && has_text(&g.shapes, "Week"));
+        assert!(can(&g.hits, &Action::SelectDay(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())));
+        // «Сегодня» возвращает к сегодняшнему дню
+        press(&mut fx, Action::Cal(Cmd::Today));
+        assert_eq!((fx.month, fx.selected), ((2026, 12), today()));
+    }
+
+    #[test]
+    fn year_mode_shows_twelve_months_and_opens_one() {
+        let mut fx = Fx::new();
+        press(&mut fx, Action::Cal(Cmd::Mode(Mode::Year)));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::Cal(Cmd::OpenMonth(2026, _)))), 12);
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 0);
+        for name in ["Январь", "Июнь", "Декабрь", "пн", "вс"] {
+            assert!(has_text(&g.shapes, name), "{name}");
+        }
+        // в режиме «Год» кнопки месяца нет — только год
+        assert!(!can(&g.hits, &Action::Cal(Cmd::Picker(Picker::Months))) && can(&g.hits, &Action::Cal(Cmd::Picker(Picker::Years))));
+        // стрелки листают годы
+        press(&mut fx, Action::Cal(Cmd::Next));
+        assert_eq!(cal_hits(&fx, |a| matches!(a, Action::Cal(Cmd::OpenMonth(2027, _)))), 12);
+        // клик по месяцу — он в режиме «Месяц»
+        press(&mut fx, Action::Cal(Cmd::OpenMonth(2027, 3)));
+        assert_eq!((fx.nav.mode, fx.month), (Mode::Month, (2027, 3)));
+        assert!(texts(&calendar(&fx.ctx(false), &fx.cal()).shapes).contains(&"Март".to_string()));
+        // год шире сетки месяца: карточка подстраивается
+        fx.nav.mode = Mode::Year;
+        let year_w = calendar(&fx.ctx(false), &fx.cal()).size.x;
+        fx.nav.mode = Mode::Month;
+        assert!(year_w > calendar(&fx.ctx(false), &fx.cal()).size.x);
+    }
+
+    #[test]
+    fn week_mode_shows_seven_days_and_flips_weeks() {
+        let mut fx = Fx::new();
+        fx.add_note(day(12, 3), note("a", "Дело"));
+        press(&mut fx, Action::Cal(Cmd::Mode(Mode::Week)));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 7);
+        for d in [day(11, 30), today(), day(12, 6)] {
+            assert!(can(&g.hits, &Action::SelectDay(d)), "{d}");
+        }
+        // 1 декабря подписано месяцем — неделя на стыке месяцев
+        assert!(texts(&g.shapes).contains(&"Дек".to_string()));
+        assert!(texts(&g.shapes).contains(&"49".to_string()), "номер недели");
+        press(&mut fx, Action::Cal(Cmd::Next));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert!(can(&g.hits, &Action::SelectDay(day(12, 7))) && !can(&g.hits, &Action::SelectDay(today())));
+        press(&mut fx, Action::SelectDay(day(12, 9)));
+        assert_eq!((fx.selected, fx.nav.mode), (day(12, 9), Mode::Week));
+        // неделя ниже месяца
+        fx.cfg.calendar.show_week_numbers = false;
+        let week_h = calendar(&fx.ctx(false), &fx.cal()).size.y;
+        fx.nav.mode = Mode::Month;
+        assert!(week_h < calendar(&fx.ctx(false), &fx.cal()).size.y);
+    }
+
+    #[test]
+    fn month_and_year_pickers_open_inside_the_card() {
+        let mut fx = Fx::new();
+        let month_size = calendar(&fx.ctx(false), &fx.cal()).size;
+        press(&mut fx, Action::Cal(Cmd::Picker(Picker::Months)));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert_eq!(g.size, month_size, "выбор месяца на месте сетки — карточка не прыгает");
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::Cal(Cmd::PickMonth(_)))), 12);
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 0);
+        assert!(has_text(&g.shapes, "Янв") && has_text(&g.shapes, "Дек"));
+        // стрелки при выборе месяца листают год
+        press(&mut fx, Action::Cal(Cmd::Next));
+        press(&mut fx, Action::Cal(Cmd::PickMonth(5)));
+        assert_eq!((fx.month, fx.nav.picker), ((2027, 5), Picker::None));
+        // выбор года: десятилетие с соседними годами по краям
+        press(&mut fx, Action::Cal(Cmd::Picker(Picker::Years)));
+        let g = calendar(&fx.ctx(false), &fx.cal());
+        assert!(has_text(&g.shapes, "2020 – 2029"));
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::Cal(Cmd::PickYear(_)))), 12);
+        assert!(can(&g.hits, &Action::Cal(Cmd::PickYear(2019))) && can(&g.hits, &Action::Cal(Cmd::PickYear(2030))));
+        // год соседнего десятилетия бледнее своего
+        assert!(text_color(&g.shapes, "2019").a() < text_color(&g.shapes, "2024").a());
+        press(&mut fx, Action::Cal(Cmd::Next));
+        assert!(has_text(&calendar(&fx.ctx(false), &fx.cal()).shapes, "2030 – 2039"));
+        press(&mut fx, Action::Cal(Cmd::PickYear(2033)));
+        assert_eq!((fx.month, fx.nav.picker), ((2033, 5), Picker::None));
+        // в режиме «Неделя» выбор тоже на месте недели, а не ниже
+        press(&mut fx, Action::Cal(Cmd::Mode(Mode::Week)));
+        press(&mut fx, Action::Cal(Cmd::Picker(Picker::Months)));
+        assert_eq!(cal_hits(&fx, |a| matches!(a, Action::Cal(Cmd::PickMonth(_)))), 12);
+        assert_eq!(cal_hits(&fx, |a| matches!(a, Action::SelectDay(_))), 0);
+    }
+
+    #[test]
+    fn transition_fades_the_body_not_the_header() {
+        let fx = Fx::new();
+        let opacity = |g: &Block, needle: &str| {
+            g.shapes.iter().find_map(|s| match s {
+                Shape::Text(t) if t.galley.text() == needle => Some(t.opacity_factor),
+                _ => None,
+            })
+        };
+        let mut ci = fx.cal();
+        ci.anim = (0.0, 1.0);
+        let g = calendar(&fx.ctx(false), &ci);
+        assert_eq!(opacity(&g, "15"), Some(0.0), "сетка в начале перехода не видна");
+        assert_eq!(opacity(&g, "Сегодня"), Some(1.0), "шапка видна всегда");
+        // на середине — частично, к концу — полностью; клики работают всё время
+        ci.anim = (0.5, 0.0);
+        let g = calendar(&fx.ctx(false), &ci);
+        let k = opacity(&g, "15").unwrap();
+        assert!(k > 0.0 && k < 1.0);
+        assert!(can(&g.hits, &Action::SelectDay(day(12, 15))));
+        ci.anim = (1.0, -1.0);
+        assert_eq!(opacity(&calendar(&fx.ctx(false), &ci), "15"), Some(1.0));
     }
 
     #[test]
@@ -379,7 +744,7 @@ mod tests {
         busy_today(&mut fx);
         fx.add_note(day(11, 30), note("n", "В соседнем месяце"));
         fx.snap.external.push(ext("Событие", at(day(11, 30), 10), at(day(11, 30), 11)));
-        let g = month_grid(&fx.ctx(false), &fx.cal());
+        let g = calendar(&fx.ctx(false), &fx.cal());
         // особые и занятые дни выбираются так же, как обычные
         for d in [day(12, 7), day(12, 8), day(12, 9), day(12, 12), day(11, 30), today()] {
             assert!(can(&g.hits, &Action::SelectDay(d)), "{d}");

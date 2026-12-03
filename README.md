@@ -35,7 +35,10 @@ It can also stack its parts in a column — "Mini badge in a column" in the righ
   (`14:30 • Fri, Nov 27 • Call in 15 min`). Clicks on the digits go through to the window below; drag it by the ⋮⋮ handle.
 - **Clock + agenda** — world time plus meetings and tasks for today, 3 days or a week, without the grid.
 - **Clock + month grid** — today is highlighted with a `Primary` pill, event dots in calendar colors sit under the dates,
-  holidays and weekends are highlighted, clicking a day shows its tasks.
+  holidays and weekends are highlighted, clicking a day shows its tasks. The calendar card switches between
+  **Year | Month | Week**: a year is twelve mini-calendars (click one to open that month), a week shows seven days in
+  large numbers. Click the month or the year in the header to pick another one right inside the card (years are paged
+  by decade); arrows flip what is shown and **Today** jumps back. Switching and flipping animate smoothly.
 - **Split View** — clocks and the grid on the left, the agenda of the selected day on the right: check tasks off and add
   new ones in a single line (`15:30 Call` creates a timed event, plain text creates a task).
 

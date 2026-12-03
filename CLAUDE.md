@@ -56,7 +56,8 @@
 `main.rs` (окно, crash.log, перезапуск), `app.rs` (состояние, кадр, трей, меню, сохранение), `view.rs` + `view_cal.rs`
 (сцена виджета из блоков: часы, мини-бейдж, Pomodoro, сетка, повестка, дела дня; клики — `Action`), `view_cards.rs`
 (бейджи и отдельные карточки), `settings.rs` / `taskswin.rs` / `notifywin.rs` (окна настроек, задач, напоминаний —
-immediate viewport), логика с тестами: `timecore`, `cities`, `config`, `tasks`, `agenda`, `taskparse`, `calendar`,
+immediate viewport), логика с тестами: `timecore`, `cities`, `config`, `tasks`, `agenda`, `taskparse`, `calendar`, `calnav` (режимы
+календаря Год / Месяц / Неделя, выбор месяца и года в карточке, стрелки и «Сегодня»; переход анимирует `App.cal_anim`),
 `pomodoro`, `reminders`, `ics`, `calsync`, `presets`, `theme`, `contexts` (два состояния «рабочий стол / поверх
 приложений», авто-переключение по активному окну; виджет рисуется по `App.eff` — настройкам текущего состояния),
 `hotkeys` (глобальные сочетания, `RegisterHotKey` в своём потоке), `update` (уведомление о новой версии, ничего не

@@ -10,6 +10,7 @@ mod agenda;
 mod app;
 #[allow(dead_code)]
 mod calendar;
+mod calnav;
 mod calsync;
 mod card_menu;
 mod cities;

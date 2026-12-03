@@ -62,6 +62,27 @@ pub fn month_title(year: i32, month: u32, en: bool) -> String {
     format!("{} {year}", if en { MONTHS_EN[i] } else { MONTHS_RU[i] })
 }
 
+/// Название месяца: «Декабрь» / «December».
+pub fn month_name(month: u32, en: bool) -> &'static str {
+    let i = (month.clamp(1, 12) - 1) as usize;
+    if en {
+        MONTHS_EN[i]
+    } else {
+        MONTHS_RU[i]
+    }
+}
+
+/// Короткое название месяца для выбора месяца: «Янв» / «Jan».
+pub fn month_abbr(month: u32, en: bool) -> &'static str {
+    const RU: [&str; 12] = ["Янв", "Фев", "Мар", "Апр", "Май", "Июн", "Июл", "Авг", "Сен", "Окт", "Ноя", "Дек"];
+    let i = (month.clamp(1, 12) - 1) as usize;
+    if en {
+        MONTHS_SHORT_EN[i]
+    } else {
+        RU[i]
+    }
+}
+
 /// «Сегодня», «Завтра», «Вчера», «через 3 дня», «5 дней назад».
 pub fn relative_days(d: NaiveDate, today: NaiveDate, en: bool) -> String {
     let n = (d - today).num_days();
@@ -147,6 +168,8 @@ mod tests {
         assert_eq!(relative_days(d(2026, 12, 3), day, false), "через 3 дн.");
         assert_eq!(relative_days(d(2026, 11, 25), day, false), "5 дн. назад");
         assert_eq!(weekday_names(false)[0], "пн");
+        assert_eq!((month_name(12, false), month_name(1, true)), ("Декабрь", "January"));
+        assert_eq!((month_abbr(5, false), month_abbr(9, true)), ("Май", "Sep"));
     }
 
     #[test]
