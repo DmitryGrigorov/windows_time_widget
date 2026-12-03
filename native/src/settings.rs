@@ -37,6 +37,8 @@ pub struct SettingsUi {
     /// Выбор стран производственного календаря: список раскрыт, строка поиска
     countries_open: bool,
     country_query: String,
+    /// Справка «Как получить ссылку .ics?»: выбранный сервис
+    ics_help: String,
 }
 
 impl SettingsUi {
@@ -88,6 +90,7 @@ mod ic {
     pub const GHOST: char = '\u{E7B3}';
     pub const CALENDAR: char = '\u{E787}';
     pub const SYNC: char = '\u{E895}';
+    pub const INFO: char = '\u{E946}';
 }
 
 fn icon(ui: &mut Ui, c: char, size: f32, color: Color32) -> egui::Response {
@@ -758,7 +761,9 @@ fn countries_picker(ui: &mut Ui, m: &M3, st: &mut SettingsUi, selected: &mut Vec
             if list.is_empty() {
                 ui.label(RichText::new(t("Ничего не найдено")).color(m.on_surface_variant));
             }
-            ScrollArea::vertical().id_salt("countries").max_height(260.0).show(ui, |ui| {
+            ScrollArea::vertical().id_salt("countries").max_height(280.0).min_scrolled_height(280.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 4.0;
                 for c in list {
                     let mut on = selected.iter().any(|x| x == c.0);
                     let mut label = (if en { c.2 } else { c.1 }).to_string();
@@ -803,7 +808,8 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             }
         }
     });
-    section(ui, m, ic::SYNC, "Внешние календари", Some("Google, Outlook, Яндекс, iCloud — по секретной ссылке .ics. События только для чтения"), |ui| {
+    section(ui, m, ic::SYNC, "Внешние календари", Some("Google, Outlook, Яндекс, iCloud — по секретной ссылке .ics"), |ui| {
+        read_only_note(ui, m);
         let status = app.cal.lock().unwrap().status.clone();
         let en = app.cfg.language == "en";
         let mut remove = None;
@@ -870,6 +876,121 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         let mut mins = app.cfg.calendar.sync_minutes as f32;
         slider_row(ui, m, "Обновлять каждые, минут", None, &mut mins, 5.0..=240.0, 5.0, "");
         app.cfg.calendar.sync_minutes = mins.round() as u64;
+        ics_help(ui, app, st, m);
+        crud_help(ui, m);
+    });
+}
+
+/// Сервисы и шаги «Как получить ссылку .ics?»: (код, название, сайт, шаги). В шагах **так** выделяются
+/// пункты меню; строка целиком — ключ перевода.
+const ICS_GUIDES: [(&str, &str, &str, &[&str]); 4] = [
+    (
+        "google",
+        "Google Календарь",
+        "https://calendar.google.com/calendar/r/settings",
+        &[
+            "Откройте **Настройки** (шестерёнка вверху справа).",
+            "Слева, в разделе **Настройки моих календарей**, выберите нужный календарь.",
+            "Откройте раздел **Интеграция календаря**.",
+            "Скопируйте **Секретный адрес в формате iCal**. Публичный адрес не берите: он открывает календарь всем.",
+        ],
+    ),
+    (
+        "yandex",
+        "Яндекс Календарь",
+        "https://calendar.yandex.ru",
+        &["Наведите курсор на календарь в левом меню и нажмите **шестерёнку** (Настройки).", "Откройте вкладку **Экспорт**.", "Скопируйте ссылку в формате **iCal** (.ics)."],
+    ),
+    (
+        "outlook",
+        "Outlook (веб / Microsoft 365)",
+        "https://outlook.office.com/calendar/",
+        &[
+            "Откройте **Настройки** (шестерёнка) → **Календарь** → **Общие календари**.",
+            "В блоке **Опубликовать календарь** выберите календарь и права **Просмотр всех сведений**, нажмите **Опубликовать**.",
+            "Скопируйте ссылку **ICS**.",
+        ],
+    ),
+    (
+        "icloud",
+        "Apple iCloud",
+        "https://www.icloud.com/calendar",
+        &[
+            "Откройте **iCloud.com/calendar**.",
+            "Нажмите значок **трансляции** (радиоволны) справа от нужного календаря.",
+            "Включите **Публичный календарь** и скопируйте ссылку.",
+            "Ссылку **webcal://** можно вставить как есть — виджет сам заменит начало на **https://**.",
+        ],
+    ),
+];
+
+/// Текст с **выделенными** кусками → подписи подряд, выделенное — полужирным.
+fn marked_text(ui: &mut Ui, m: &M3, text: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        for (i, part) in text.split("**").enumerate() {
+            if part.is_empty() {
+                continue;
+            }
+            let rt = if i % 2 == 1 { bold(part, 13.0).color(m.on_surface) } else { RichText::new(part).size(13.0).color(m.on_surface_variant) };
+            ui.label(rt);
+        }
+    });
+}
+
+/// Плашка «только чтение» под заголовком «Внешних календарей».
+fn read_only_note(ui: &mut Ui, m: &M3) {
+    Frame::new().fill(m.secondary_container).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            icon(ui, ic::INFO, 18.0, m.on_secondary_container);
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(RichText::new(t("Подключение по .ics работает только для чтения: виджет регулярно подтягивает расписание из ваших календарей, но создавать, менять и удалять события из виджета нельзя")).size(13.0).color(m.on_secondary_container)).wrap());
+        });
+    });
+    ui.add_space(6.0);
+}
+
+/// «Как получить ссылку .ics?» — свёрнуто; внутри вкладки сервисов, шаги, «Открыть сайт» и «Копировать шаги».
+fn ics_help(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
+    egui::CollapsingHeader::new(bold(t("Как получить ссылку .ics?"), 14.0)).id_salt("ics-help").show(ui, |ui| {
+        if !ICS_GUIDES.iter().any(|g| g.0 == st.ics_help) {
+            st.ics_help = "google".into();
+        }
+        let items: Vec<(String, String)> = ICS_GUIDES.iter().map(|g| (g.0.to_string(), t(g.1))).collect();
+        seg(ui, m, &mut st.ics_help, &items);
+        ui.add_space(6.0);
+        let Some(&(_, name, site, steps)) = ICS_GUIDES.iter().find(|g| g.0 == st.ics_help) else { return };
+        for (i, step) in steps.iter().enumerate() {
+            marked_text(ui, m, &format!("{}. {}", i + 1, t(step)));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button(tv("Открыть {s}", &[("s", &t(name))])).clicked() {
+                app.os.open_url(site);
+            }
+            if ui.button(t("Копировать шаги")).clicked() {
+                let text: Vec<String> = steps.iter().enumerate().map(|(i, s)| format!("{}. {}", i + 1, t(s).replace("**", ""))).collect();
+                ui.ctx().copy_text(format!("{}\n{}", t(name), text.join("\n")));
+                st.notify(t("Шаги скопированы"));
+            }
+        });
+    });
+}
+
+/// «Как получить двустороннюю синхронизацию (CRUD)?» — свёрнуто.
+fn crud_help(ui: &mut Ui, m: &M3) {
+    egui::CollapsingHeader::new(bold(t("Как получить двустороннюю синхронизацию (CRUD)?"), 14.0)).id_salt("crud-help").show(ui, |ui| {
+        for line in [
+            "Формат **.ics** — односторонний: календарь отдаёт файл с событиями, а принимать изменения обратно по этой ссылке не умеет.",
+            "Чтобы создавать, менять и удалять события, нужен другой способ подключения:",
+            "1. **CalDAV** — есть у Яндекса, iCloud и Nextcloud. Нужны адрес сервера, логин и **пароль приложения**.",
+            "2. **OAuth 2.0 и REST API** — Google Calendar API и Microsoft Graph. Нужен вход в аккаунт и разрешение на запись событий (**calendar.events** у Google, **Calendars.ReadWrite** у Microsoft).",
+            "В виджете сейчас внешние календари только читаются: CalDAV и Google / Microsoft API пока не поддерживаются. Задачи и события, которые можно создавать и менять, — во встроенном планировщике (раздел **Мой планировщик** выше); они хранятся на этом компьютере.",
+        ] {
+            marked_text(ui, m, &t(line));
+            ui.add_space(2.0);
+        }
     });
 }
 
@@ -1751,6 +1872,21 @@ mod ui_tests {
             h.run();
         }
         assert!(has(&h, "Календарей пока нет"));
+        // справка: «только чтение» видно сразу, инструкции свёрнуты
+        assert!(has(&h, "Подключение по .ics работает только для чтения"));
+        assert!(!has(&h, "Интеграция календаря"));
+        click(&mut h, "Как получить ссылку .ics?");
+        assert!(has(&h, "Интеграция календаря"));
+        click(&mut h, "Яндекс Календарь");
+        assert!(has(&h, "Экспорт") && !has(&h, "Интеграция календаря"));
+        click(&mut h, "Открыть Яндекс Календарь");
+        assert!(k.os.called("url https://calendar.yandex.ru"));
+        click(&mut h, "Копировать шаги");
+        assert!(has(&h, "Шаги скопированы"));
+        click(&mut h, "Apple iCloud");
+        assert!(has(&h, "webcal://"));
+        click(&mut h, "Как получить двустороннюю синхронизацию (CRUD)?");
+        assert!(has(&h, "CalDAV") && has(&h, "Calendars.ReadWrite"));
         // ссылка не https — подсказка и кнопка недоступна
         type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "ftp://x");
         assert!(has(&h, "Нужна ссылка"));
