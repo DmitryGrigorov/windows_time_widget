@@ -62,6 +62,8 @@ pub struct App {
     m3_key: String,
     /// Последняя запись config.json не удалась — окно настроек показывает предупреждение
     pub save_failed: bool,
+    /// Задачи не записались на диск — окно задач об этом говорит.
+    pub notes_save_failed: bool,
     /// Настройки, по которым виджет рисуется сейчас (режим, уровень и вид текущего состояния), и его палитра
     eff: AppConfig,
     wm3: M3,
@@ -171,6 +173,7 @@ impl App {
             m3: M3::build(&cfg.theme.seed_color, true),
             m3_key: String::new(),
             save_failed: false,
+            notes_save_failed: false,
             eff: cfg.clone(),
             wm3: M3::build(&cfg.theme.seed_color, true),
             wm3_key: String::new(),
@@ -324,7 +327,7 @@ impl App {
             self.external_version = version;
         }
         if self.notes_save_at.is_some_and(|t| Instant::now() >= t) {
-            tasks::save(&self.notes);
+            self.notes_save_failed = !tasks::save(&self.notes);
             self.notes_save_at = None;
         }
     }
@@ -454,7 +457,7 @@ impl App {
                 }
                 TrayAction::Quit => {
                     let _ = config::save(&self.cfg);
-                    tasks::save(&self.notes);
+                    let _ = tasks::save(&self.notes);
                     std::process::exit(0);
                 }
             }
@@ -1048,7 +1051,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = config::save(&self.cfg);
-        tasks::save(&self.notes);
+        let _ = tasks::save(&self.notes);
     }
 }
 

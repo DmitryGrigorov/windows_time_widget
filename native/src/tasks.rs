@@ -62,7 +62,12 @@ pub fn new_id() -> String {
 
 /// Разбор файла: битые даты и пустые задачи отбрасываются, вместо паники — пустой список.
 pub fn from_json(text: &str) -> NotesData {
-    let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    parse(text).unwrap_or_default()
+}
+
+/// Разбор файла; `Err` — файл целиком не JSON задач (тогда его нельзя молча затирать).
+fn parse(text: &str) -> Result<NotesData, String> {
+    let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut out = NotesData::new();
     for (key, list) in raw {
         if parse_key(&key).is_none() {
@@ -83,46 +88,56 @@ pub fn from_json(text: &str) -> NotesData {
             out.insert(key, list);
         }
     }
-    out
+    Ok(out)
 }
 
 pub fn to_json(notes: &NotesData) -> String {
     serde_json::to_string_pretty(notes).unwrap_or_else(|_| "{}".into())
 }
 
-fn path() -> PathBuf {
+pub fn path() -> PathBuf {
     crate::config::data_dir().join("notes.json")
 }
 
 fn electron_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("World Clock Widget").join("notes.json")
+    crate::config::appdata().join("World Clock Widget").join("notes.json")
 }
 
 /// Загрузка: свой файл → задачи версии на Electron (переносятся один раз) → пусто.
 pub fn load() -> NotesData {
-    load_from(&path(), &electron_path())
-}
-
-fn load_from(path: &Path, electron: &Path) -> NotesData {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        return from_json(&text);
+    let (notes, error) = load_from(&path(), &electron_path());
+    if let Some(e) = error {
+        crate::crash_log(&format!("notes.json не прочитан, задачи сохранены в notes.json.bad: {e}"));
     }
-    let notes = std::fs::read_to_string(electron).map(|t| from_json(&t)).unwrap_or_default();
-    save_to(path, &notes);
     notes
 }
 
-/// Атомарная запись: во временный файл, затем переименование.
-pub fn save(notes: &NotesData) {
-    save_to(&path(), notes);
+/// `load` для заданных файлов. Второе значение — почему свой файл не прочитан (он тогда сохранён как `.json.bad`:
+/// следующее сохранение заменит файл, а задачи останутся в копии).
+fn load_from(path: &Path, electron: &Path) -> (NotesData, Option<String>) {
+    match crate::config::read_own(path).and_then(|text| text.map(|t| parse(&t)).transpose()) {
+        Ok(Some(notes)) => (notes, None),
+        Err(e) => {
+            crate::config::keep_bad(path);
+            (NotesData::new(), Some(e))
+        }
+        Ok(None) => {
+            let notes = std::fs::read_to_string(electron).map(|t| from_json(&t)).unwrap_or_default();
+            save_to(path, &notes);
+            (notes, None)
+        }
+    }
 }
 
-fn save_to(path: &Path, notes: &NotesData) {
+/// Атомарная запись: во временный файл, затем переименование. `false` — записать не удалось:
+/// программа об этом говорит, а не теряет задачи молча.
+pub fn save(notes: &NotesData) -> bool {
+    save_to(&path(), notes)
+}
+
+fn save_to(path: &Path, notes: &NotesData) -> bool {
     let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, to_json(notes)).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, to_json(notes)).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 /* ───────────────────────────── операции над списком ───────────────────────────── */
@@ -179,6 +194,7 @@ pub fn move_to(notes: &mut NotesData, base: NaiveDate, id: &str, to: NaiveDate) 
     }
     add(notes, to, note);
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -251,12 +267,12 @@ mod tests {
         let own = dir.join("notes.json");
         let electron = dir.join("electron-notes.json");
         std::fs::write(&electron, r#"{"2026-12-03":[{"id":"a","text":"Созвон","done":false,"createdAt":1}]}"#).unwrap();
-        let notes = load_from(&own, &electron);
+        let (notes, _) = load_from(&own, &electron);
         assert_eq!(notes["2026-12-03"][0].text, "Созвон");
         assert!(own.exists());
         // удалённая у нас задача не возвращается из старой папки
         save_to(&own, &NotesData::new());
-        assert!(load_from(&own, &electron).is_empty());
+        assert!(load_from(&own, &electron).0.is_empty());
     }
 
     #[test]
@@ -275,13 +291,36 @@ mod tests {
         add(&mut notes, d(2026, 12, 1), r);
         save_to(&own, &notes);
         assert!(!own.with_extension("json.tmp").exists());
-        assert_eq!(load_from(&own, &dir.join("missing.json")), notes);
+        assert_eq!(load_from(&own, &dir.join("missing.json")).0, notes);
+    }
+
+    #[test]
+    fn broken_or_non_utf8_file_is_kept_as_bad() {
+        let dir = crate::config::test_dir("notes-broken");
+        let own = dir.join("notes.json");
+        let electron = dir.join("electron-notes.json");
+        std::fs::write(&electron, r#"{"2026-12-03":[{"id":"a","text":"Старое","done":false,"createdAt":1}]}"#).unwrap();
+        for bytes in [b"{\"2026-12-03\":[{\"id\":\"a\",\"text\":\"x\"".to_vec(), b"{\"2026-12-03\":[{\"id\":\"a\",\"text\":\"\xce\xf2\xf7\xb8\xf2\"}]}".to_vec()] {
+            std::fs::write(&own, &bytes).unwrap();
+            let (notes, err) = load_from(&own, &electron);
+            assert!(err.is_some(), "причина — для crash.log");
+            assert!(notes.is_empty(), "задачи версии на Electron не подставляются");
+            assert_eq!(std::fs::read(&own).unwrap(), bytes, "сам файл не затёрт при чтении");
+            assert_eq!(std::fs::read(own.with_extension("json.bad")).unwrap(), bytes, "задачи остались в копии");
+        }
+    }
+
+    #[test]
+    fn save_reports_failure() {
+        let dir = crate::config::test_dir("notes-fail");
+        assert!(!save_to(&dir.join("нет такой папки").join("notes.json"), &NotesData::new()));
+        assert!(save_to(&dir.join("notes.json"), &NotesData::new()));
     }
 
     #[test]
     fn without_files_the_list_is_empty() {
         let dir = crate::config::test_dir("notes-none");
-        assert!(load_from(&dir.join("notes.json"), &dir.join("missing.json")).is_empty());
+        assert!(load_from(&dir.join("notes.json"), &dir.join("missing.json")).0.is_empty());
     }
 
     #[test]
@@ -319,5 +358,15 @@ mod tests {
         assert_eq!(notes, before);
         remove(&mut notes, d(2026, 12, 3), "a");
         assert!(notes.is_empty(), "последняя задача дня удалена вместе с днём");
+    }
+
+    #[test]
+    fn notes_file_sits_next_to_settings() {
+        assert_eq!(path(), crate::config::data_dir().join("notes.json"));
+        assert!(electron_path().ends_with(Path::new("World Clock Widget").join("notes.json")));
+        let mut notes = load();
+        add(&mut notes, d(2026, 12, 3), Note { id: "t".into(), text: "Проверка".into(), ..Default::default() });
+        save(&notes);
+        assert!(load().contains_key("2026-12-03"));
     }
 }

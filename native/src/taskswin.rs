@@ -79,7 +79,14 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
             ui.add_space(14.0);
             checklist(ui, app, st, &m);
         });
-        egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(22))).show(ui, |ui| day(ui, app, st, &m));
+        egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(22))).show(ui, |ui| {
+            if app.notes_save_failed {
+                let p = crate::tasks::path().display().to_string();
+                ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Задачи не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
+                ui.add_space(8.0);
+            }
+            day(ui, app, st, &m)
+        });
     });
 }
 
