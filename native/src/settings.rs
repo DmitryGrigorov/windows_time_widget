@@ -1039,12 +1039,8 @@ fn theme_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             seg(ui, m, &mut w.level, &str_items(&[("desktop", "На рабочем столе"), ("normal", "Обычное окно"), ("top", "Поверх всех окон")]));
         });
         switch_row(ui, m, "Закрепить позицию", Some("Виджет нельзя случайно сдвинуть; клики и правая кнопка работают"), &mut w.locked);
-        switch_row(ui, m, "Клики сквозь виджет", Some("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Зажмите клавишу из настройки ниже — виджет вернётся. Выключить — значком в правом нижнем углу виджета или из меню значка в трее"), &mut w.click_through);
-        if w.click_through {
-            row(ui, m, "Клавиша, возвращающая виджет", Some("Пока она зажата, виджет не прозрачный и ловит мышь"), |ui| {
-                seg(ui, m, &mut w.reveal_key, &str_items(&[("ctrl", "Ctrl"), ("shift", "Shift"), ("alt", "Alt"), ("rctrl", "Правый Ctrl"), ("ralt", "Правый Alt"), ("capslock", "Caps Lock"), ("none", "Нет")]));
-            });
-        }
+        switch_row(ui, m, "Клики сквозь виджет", Some("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Зажмите клавишу из «Горячих клавиш» (Ctrl по умолчанию) — виджет вернётся. Выключить — значком в правом нижнем углу виджета или из меню значка в трее"), &mut w.click_through);
+
     });
     section(ui, m, ic::GHOST, "Призрак", Some("Единственный режим, в котором виджет становится прозрачным"), |ui| {
         let w = &mut app.cfg.window;
@@ -1196,6 +1192,17 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 ui.add(TextEdit::singleline(value).hint_text("Ctrl+Alt+W").desired_width(160.0).margin(vec2(10.0, 8.0)).text_color(if bad { m.error } else { m.on_surface }));
             });
         }
+        // клавиша, а не сочетание: работает, пока зажата (просьба пользователя 03.12 — искал её здесь)
+        let keys = [("ctrl", "Ctrl"), ("shift", "Shift"), ("alt", "Alt"), ("rctrl", "Правый Ctrl"), ("ralt", "Правый Alt"), ("capslock", "Caps Lock"), ("none", "Нет")];
+        let w = &mut app.cfg.window;
+        row(ui, m, "Вернуть виджет при «кликах сквозь»", Some("Пока клавиша зажата, виджет не прозрачный и ловит мышь"), |ui| {
+            let cur = keys.iter().find(|(id, _)| *id == w.reveal_key).map_or("Ctrl", |x| x.1);
+            ComboBox::from_id_salt("reveal-key").width(160.0).selected_text(t(cur)).show_ui(ui, |ui| {
+                for (id, label) in keys {
+                    ui.selectable_value(&mut w.reveal_key, id.to_string(), t(label));
+                }
+            });
+        });
     });
     section(ui, m, ic::SYNC, "Обновления", None, |ui| {
         let state = app.update.lock().unwrap().clone();
@@ -1804,10 +1811,16 @@ mod ui_tests {
         assert_eq!(cfg(&h).window.level, "desktop");
         click(&mut h, "Авто");
         assert!(cfg(&h).view.auto_switch);
-        h.get(by().role(Role::ComboBox)).click();
+        h.get_all(by().role(Role::ComboBox)).next().unwrap().click();
         h.run();
         click(&mut h, "Split View");
         assert_eq!(cfg(&h).view.app_mode, "split");
+        // клавиша, возвращающая виджет при «кликах сквозь» — в «Горячих клавишах»
+        assert!(has(&h, "Вернуть виджет при «кликах сквозь»"));
+        h.get_all(by().role(Role::ComboBox)).last().unwrap().click();
+        h.run();
+        click(&mut h, "Правый Alt");
+        assert_eq!(cfg(&h).window.reveal_key, "ralt");
         switch(&mut h, "Показывать на рабочем столе");
         switch(&mut h, "Показывать поверх приложений");
         assert!(!cfg(&h).contexts.desktop.enabled && !cfg(&h).contexts.app.enabled);
