@@ -635,6 +635,16 @@ fn column(builders: &[&dyn Fn(f32) -> Block], gap: f32) -> Block {
 }
 
 /// Пояса мини-бейджа: рабочая зона или все из списка; «local» — основной пояс.
+/// Не длиннее `max` символов: обрезанное заканчивается «…».
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
 pub fn compact_zones(cfg: &AppConfig, en: bool) -> Vec<ClockModel> {
     let cm = &cfg.compact;
     let main = main_zone(cfg);
@@ -694,7 +704,7 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
     }
     if cm.show_next_event {
         if let Some(ev) = crate::agenda::next_event(inp.snap, local, inp.local_now) {
-            let title: String = ev.title.chars().take(28).collect();
+            let title = shorten(&ev.title, 28);
             parts.push((format!("{title} {}", crate::agenda::countdown(&ev, inp.local_now, cfg.format.hour12, c.en)), small, 600, m.primary));
         }
     }
@@ -1631,5 +1641,15 @@ mod tests {
         let s = fx.card(Card::Clocks);
         assert_eq!(s.hits[0].1, Action::CollapseBadge(Card::Clocks));
         assert!(can(&s.hits, &Action::CollapseBadge(Card::Clocks)) && has_text(&s.shapes, "Токио"));
+    }
+
+    #[test]
+    fn long_event_title_in_the_pill_ends_with_ellipsis() {
+        assert_eq!(shorten("Созвон", 28), "Созвон");
+        let long = "Очень длинное название встречи с партнёрами";
+        let cut = shorten(long, 28);
+        assert_eq!(cut.chars().count(), 28);
+        assert!(cut.ends_with('…'));
+        assert_eq!(shorten(&"а".repeat(28), 28), "а".repeat(28), "ровно 28 — без многоточия");
     }
 }

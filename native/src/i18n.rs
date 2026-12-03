@@ -143,6 +143,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Зажмите Ctrl — виджет вернётся. Выключить — значком в правом нижнем углу виджета или из меню значка в трее", "While it is on, the widget stays see-through like a dim Ghost. Hold Ctrl to bring it back. Turn it off with the icon in the widget's bottom-right corner or from the tray icon menu"),
     ("Настройки не сохраняются: нет доступа к файлу {p}", "Settings are not being saved: no access to {p}"),
     ("Задачи не сохраняются: нет доступа к файлу {p}", "Tasks are not being saved: no access to {p}"),
+    ("Всё сделано", "All done"),
     ("Календарь сейчас бейджем — видно в раскрытой карточке", "The calendar is a badge now — visible in the expanded card"),
     ("Часы сейчас бейджем — видно в раскрытой карточке", "The clock is a badge now — visible in the expanded card"),
     ("Заметно, когда часов несколько", "Noticeable when there are several clocks"),

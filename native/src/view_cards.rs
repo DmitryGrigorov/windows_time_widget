@@ -389,7 +389,9 @@ pub fn checklist_block(c: &Ctx, today: chrono::NaiveDate, min_w: f32) -> Block {
     let mut y = title.size().y + 8.0;
     let shown: Vec<_> = list.items.iter().filter(|x| !(list.hide_done && x.done)).collect();
     if shown.is_empty() {
-        let g = c.galley(translate("Список пуст", c.en), f, 400);
+        // все пункты выполнены и скрыты — это не пустой список
+        let text = if list.items.is_empty() { "Список пуст" } else { "Всё сделано" };
+        let g = c.galley(translate(text, c.en), f, 400);
         c.text(&mut shapes, pos2(0.0, y), &g, alpha(m.on_surface_variant, 0.8));
         y += g.size().y;
     }
@@ -654,6 +656,11 @@ mod tests {
         fx.cfg.checklist.hide_done = true;
         let c = checklist_scene(&fx);
         assert!(!has_text(&c.shapes, "Пункт 0") && !can(&c.hits, &Action::ToggleCheck("0".into())));
+        assert!(!has_text(&c.shapes, "Всё сделано"));
+        // всё выполнено и скрыто — «Всё сделано», а не «Список пуст»
+        fx.cfg.checklist.items = items(2, 2);
+        let c = checklist_scene(&fx);
+        assert!(has_text(&c.shapes, "Всё сделано") && !has_text(&c.shapes, "Список пуст"));
     }
 
     #[test]
