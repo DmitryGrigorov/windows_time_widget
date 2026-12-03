@@ -634,7 +634,8 @@ impl Default for AppConfig {
 impl AppConfig {
     /// Разбор JSON с подстановкой значений по умолчанию и приведением к допустимым значениям.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        let mut cfg: AppConfig = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        // файл, сохранённый Блокнотом или PowerShell, начинается с BOM — serde_json его не принимает
+        let mut cfg: AppConfig = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
         cfg.normalize();
         Ok(cfg)
     }
@@ -803,7 +804,12 @@ fn electron_config_path() -> PathBuf {
 /// Загрузка: свой файл → настройки версии на Electron → значения по умолчанию.
 pub fn load() -> AppConfig {
     if let Ok(text) = std::fs::read_to_string(config_path()) {
-        return AppConfig::from_json(&text).unwrap_or_default();
+        return AppConfig::from_json(&text).unwrap_or_else(|e| {
+            // битый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
+            let _ = std::fs::copy(config_path(), config_path().with_extension("json.bad"));
+            crate::crash_log(&format!("config.json не прочитан, взяты значения по умолчанию: {e}"));
+            AppConfig::default()
+        });
     }
     let cfg = std::fs::read_to_string(electron_config_path()).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
     save(&cfg);
@@ -822,6 +828,13 @@ pub fn save(cfg: &AppConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_with_bom_is_read() {
+        // так файл сохраняют Блокнот и PowerShell 5: без поддержки BOM все настройки молча сбрасывались
+        let cfg = AppConfig::from_json("\u{feff}{\"window\":{\"ghost\":true,\"ghostWhen\":\"away\"}}").unwrap();
+        assert_eq!(cfg.window.ghost_mode(), Some("away"));
+    }
 
     #[test]
     fn click_through_brings_ghost() {

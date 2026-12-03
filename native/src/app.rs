@@ -77,6 +77,8 @@ pub struct App {
     root_tiny: bool,
     /// Где кнопка «Вернуть клики» в окне виджета (точки окна); есть только при «кликах сквозь виджет»
     restore_btn: Option<egui::Rect>,
+    /// когда живой тест последний раз записал состояние (WCW_TEST_STATE)
+    test_state_at: Option<Instant>,
     /// Окно-точка уведено за экран: у окна 1×1 Windows рисовала рамку — на экране был виден кружок
     root_parked: bool,
     /// Когда в последний раз поправляли размер окна под содержимое (смена масштаба монитора)
@@ -183,6 +185,7 @@ impl App {
             widget_visible: !start_hidden,
             root_tiny: false,
             restore_btn: None,
+            test_state_at: None,
             root_parked: false,
             size_fix_at: None,
             card_size_fix: Default::default(),
@@ -552,7 +555,7 @@ impl App {
         let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
         let hover = cursor_over_rect(ctx, self.hwnd, r);
         let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
-        scene.hits.insert(0, (r, Action::ToggleClicks));
+        view::add_toggle_hits(&mut scene.hits, center, through);
         self.restore_btn = Some(r);
         // Размер окна — по содержимому. Если окно оказалось другого размера (перенесли на монитор с другим масштабом:
         // точек в окне стало больше или меньше), поправляем — не чаще двух раз в секунду и не во время перетаскивания.
@@ -603,6 +606,21 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
 
+        // Живой функциональный тест (scripts/live-test.ps1): WCW_TEST_STATE=<файл> — состояние виджета и его
+        // кнопки в экранных пикселях, чтобы скрипт кликал настоящей мышью в нужное место
+        if let Ok(path) = std::env::var("WCW_TEST_STATE") {
+            if self.test_state_at.is_none_or(|t| t.elapsed() > Duration::from_millis(200)) {
+                self.test_state_at = Some(Instant::now());
+                let ppp = ctx.pixels_per_point();
+                let origin = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(egui::Pos2::ZERO);
+                let mut out = format!("ghost\t{:?}\tover={}\tmode={}\n", self.cfg.window.ghost_mode(), platform::cursor_over(self.hwnd), self.eff.view.mode) + &format!("dimmed\t{dimmed}\nclick_through\t{}\nexpanded\t{:?}\nsize\t{}\t{}\n", self.cfg.window.click_through, self.expanded.iter().map(|k| k.key()).collect::<Vec<_>>(), scene.size.x * ppp, scene.size.y * ppp);
+                for (r, a) in &scene.hits {
+                    let (a0, a1) = ((origin + r.min.to_vec2()) * ppp, (origin + r.max.to_vec2()) * ppp);
+                    out += &format!("hit\t{a:?}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\n", a0.x, a0.y, a1.x, a1.y);
+                }
+                let _ = std::fs::write(&path, out);
+            }
+        }
         // Клик по кнопке, дню сетки или флажку задачи; по свободному месту — перетаскивание.
         // Оно начинается сразу по нажатию: после сдвига на несколько px Windows перенос уже не начинает.
         let area = egui::Rect::from_min_size(egui::Pos2::ZERO, scene.size);
@@ -646,6 +664,9 @@ impl App {
         let mut moved: Vec<(Card, egui::Pos2)> = vec![];
         let mut menu_for: Option<(isize, Card)> = None;
         let mut any_inside = false;
+        // живой тест (WCW_TEST_STATE): карточки и их кнопки в экранных пикселях — в файл `<…>.cards`
+        let test_path = std::env::var("WCW_TEST_STATE").ok();
+        let mut test_lines: Vec<String> = vec![];
         for (i, kind) in kinds.iter().copied().enumerate() {
             let mut scene = view::build_card(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en, snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms, expanded: &self.expanded }, kind);
             if (zoom - 1.0).abs() > 0.001 {
@@ -670,7 +691,7 @@ impl App {
             let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
             let hover = cursor_over_rect(ctx, card_hwnd0, r);
             let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
-            scene.hits.insert(0, (r, Action::ToggleClicks));
+            view::add_toggle_hits(&mut scene.hits, center, through);
             // при «кликах сквозь» мышь ловят только значок и зажатый Ctrl
             let card_pass = through && !hover && !platform::ctrl_down();
             if through {
@@ -761,6 +782,15 @@ impl App {
                     menu_for = Some((platform::find_window(&title), kind));
                 }
                 let at = vctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
+                if test_path.is_some() {
+                    let ppp = vctx.pixels_per_point();
+                    let origin = vctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(egui::Pos2::ZERO);
+                    test_lines.push(format!("card	{}	dimmed={dimmed}	collapsed={collapsed}	size={}x{}	hwnd={card_hwnd}	found={}	over={}	at={:?}", kind.key(), size.x * ppp, size.y * ppp, platform::find_window(&title), platform::cursor_over(card_hwnd), origin * ppp));
+                    for (r, a) in &scene.hits {
+                        let (a0, a1) = ((origin + r.min.to_vec2()) * ppp, (origin + r.max.to_vec2()) * ppp);
+                        test_lines.push(format!("hit	{}	{a:?}	{:.0}	{:.0}	{:.0}	{:.0}", kind.key(), a0.x, a0.y, a1.x, a1.y));
+                    }
+                }
                 // окно карточки не того размера (другой масштаб монитора) — поправим после кадра
                 wrong_size = vctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).is_some_and(|a| (a - size).length() > 1.5) && !platform::left_button_down();
                 if vctx.input(|i| i.pointer.primary_pressed()) {
@@ -828,6 +858,9 @@ impl App {
         }
         for a in actions {
             self.act(a);
+        }
+        if let Some(path) = &test_path {
+            let _ = std::fs::write(format!("{path}.cards"), test_lines.join("\n"));
         }
         if let Some((hwnd, card)) = menu_for {
             platform::show_context_menu(hwnd, &self.context_menu(Some(card)));

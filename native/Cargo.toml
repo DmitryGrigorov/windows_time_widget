@@ -1,6 +1,6 @@
 [package]
 name = "world-clock-widget"
-version = "0.0.6"
+version = "0.0.7"
 edition = "2021"
 description = "Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
@@ -43,6 +43,6 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-# не "abort": пропущенный кадр дочернего окна нужно поймать (`app::show_child`); остальные паники
-# хук в main.rs записывает, перезапускает программу и завершает процесс сам
+# Ð½Ðµ "abort": Ð¿Ñ€Ð¾Ð¿ÑƒÑ‰ÐµÐ½Ð½Ñ‹Ð¹ ÐºÐ°Ð´Ñ€ Ð´Ð¾Ñ‡ÐµÑ€Ð½ÐµÐ³Ð¾ Ð¾ÐºÐ½Ð° Ð½ÑƒÐ¶Ð½Ð¾ Ð¿Ð¾Ð¹Ð¼Ð°Ñ‚ÑŒ (`app::show_child`); Ð¾ÑÑ‚Ð°Ð»ÑŒÐ½Ñ‹Ðµ Ð¿Ð°Ð½Ð¸ÐºÐ¸
+# Ñ…ÑƒÐº Ð² main.rs Ð·Ð°Ð¿Ð¸ÑÑ‹Ð²Ð°ÐµÑ‚, Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐºÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ð³Ñ€Ð°Ð¼Ð¼Ñƒ Ð¸ Ð·Ð°Ð²ÐµÑ€ÑˆÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ñ†ÐµÑÑ ÑÐ°Ð¼
 panic = "unwind"

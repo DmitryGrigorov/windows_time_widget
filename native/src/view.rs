@@ -111,6 +111,19 @@ pub fn badge_center(size: Vec2, inset: f32, radius: f32) -> Pos2 {
     pos2(size.x - k, size.y - k)
 }
 
+/// Области нажатия значка «клики сквозь». Само пятно значка (±7 px) — всегда его; зона подсветки вокруг (BADGE_R)
+/// заходит на край содержимого, и там клик по содержимому важнее: иначе клик по низу бейджа включал «клики
+/// сквозь» вместо раскрытия. При «кликах сквозь» мышь доходит только до значка — тогда вся зона его.
+pub fn add_toggle_hits(hits: &mut Vec<(Rect, Action)>, center: Pos2, through: bool) {
+    let full = Rect::from_center_size(center, vec2(BADGE_R * 2.0, BADGE_R * 2.0));
+    if through {
+        hits.insert(0, (full, Action::ToggleClicks));
+    } else {
+        hits.insert(0, (Rect::from_center_size(center, vec2(14.0, 14.0)), Action::ToggleClicks));
+        hits.push((full, Action::ToggleClicks));
+    }
+}
+
 /// Значок-переключатель кликов, как в Material HUD: точка клика; при кликах сквозь — вокруг неё ещё два
 /// кольца-волны (внешнее бледнее). Без подложки, при наведении — подсветка. Рисуется без тусклости «Призрака».
 pub fn touch_badge(center: Pos2, through: bool, m: &M3, hover: bool) -> Vec<Shape> {
@@ -955,6 +968,27 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
 mod tests {
     use super::*;
     use crate::config::ClockEntry;
+
+    /// Что сработает от клика в точке `p` — первая область, как в app.rs
+    fn click(hits: &[(Rect, Action)], p: Pos2) -> Option<Action> {
+        hits.iter().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone())
+    }
+
+    #[test]
+    fn clicks_toggle_does_not_steal_badge_clicks() {
+        // вертикальный бейдж 56×104, значок внизу по центру — как у отдельной карточки
+        let badge = Rect::from_min_size(Pos2::ZERO, vec2(56.0, 104.0));
+        let center = pos2(28.0, 94.0);
+        let mut hits = vec![(badge, Action::ExpandBadge(Card::Clocks))];
+        add_toggle_hits(&mut hits, center, false);
+        assert_eq!(click(&hits, center), Some(Action::ToggleClicks), "по самому значку — переключатель");
+        assert_eq!(click(&hits, pos2(28.0, 85.0)), Some(Action::ExpandBadge(Card::Clocks)), "край бейджа над значком — бейдж");
+        assert_eq!(click(&hits, pos2(28.0, 40.0)), Some(Action::ExpandBadge(Card::Clocks)));
+        // при «кликах сквозь» вся зона значка его: только до неё и доходит мышь
+        let mut hits = vec![(badge, Action::ExpandBadge(Card::Clocks))];
+        add_toggle_hits(&mut hits, center, true);
+        assert_eq!(click(&hits, pos2(28.0, 85.0)), Some(Action::ToggleClicks));
+    }
 
     #[test]
     fn models_follow_settings() {

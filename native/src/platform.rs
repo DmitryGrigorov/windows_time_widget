@@ -544,18 +544,23 @@ pub fn beep() {
 
 /// Окно этого процесса по заголовку (для окон отдельных карточек: стекло и меню требуют HWND).
 pub fn find_window(title: &str) -> isize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+    // окна с тем же заголовком бывают и у другой копии программы (тестовой, портативной) — перебираем все,
+    // пока не найдётся своё: иначе карточка теряла своё окно («Призрак» и стекло у неё не работали)
+    let title = wide(title);
+    let mut prev = std::ptr::null_mut();
     unsafe {
-        let hwnd = FindWindowW(std::ptr::null(), wide(title).as_ptr());
-        if hwnd.is_null() {
-            return 0;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == std::process::id() {
-            hwnd as isize
-        } else {
-            0
+        loop {
+            let hwnd = FindWindowExW(std::ptr::null_mut(), prev, std::ptr::null(), title.as_ptr());
+            if hwnd.is_null() {
+                return 0;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == std::process::id() {
+                return hwnd as isize;
+            }
+            prev = hwnd;
         }
     }
 }

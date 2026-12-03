@@ -62,7 +62,7 @@ pub fn new_id() -> String {
 
 /// Разбор файла: битые даты и пустые задачи отбрасываются, вместо паники — пустой список.
 pub fn from_json(text: &str) -> NotesData {
-    let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text).unwrap_or_default();
+    let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
     let mut out = NotesData::new();
     for (key, list) in raw {
         if parse_key(&key).is_none() {
