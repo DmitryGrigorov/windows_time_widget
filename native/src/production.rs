@@ -2,8 +2,9 @@
 //! (переносы утверждаются каждый год, «вшить» их нельзя). Ответ `/api/getdata?year=YYYY&cc=ru&pre=1` — строка из
 //! 365/366 цифр, по одной на день года: 0 — рабочий, 1 — нерабочий, 2 — сокращённый предпраздничный.
 //! Здесь хранятся только названия государственных праздников — они закреплены законом.
+//! Остальные страны — только праздники, без переносов: Nager.Date, `/api/v3/PublicHolidays/YYYY/CC`.
 use chrono::{Datelike, NaiveDate, Weekday};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,9 +27,32 @@ pub struct DayInfo {
     pub name: &'static str,
 }
 
-pub type Special = BTreeMap<NaiveDate, DayInfo>;
+/// Особые дни одной страны с кодами isdayoff.
+pub type Days = BTreeMap<NaiveDate, DayInfo>;
 
-pub const COUNTRIES: [(&str, &str); 4] = [("ru", "Россия"), ("by", "Беларусь"), ("kz", "Казахстан"), ("uz", "Узбекистан")];
+/// Особый день для виджета: все выбранные страны вместе, подпись уже на языке интерфейса.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayMark {
+    pub kind: DayKind,
+    pub label: String,
+}
+
+pub type Special = BTreeMap<NaiveDate, DayMark>;
+
+/// Страны, для которых isdayoff.ru знает переносы и сокращённые дни; остальные — через Nager.Date.
+pub const ISDAYOFF: [&str; 4] = ["ru", "by", "kz", "uz"];
+
+pub use crate::countries_data::COUNTRIES;
+
+/// Код страны есть в списке.
+pub fn known(code: &str) -> bool {
+    COUNTRIES.iter().any(|c| c.0 == code)
+}
+
+/// Название страны на языке интерфейса (незнакомый код — он сам).
+pub fn country_name(code: &str, en: bool) -> &str {
+    COUNTRIES.iter().find(|c| c.0 == code).map_or(code, |c| if en { c.2 } else { c.1 })
+}
 
 /// Фиксированные праздники страны: (месяц, день, название).
 fn holidays(country: &str) -> &'static [(u32, u32, &'static str)] {
@@ -84,10 +108,10 @@ pub fn valid_codes(body: &str, year: i32) -> bool {
 }
 
 /// Особые дни года. `codes` — ответ isdayoff; без него — только фиксированные праздники, без переносов.
-pub fn classify_year(year: i32, country: &str, codes: Option<&str>, show_shortened: bool) -> Special {
+pub fn classify_year(year: i32, country: &str, codes: Option<&str>, show_shortened: bool) -> Days {
     let names = holidays(country);
     let codes = codes.filter(|c| valid_codes(c, year)).map(str::as_bytes);
-    let mut out = Special::new();
+    let mut out = Days::new();
     let Some(first) = NaiveDate::from_ymd_opt(year, 1, 1) else { return out };
     for (i, d) in first.iter_days().take(days_in_year(year)).enumerate() {
         let weekend = matches!(d.weekday(), Weekday::Sat | Weekday::Sun);
@@ -115,12 +139,101 @@ pub fn classify_year(year: i32, country: &str, codes: Option<&str>, show_shorten
     out
 }
 
-/// Ответы сервиса по ключу «страна-год» и время загрузки (секунды Unix).
+/// Праздник из Nager.Date: дата, название (по-английски), нерабочий по всей стране.
+pub type Holiday = (NaiveDate, String, bool);
+
+/// Ответ Nager.Date → праздники. Нерабочий — общегосударственный (`global`) с типом Public или Bank;
+/// региональные и памятные даты показываются как памятные. Не JSON-список — None.
+pub fn parse_nager(body: &str) -> Option<Vec<Holiday>> {
+    let list: Vec<serde_json::Value> = serde_json::from_str(body).ok()?;
+    Some(
+        list.iter()
+            .filter_map(|h| {
+                let date = NaiveDate::parse_from_str(h.get("date")?.as_str()?, "%Y-%m-%d").ok()?;
+                let name = h.get("name").or(h.get("localName"))?.as_str()?.trim().to_string();
+                let global = h.get("global").and_then(|g| g.as_bool()).unwrap_or(true);
+                let public = h.get("types").and_then(|t| t.as_array()).is_none_or(|t| t.iter().any(|x| matches!(x.as_str(), Some("Public" | "Bank"))));
+                (!name.is_empty()).then_some((date, name, global && public))
+            })
+            .collect(),
+    )
+}
+
+/// Ответ Nager.Date за год.
+#[derive(Debug, PartialEq)]
+enum Nager {
+    Holidays(Vec<Holiday>),
+    /// Страны у сервиса нет (404/400 или пустой ответ) — это не ошибка, в настройках будет «нет данных»
+    NoData,
+    Error(String),
+}
+
+fn nager_answer(answer: Result<String, String>) -> Nager {
+    match answer {
+        Ok(body) if body.trim().is_empty() => Nager::NoData,
+        Ok(body) => parse_nager(&body).map_or_else(|| Nager::Error("неожиданный ответ сервиса".into()), Nager::Holidays),
+        Err(e) if e == "HTTP 404" || e == "HTTP 400" => Nager::NoData,
+        Err(e) => Nager::Error(e),
+    }
+}
+
+/// Ответы сервисов по ключу «страна-год» и время загрузки (секунды Unix).
 #[derive(Default)]
 pub struct Shared {
+    /// isdayoff.ru: коды дней
     pub codes: HashMap<String, (String, i64)>,
+    /// Nager.Date: праздники
+    pub holidays: HashMap<String, (Vec<Holiday>, i64)>,
+    /// Страны, которых нет у Nager.Date
+    pub no_data: BTreeSet<String>,
     pub version: u64,
     pub error: String,
+}
+
+fn rank(kind: DayKind) -> u8 {
+    match kind {
+        DayKind::Holiday => 0,
+        DayKind::DayOff => 1,
+        DayKind::Short => 2,
+        DayKind::Workday => 3,
+    }
+}
+
+/// Особые дни выбранных стран за годы `years` — вместе: день отмечен, если он особый хоть в одной стране,
+/// вид дня — самый «нерабочий» из них. При нескольких странах в подписи — код страны («RU: День России»).
+pub fn merge(countries: &[String], years: std::ops::RangeInclusive<i32>, shared: &Shared, show_shortened: bool, en: bool) -> Special {
+    let mut all: BTreeMap<NaiveDate, Vec<(DayKind, String, &str)>> = BTreeMap::new();
+    for c in countries {
+        for year in years.clone() {
+            let key = format!("{c}-{year}");
+            if ISDAYOFF.contains(&c.as_str()) {
+                let codes = shared.codes.get(&key).map(|x| x.0.as_str());
+                for (d, info) in classify_year(year, c, codes, show_shortened) {
+                    all.entry(d).or_default().push((info.kind, crate::i18n::translate(info.name, en), c));
+                }
+            } else if let Some((list, _)) = shared.holidays.get(&key) {
+                for (d, name, off) in list {
+                    let kind = if *off { DayKind::Holiday } else { DayKind::Short };
+                    if kind == DayKind::Short && !show_shortened {
+                        continue;
+                    }
+                    let day = all.entry(*d).or_default();
+                    // у Nager один день бывает дважды (общий и региональный праздник с тем же названием)
+                    if !day.iter().any(|x| x.2 == c && x.1 == *name) {
+                        day.push((kind, name.clone(), c));
+                    }
+                }
+            }
+        }
+    }
+    let multi = countries.len() > 1;
+    all.into_iter()
+        .map(|(d, mut v)| {
+            v.sort_by_key(|x| rank(x.0));
+            let label = if multi { v.iter().map(|(_, n, c)| format!("{}: {n}", c.to_uppercase())).collect::<Vec<_>>().join("; ") } else { v[0].1.clone() };
+            (d, DayMark { kind: v[0].0, label })
+        })
+        .collect()
 }
 
 const WEEK: i64 = 7 * 86_400;
@@ -142,6 +255,32 @@ fn load_cache(path: &std::path::Path) -> HashMap<String, (String, i64)> {
         .collect()
 }
 
+fn holidays_cache_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("holidays-cache.json")
+}
+
+fn load_holidays(path: &std::path::Path) -> HashMap<String, (Vec<Holiday>, i64)> {
+    let Ok(text) = std::fs::read_to_string(path) else { return HashMap::new() };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&text) else { return HashMap::new() };
+    map.into_iter()
+        .filter_map(|(k, v)| {
+            let list = parse_nager(&v.get("days")?.to_string())?;
+            Some((k, (list, v.get("fetchedAt").and_then(|t| t.as_i64()).unwrap_or(0))))
+        })
+        .collect()
+}
+
+fn save_holidays(path: &std::path::Path, map: &HashMap<String, (Vec<Holiday>, i64)>) {
+    let out: serde_json::Map<String, serde_json::Value> = map
+        .iter()
+        .map(|(k, (list, t))| {
+            let days: Vec<serde_json::Value> = list.iter().map(|(d, n, off)| serde_json::json!({ "date": d.format("%Y-%m-%d").to_string(), "name": n, "global": off })).collect();
+            (k.clone(), serde_json::json!({ "days": days, "fetchedAt": t }))
+        })
+        .collect();
+    crate::config::write_atomic(path, &serde_json::Value::Object(out).to_string());
+}
+
 fn save_cache(path: &std::path::Path, codes: &HashMap<String, (String, i64)>) {
     let map: serde_json::Map<String, serde_json::Value> = codes.iter().map(|(k, (c, t))| (k.clone(), serde_json::json!({ "codes": c, "fetchedAt": t }))).collect();
     crate::config::write_atomic(path, &serde_json::Value::Object(map).to_string());
@@ -158,10 +297,10 @@ fn take_answer(answer: Result<String, String>, year: i32, this_year: i32) -> Res
     }
 }
 
-/// Фоновый поток: загружает текущий и следующий год выбранной страны, раз в неделю обновляет.
-/// В канал приходит код страны (пустая строка — календарь выключен).
-pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, country: String) -> Sender<String> {
-    spawn_with(ctx, shared, country, cache_path(), Arc::new(crate::calsync::fetch), Duration::from_secs(5))
+/// Фоновый поток: загружает текущий и следующий год выбранных стран, раз в неделю обновляет.
+/// В канал приходит список кодов стран (пустой — календарь выключен).
+pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, countries: Vec<String>) -> Sender<Vec<String>> {
+    spawn_with(ctx, shared, countries, cache_path(), holidays_cache_path(), Arc::new(crate::calsync::fetch), Duration::from_secs(5))
 }
 
 /// Когда спрашивать снова: после удачи — через 6 ч, после ошибки (нет сети при старте) — через 20 минут,
@@ -170,30 +309,20 @@ fn retry_after(error: &str) -> Duration {
     Duration::from_secs(if error.is_empty() { 6 * 3600 } else { 20 * 60 })
 }
 
-fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String, cache: std::path::PathBuf, fetch: crate::calsync::Fetch, first: Duration) -> Sender<String> {
-    let (tx, rx) = channel::<String>();
-    {
-        let mut s = shared.lock().unwrap();
-        s.codes = load_cache(&cache);
-        s.version += 1;
-    }
-    std::thread::spawn(move || {
-        let mut wait = first;
-        loop {
-            match rx.recv_timeout(wait) {
-                Ok(c) => country = c,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-            wait = Duration::from_secs(6 * 3600);
-            if country.is_empty() {
-                continue;
-            }
-            let now = chrono::Utc::now();
-            let mut changed = false;
-            let mut error = String::new();
-            for year in [now.year(), now.year() + 1] {
-                let key = format!("{country}-{year}");
+/// Адрес Nager.Date для страны и года.
+fn nager_url(country: &str, year: i32) -> String {
+    format!("https://date.nager.at/api/v3/PublicHolidays/{year}/{}", country.to_uppercase())
+}
+
+/// Один проход загрузки: недостающее и устаревшее (старше недели).
+/// Возвращает (изменились коды isdayoff, изменились праздники Nager, ошибка).
+fn sync_all(countries: &[String], shared: &Mutex<Shared>, fetch: &crate::calsync::Fetch, now: chrono::DateTime<chrono::Utc>) -> (bool, bool, String) {
+    let (mut codes_changed, mut holidays_changed) = (false, false);
+    let mut error = String::new();
+    for country in countries {
+        for year in [now.year(), now.year() + 1] {
+            let key = format!("{country}-{year}");
+            if ISDAYOFF.contains(&country.as_str()) {
                 let fresh = shared.lock().unwrap().codes.get(&key).is_some_and(|(_, at)| now.timestamp() - at < WEEK);
                 if fresh {
                     continue;
@@ -202,18 +331,68 @@ fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: Strin
                 match take_answer(answer, year, now.year()) {
                     Ok(Some(codes)) => {
                         shared.lock().unwrap().codes.insert(key, (codes, now.timestamp()));
-                        changed = true;
+                        codes_changed = true;
                     }
                     Ok(None) => {}
                     Err(e) => error = e,
                 }
+            } else {
+                let skip = {
+                    let s = shared.lock().unwrap();
+                    s.no_data.contains(country) || s.holidays.get(&key).is_some_and(|(_, at)| now.timestamp() - at < WEEK)
+                };
+                if skip {
+                    continue;
+                }
+                match nager_answer(fetch(&nager_url(country, year))) {
+                    Nager::Holidays(list) => {
+                        shared.lock().unwrap().holidays.insert(key, (list, now.timestamp()));
+                        holidays_changed = true;
+                    }
+                    // следующего года у сервиса может ещё не быть; страны нет — так и запомнить
+                    Nager::NoData if year == now.year() => {
+                        shared.lock().unwrap().no_data.insert(country.clone());
+                        holidays_changed = true;
+                    }
+                    Nager::NoData => {}
+                    Nager::Error(e) => error = e,
+                }
             }
+        }
+    }
+    (codes_changed, holidays_changed, error)
+}
+
+fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut countries: Vec<String>, cache: std::path::PathBuf, hcache: std::path::PathBuf, fetch: crate::calsync::Fetch, first: Duration) -> Sender<Vec<String>> {
+    let (tx, rx) = channel::<Vec<String>>();
+    {
+        let mut s = shared.lock().unwrap();
+        s.codes = load_cache(&cache);
+        s.holidays = load_holidays(&hcache);
+        s.version += 1;
+    }
+    std::thread::spawn(move || {
+        let mut wait = first;
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(c) => countries = c,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            wait = Duration::from_secs(6 * 3600);
+            if countries.is_empty() {
+                continue;
+            }
+            let (codes_changed, holidays_changed, error) = sync_all(&countries, &shared, &fetch, chrono::Utc::now());
             wait = retry_after(&error);
             let mut s = shared.lock().unwrap();
-            if changed {
+            if codes_changed {
                 save_cache(&cache, &s.codes);
             }
-            if changed || s.error != error {
+            if holidays_changed {
+                save_holidays(&hcache, &s.holidays);
+            }
+            if codes_changed || holidays_changed || s.error != error {
                 s.error = error;
                 s.version += 1;
                 drop(s);
@@ -360,26 +539,139 @@ mod tests {
             Ok(if url.contains(&format!("year={this}")) { "0".repeat(days_in_year(this)) } else { "error".into() })
         });
         let shared = Arc::new(Mutex::new(Shared::default()));
-        let tx = spawn_with(egui::Context::default(), shared.clone(), "ru".into(), cache.clone(), fetch.clone(), Duration::ZERO);
+        let hcache = dir.join("holidays-cache.json");
+        let tx = spawn_with(egui::Context::default(), shared.clone(), vec!["ru".into()], cache.clone(), hcache.clone(), fetch.clone(), Duration::ZERO);
         assert!(wait_for(&shared, |s| s.codes.contains_key(&format!("ru-{this}"))));
         assert!(wait_for(&shared, |_| cache.exists()), "кэш записан");
         assert!(shared.lock().unwrap().error.is_empty(), "следующий год ещё не опубликован — не ошибка");
         // свежие данные повторно не запрашиваются
         let before = calls.lock().unwrap().len();
-        tx.send("ru".into()).unwrap();
-        tx.send(String::new()).unwrap();
-        tx.send("by".into()).unwrap();
+        tx.send(vec!["ru".into()]).unwrap();
+        tx.send(vec![]).unwrap();
+        tx.send(vec!["by".into()]).unwrap();
         assert!(wait_for(&shared, |s| s.error == "HTTP 503"));
         assert_eq!(calls.lock().unwrap().iter().skip(before).filter(|u| u.contains("cc=ru") && u.contains(&format!("year={this}"))).count(), 0);
         drop(tx);
         // новый запуск берёт ответы из кэша
         let shared2 = Arc::new(Mutex::new(Shared::default()));
-        drop(spawn_with(egui::Context::default(), shared2.clone(), String::new(), cache, fetch, Duration::from_secs(3600)));
+        drop(spawn_with(egui::Context::default(), shared2.clone(), vec![], cache, hcache, fetch, Duration::from_secs(3600)));
         assert!(shared2.lock().unwrap().codes.contains_key(&format!("ru-{this}")));
     }
 
     #[test]
     fn program_loader_starts_and_stops() {
-        drop(spawn(egui::Context::default(), Arc::new(Mutex::new(Shared::default())), String::new()));
+        drop(spawn(egui::Context::default(), Arc::new(Mutex::new(Shared::default())), vec![]));
+    }
+
+    const NAGER_DE: &str = r#"[
+        {"date":"2026-01-01","localName":"Neujahr","name":"New Year's Day","countryCode":"DE","global":true,"types":["Public"]},
+        {"date":"2026-11-01","localName":"Allerheiligen","name":"All Saints' Day","countryCode":"DE","global":false,"counties":["DE-BW"],"types":["Public"]},
+        {"date":"2026-10-03","localName":"Tag der Deutschen Einheit","name":"German Unity Day","countryCode":"DE","global":true,"types":["Public"]},
+        {"date":"2026-12-24","name":"Christmas Eve","global":true,"types":["Optional"]},
+        {"date":"не дата","name":"x"},
+        {"date":"2026-05-01","name":"  "}
+    ]"#;
+
+    #[test]
+    fn nager_answer_becomes_holidays_and_regional_ones_are_only_notable() {
+        let list = parse_nager(NAGER_DE).unwrap();
+        assert_eq!(list.len(), 4, "запись без даты или без названия пропускается");
+        assert_eq!(list[0], (d(2026, 1, 1), "New Year's Day".to_string(), true));
+        assert!(!list[1].2, "региональный праздник — не выходной для всей страны");
+        assert!(!list[3].2, "необязательный — не выходной");
+        assert_eq!(parse_nager("{}"), None);
+        assert_eq!(nager_answer(Ok(String::new())), Nager::NoData, "204 — пустой ответ");
+        assert_eq!(nager_answer(Err("HTTP 404".into())), Nager::NoData);
+        assert_eq!(nager_answer(Err("HTTP 400".into())), Nager::NoData);
+        assert_eq!(nager_answer(Err("HTTP 503".into())), Nager::Error("HTTP 503".into()));
+        assert_eq!(nager_answer(Ok("<html>".into())), Nager::Error("неожиданный ответ сервиса".into()));
+        assert!(matches!(nager_answer(Ok(NAGER_DE.into())), Nager::Holidays(l) if l.len() == 4));
+    }
+
+    #[test]
+    fn several_countries_are_shown_together() {
+        let mut shared = Shared::default();
+        shared.holidays.insert("de-2026".into(), (parse_nager(NAGER_DE).unwrap(), 0));
+        let ru = classify_year(2026, "ru", None, true);
+        // одна страна — подпись без кода, на языке интерфейса
+        let one = merge(&["ru".into()], 2026..=2026, &shared, true, true);
+        assert_eq!(one[&d(2026, 6, 12)], DayMark { kind: DayKind::Holiday, label: crate::i18n::translate("День России", true) });
+        assert_eq!(one.len(), ru.len());
+        // вместе: 1 января — у обеих, подписи через «;»; 3 октября — только Германия
+        let both = merge(&["ru".into(), "de".into()], 2026..=2026, &shared, true, false);
+        assert_eq!(both[&d(2026, 1, 1)].label, "RU: Новогодние каникулы; DE: New Year's Day");
+        assert_eq!(both[&d(2026, 10, 3)], DayMark { kind: DayKind::Holiday, label: "DE: German Unity Day".into() });
+        assert_eq!(both[&d(2026, 11, 1)].kind, DayKind::Short, "региональный — как памятная дата");
+        // без сокращённых и памятных дней региональный праздник не показывается
+        let plain = merge(&["de".into()], 2026..=2026, &shared, false, false);
+        assert!(!plain.contains_key(&d(2026, 11, 1)) && plain.contains_key(&d(2026, 10, 3)));
+        // страны без данных и пустой список — ничего
+        assert!(merge(&["fr".into()], 2026..=2026, &shared, true, false).is_empty());
+        assert!(merge(&[], 2026..=2026, &shared, true, false).is_empty());
+        // самый нерабочий вид дня побеждает: рабочая суббота в России, праздник в Германии
+        let mut codes_patch = codes(2026, "ru", &[(10, 3, b'0')]);
+        shared.codes.insert("ru-2026".into(), (std::mem::take(&mut codes_patch), 0));
+        let both = merge(&["ru".into(), "de".into()], 2026..=2026, &shared, true, false);
+        assert_eq!(both[&d(2026, 10, 3)].kind, DayKind::Holiday);
+    }
+
+    #[test]
+    fn country_names_and_codes() {
+        assert_eq!(COUNTRIES.len(), 195);
+        assert!(known("ru") && known("de") && !known("xx"));
+        assert_eq!((country_name("de", false), country_name("de", true)), ("Германия", "Germany"));
+        assert_eq!(country_name("xx", true), "xx");
+        assert_eq!(nager_url("de", 2026), "https://date.nager.at/api/v3/PublicHolidays/2026/DE");
+    }
+
+    #[test]
+    fn holidays_cache_survives_a_restart() {
+        let dir = crate::config::test_dir("holidays-cache");
+        let path = dir.join("holidays-cache.json");
+        let mut map = HashMap::new();
+        map.insert("de-2026".to_string(), (parse_nager(NAGER_DE).unwrap(), 1_700_000_000));
+        save_holidays(&path, &map);
+        assert_eq!(load_holidays(&path), map);
+        assert!(load_holidays(&dir.join("missing.json")).is_empty());
+        std::fs::write(&path, r#"{"de-2026":{"fetchedAt":1},"fr-2026":{"days":5}}"#).unwrap();
+        assert!(load_holidays(&path).is_empty());
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(load_holidays(&path).is_empty());
+    }
+
+    #[test]
+    fn loader_uses_nager_for_other_countries_and_remembers_missing_ones() {
+        let this = chrono::Utc::now().year();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let fetch: crate::calsync::Fetch = Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            if url.ends_with("/VA") {
+                Err("HTTP 404".into())
+            } else if url.ends_with("/FR") {
+                Err("HTTP 503".into())
+            } else {
+                Ok(NAGER_DE.replace("2026", &this.to_string()))
+            }
+        });
+        let shared = Mutex::new(Shared::default());
+        let now = chrono::Utc::now();
+        let (codes, holidays, error) = sync_all(&["de".into(), "va".into(), "fr".into()], &shared, &fetch, now);
+        assert!(!codes && holidays);
+        assert_eq!(error, "HTTP 503");
+        let s = shared.lock().unwrap();
+        assert!(s.holidays.contains_key(&format!("de-{this}")) && s.holidays.contains_key(&format!("de-{}", this + 1)));
+        assert!(s.no_data.contains("va") && !s.no_data.contains("fr"));
+        drop(s);
+        // свежее и «нет данных» повторно не запрашиваются
+        let before = calls.lock().unwrap().len();
+        sync_all(&["de".into(), "va".into()], &shared, &fetch, now);
+        assert_eq!(calls.lock().unwrap().len(), before);
+        // следующего года у сервиса нет — страна не помечается как «нет данных»
+        let shared = Mutex::new(Shared::default());
+        let next_missing: crate::calsync::Fetch = Arc::new(move |url: &str| if url.contains(&(this + 1).to_string()) { Err("HTTP 404".into()) } else { Ok("[]".into()) });
+        let (_, holidays, error) = sync_all(&["de".into()], &shared, &next_missing, now);
+        assert!(holidays && error.is_empty());
+        assert!(shared.lock().unwrap().no_data.is_empty());
     }
 }

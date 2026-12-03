@@ -556,19 +556,22 @@ pub struct CalendarCfg {
     pub production: Production,
 }
 
-/// Производственный календарь: праздники, переносы и сокращённые дни (isdayoff.ru).
+/// Производственный календарь: праздники, переносы и сокращённые дни (isdayoff.ru; другие страны — Nager.Date).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Production {
     pub enabled: bool,
-    /// ru | by | kz | uz
+    /// Коды стран (ISO 3166-1, строчные), праздники которых показываются вместе
+    pub countries: Vec<String>,
+    /// Одна страна — как было до выбора нескольких; читается только для переноса в `countries`
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub country: String,
     pub show_shortened: bool,
 }
 
 impl Default for Production {
     fn default() -> Self {
-        Self { enabled: true, country: "ru".into(), show_shortened: true }
+        Self { enabled: true, countries: vec!["ru".into()], country: String::new(), show_shortened: true }
     }
 }
 
@@ -708,9 +711,14 @@ impl AppConfig {
         if !matches!(v.agenda_horizon.as_str(), "today" | "3days" | "week") {
             v.agenda_horizon = "3days".into();
         }
-        if !crate::production::COUNTRIES.iter().any(|(code, _)| *code == self.calendar.production.country) {
-            self.calendar.production.country = "ru".into();
+        // старые настройки: одна страна → список
+        let p = &mut self.calendar.production;
+        let old = std::mem::take(&mut p.country).to_lowercase();
+        if crate::production::known(&old) && !p.countries.contains(&old) {
+            p.countries = vec![old];
         }
+        let mut seen = std::collections::HashSet::new();
+        p.countries = p.countries.iter().map(|c| c.trim().to_lowercase()).filter(|c| crate::production::known(c) && seen.insert(c.clone())).collect();
         let v = &mut self.view;
         if !matches!(v.app_mode.as_str(), "same" | "pill" | "agenda" | "month" | "split" | "cards" | "free") {
             v.app_mode = "pill".into();
@@ -1251,7 +1259,7 @@ mod tests {
         c.view.free_clocks = "x".into();
         c.view.free_pomodoro = "x".into();
         c.view.cards_calendar = "x".into();
-        c.calendar.production.country = "mars".into();
+        c.calendar.production.countries = vec!["mars".into(), "KZ".into(), "kz".into(), "ru".into()];
         c.contexts.desktop.seed_color = "#12345".into();
         c.contexts.app.seed_color = "#ABCDEF".into();
         c.contexts.app.bg_opacity = -7.0;
@@ -1271,7 +1279,7 @@ mod tests {
         assert_eq!(c.theme.panel_corners, "round");
         assert_eq!((c.view.app_mode.as_str(), c.view.free_clocks.as_str(), c.view.free_pomodoro.as_str(), c.view.cards_calendar.as_str()), ("pill", "cards", "full", "month"));
         assert!(!c.view.mode_calendar_agenda());
-        assert_eq!(c.calendar.production.country, "ru");
+        assert_eq!(c.calendar.production.countries, vec!["kz", "ru"], "незнакомые и повторы убраны");
         assert_eq!((c.contexts.desktop.seed_color.as_str(), c.contexts.app.seed_color.as_str()), ("", "#ABCDEF"));
         assert_eq!((c.contexts.app.bg_opacity, c.contexts.desktop.bg_opacity), (-1.0, 100.0));
         assert_eq!((c.card_scale.get("clocks"), c.card_scale.get("calendar"), c.card_scale.get("нет")), (100.0, 50.0, 100.0));

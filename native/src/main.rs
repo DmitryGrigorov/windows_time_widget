@@ -16,6 +16,7 @@ mod cities;
 mod cities_data;
 mod config;
 mod contexts;
+mod countries_data;
 // Часть функций этих модулей пригодится следующим шагам переноса (настройки, выбор шрифта и пояса)
 #[allow(dead_code)]
 mod fonts;

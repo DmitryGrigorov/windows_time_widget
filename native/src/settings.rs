@@ -34,6 +34,9 @@ pub struct SettingsUi {
     /// Поле горячей клавиши (номер), которое ждёт нажатия; `true` — последнее нажатие назначить нельзя
     recording: Option<usize>,
     recording_refused: bool,
+    /// Выбор стран производственного календаря: список раскрыт, строка поиска
+    countries_open: bool,
+    country_query: String,
 }
 
 impl SettingsUi {
@@ -698,20 +701,102 @@ fn clocks_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
 
 /* ───────────────────────────── «Календарь» ───────────────────────────── */
 
+/// Страна подходит под строку поиска: по названию на обоих языках или по коду.
+fn country_matches(c: &(&str, &str, &str), query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    q.is_empty() || c.0 == q || c.1.to_lowercase().contains(&q) || c.2.to_lowercase().contains(&q)
+}
+
+/// Выбор стран: выбранные — чипсами (нажатие убирает), под ними раскрывающийся список с поиском, флажками,
+/// «Выбрать все» и «Очистить всё».
+fn countries_picker(ui: &mut Ui, m: &M3, st: &mut SettingsUi, selected: &mut Vec<String>, no_data: &std::collections::BTreeSet<String>, en: bool) {
+    use crate::production::{country_name, COUNTRIES, ISDAYOFF};
+    ui.label(RichText::new(t("Страны")).size(14.5));
+    ui.horizontal_wrapped(|ui| {
+        if selected.is_empty() {
+            ui.label(RichText::new(t("Страны не выбраны — праздников в сетке не будет")).color(m.on_surface_variant));
+        }
+        let mut remove = None;
+        for (i, code) in selected.iter().enumerate() {
+            let missing = no_data.contains(code);
+            let name = country_name(code, en);
+            let text = RichText::new(format!("{name}  ×")).color(if missing { m.on_surface_variant } else { m.on_secondary_container });
+            let chip = Button::new(text).fill(m.secondary_container).corner_radius(CornerRadius::same(8)).min_size(vec2(0.0, 30.0));
+            let hover = if missing { tv("{c}: у сервиса нет данных об этой стране. Нажмите, чтобы убрать", &[("c", name)]) } else { tv("Убрать: {c}", &[("c", name)]) };
+            if ui.add(chip).on_hover_text(hover).clicked() {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            selected.remove(i);
+        }
+        let toggle = if st.countries_open { t("Свернуть список ▴") } else { t("Добавить страны ▾") };
+        if ui.add(Button::new(toggle).min_size(vec2(0.0, 30.0))).clicked() {
+            st.countries_open = !st.countries_open;
+        }
+    });
+    if st.countries_open {
+        Frame::new().fill(m.surface_container_high).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(10)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(TextEdit::singleline(&mut st.country_query).hint_text(t("Поиск страны")).desired_width(240.0).margin(vec2(8.0, 6.0)));
+                let filtered: Vec<&str> = COUNTRIES.iter().filter(|c| country_matches(c, &st.country_query)).map(|c| c.0).collect();
+                let all_label = if st.country_query.trim().is_empty() { t("Выбрать все") } else { tv("Выбрать найденные ({n})", &[("n", &filtered.len().to_string())]) };
+                if ui.add_enabled(!filtered.is_empty(), Button::new(all_label)).clicked() {
+                    for code in filtered {
+                        if !selected.iter().any(|c| c == code) {
+                            selected.push(code.to_string());
+                        }
+                    }
+                }
+                if ui.add_enabled(!selected.is_empty(), Button::new(t("Очистить всё"))).clicked() {
+                    selected.clear();
+                }
+            });
+            ui.add_space(4.0);
+            let mut list: Vec<&(&str, &str, &str)> = COUNTRIES.iter().filter(|c| country_matches(c, &st.country_query)).collect();
+            list.sort_by_key(|c| if en { c.2 } else { c.1 }.replace('Ё', "Е"));
+            if list.is_empty() {
+                ui.label(RichText::new(t("Ничего не найдено")).color(m.on_surface_variant));
+            }
+            ScrollArea::vertical().id_salt("countries").max_height(260.0).show(ui, |ui| {
+                for c in list {
+                    let mut on = selected.iter().any(|x| x == c.0);
+                    let mut label = (if en { c.2 } else { c.1 }).to_string();
+                    if ISDAYOFF.contains(&c.0) {
+                        label += &t(" · с переносами");
+                    } else if no_data.contains(c.0) {
+                        label += &t(" · нет данных");
+                    }
+                    if ui.checkbox(&mut on, label).changed() {
+                        if on {
+                            selected.push(c.0.to_string());
+                        } else {
+                            selected.retain(|x| x != c.0);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    caption(ui, m, t("Россия, Беларусь, Казахстан и Узбекистан — с переносами и сокращёнными днями (isdayoff.ru). Другие страны — только праздники, названия по-английски (Nager.Date). Праздники всех выбранных стран показываются вместе"));
+}
+
 fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     section(ui, m, ic::CALENDAR, "Мой планировщик", None, |ui| {
         switch_row(ui, m, "Задачи и события в виджете", Some("Хранятся на этом компьютере в notes.json"), &mut app.cfg.calendar.local_enabled);
         switch_row(ui, m, "Номера недель", None, &mut app.cfg.calendar.show_week_numbers);
         switch_row(ui, m, "Дни соседних месяцев", None, &mut app.cfg.calendar.show_adjacent);
     });
-    section(ui, m, ic::CALENDAR, "Производственный календарь", Some("Праздники, перенесённые выходные и сокращённые дни в сетке месяца. Данные — с isdayoff.ru, раз в неделю"), |ui| {
-        let error = app.prod.lock().unwrap().error.clone();
+    section(ui, m, ic::CALENDAR, "Производственный календарь", Some("Праздники, перенесённые выходные и сокращённые дни в сетке месяца. Данные — с isdayoff.ru и Nager.Date, раз в неделю"), |ui| {
+        let (error, no_data) = {
+            let s = app.prod.lock().unwrap();
+            (s.error.clone(), s.no_data.clone())
+        };
+        let en = app.cfg.language == "en";
         let p = &mut app.cfg.calendar.production;
         switch_row(ui, m, "Показывать праздники и переносы", None, &mut p.enabled);
         if p.enabled {
-            row(ui, m, "Страна", None, |ui| {
-                seg(ui, m, &mut p.country, &str_items(&crate::production::COUNTRIES));
-            });
+            countries_picker(ui, m, st, &mut p.countries, &no_data, en);
             switch_row(ui, m, "Сокращённые дни", None, &mut p.show_shortened);
             if !error.is_empty() {
                 caption(ui, m, tv("Не удалось загрузить переносы: {e}. Показаны только постоянные праздники", &[("e", &error)]));
@@ -1630,8 +1715,32 @@ mod ui_tests {
         switch(&mut h, "Показывать праздники и переносы");
         assert!(cfg(&h).calendar.production.enabled);
         assert!(has(&h, "нет сети"));
-        click(&mut h, "Казахстан");
-        assert_eq!(cfg(&h).calendar.production.country, "kz");
+        // страны: чипс убирает, список с поиском добавляет
+        click(&mut h, "Россия  ×");
+        assert!(cfg(&h).calendar.production.countries.is_empty());
+        assert!(has(&h, "Страны не выбраны"));
+        click(&mut h, "Добавить страны ▾");
+        type_into(&mut h, "Поиск страны", "казах");
+        click(&mut h, "Казахстан · с переносами");
+        assert_eq!(cfg(&h).calendar.production.countries, vec!["kz"]);
+        retype(&mut h, "казах", "germ");
+        click(&mut h, "Германия");
+        assert_eq!(cfg(&h).calendar.production.countries, vec!["kz", "de"]);
+        retype(&mut h, "germ", "xyzzy");
+        assert!(has(&h, "Ничего не найдено"));
+        retype(&mut h, "xyzzy", "x");
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        click(&mut h, "Выбрать все");
+        assert_eq!(cfg(&h).calendar.production.countries.len(), crate::production::COUNTRIES.len());
+        click(&mut h, "Очистить всё");
+        assert!(cfg(&h).calendar.production.countries.is_empty());
+        type_into(&mut h, "Поиск страны", "ru");
+        h.query_all_by_label_contains("Выбрать найденные").next().unwrap().click();
+        h.run();
+        assert!(cfg(&h).calendar.production.countries.contains(&"ru".to_string()));
+        click(&mut h, "Свернуть список ▴");
+        assert!(!has(&h, "Поиск страны"));
         switch(&mut h, "Сокращённые дни");
         assert_ne!(cfg(&h).calendar.production.show_shortened, c0.production.show_shortened);
         // источник: выключить, удалить

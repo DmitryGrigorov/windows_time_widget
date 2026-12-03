@@ -204,7 +204,7 @@ pub fn selected_day_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
     let special = ci.snap.special.get(&ci.selected);
     if let Some(info) = special {
         let col = if matches!(info.kind, DayKind::Holiday | DayKind::DayOff) { m.error } else { m.tertiary };
-        let g = fit(c, &translate(info.name, c.en), f - 1.0, 600, width);
+        let g = fit(c, &info.label.clone(), f - 1.0, 600, width);
         c.text(&mut shapes, pos2(0.0, y), &g, col);
         y += g.size().y + 4.0;
     }
@@ -293,7 +293,7 @@ pub fn day_panel(c: &Ctx, ci: &CalInput, width: f32) -> Block {
     // праздник, перенос или сокращённый день — строкой под датой
     if let Some(info) = ci.snap.special.get(&ci.selected) {
         let col = if matches!(info.kind, DayKind::Holiday | DayKind::DayOff) { m.error } else { m.tertiary };
-        let g = fit(c, &translate(info.name, c.en), f - 1.0, 600, width);
+        let g = fit(c, &info.label.clone(), f - 1.0, 600, width);
         c.text(&mut shapes, pos2(0.0, y), &g, col);
         y += g.size().y + 2.0;
     }
@@ -320,13 +320,13 @@ pub fn day_panel(c: &Ctx, ci: &CalInput, width: f32) -> Block {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
-    use crate::production::DayInfo;
+    use crate::production::DayMark;
     use crate::tasks::{Note, Repeat};
     use crate::view::testkit::*;
     use chrono::Duration;
 
     fn special(fx: &mut Fx, list: &[(NaiveDate, DayKind, &'static str)]) {
-        fx.snap.special = std::sync::Arc::new(list.iter().map(|(d, kind, name)| (*d, DayInfo { kind: *kind, name })).collect());
+        fx.snap.special = std::sync::Arc::new(list.iter().map(|(d, kind, name)| (*d, DayMark { kind: *kind, label: name.to_string() })).collect());
     }
 
     fn ext(title: &str, from: NaiveDateTime, to: NaiveDateTime) -> agenda::ExtEvent {

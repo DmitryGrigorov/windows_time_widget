@@ -281,7 +281,7 @@ pub(crate) struct Parts {
     pub cal: Arc<std::sync::Mutex<crate::calsync::Shared>>,
     pub cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
     pub prod: Arc<std::sync::Mutex<crate::production::Shared>>,
-    pub prod_tx: std::sync::mpsc::Sender<String>,
+    pub prod_tx: std::sync::mpsc::Sender<Vec<String>>,
     pub update: Arc<std::sync::Mutex<crate::update::State>>,
     pub start_hidden: bool,
     pub settings_tab: Option<usize>,
@@ -379,7 +379,7 @@ pub struct App {
     pub(crate) external: Vec<crate::agenda::ExtEvent>,
     /// Производственный календарь: ответы сервиса, канал фонового потока и готовая карта особых дней
     pub prod: Arc<std::sync::Mutex<crate::production::Shared>>,
-    prod_tx: std::sync::mpsc::Sender<String>,
+    prod_tx: std::sync::mpsc::Sender<Vec<String>>,
     special: Arc<crate::production::Special>,
     special_key: String,
     external_version: u64,
@@ -405,7 +405,7 @@ impl App {
         let update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
         let cal = Arc::new(std::sync::Mutex::new(crate::calsync::Shared::default()));
         let prod = Arc::new(std::sync::Mutex::new(crate::production::Shared::default()));
-        let prod_country = if cfg.calendar.production.enabled { cfg.calendar.production.country.clone() } else { String::new() };
+        let prod_country = if cfg.calendar.production.enabled { cfg.calendar.production.countries.clone() } else { vec![] };
         let os = RealOs { tray: std::cell::RefCell::new(Tray::new(ctx.clone(), cfg.window.locked, cfg.window.click_through)), hotkeys: Some(crate::hotkeys::Hotkeys::spawn(ctx.clone(), cfg.hotkeys.list())) };
         let data = config::data_dir();
         Self::from_parts(Parts {
@@ -602,20 +602,16 @@ impl App {
         }
         // Производственный календарь: карта особых дней пересчитывается при смене настроек, года или данных
         let p = &self.cfg.calendar.production;
-        let key = format!("{}|{}|{}|{}|{}", p.enabled, p.country, p.show_shortened, self.today.year(), self.prod.lock().unwrap().version);
+        let countries = if p.enabled { p.countries.clone() } else { vec![] };
+        let en = self.cfg.language == "en";
+        let head = format!("{}|{}|", p.enabled, countries.join(","));
+        let key = format!("{head}{}|{}|{en}|{}", p.show_shortened, self.today.year(), self.prod.lock().unwrap().version);
         if key != self.special_key {
-            let country = if p.enabled { p.country.clone() } else { String::new() };
-            if !self.special_key.starts_with(&format!("{}|{}|", p.enabled, p.country)) {
-                let _ = self.prod_tx.send(country.clone());
+            if !self.special_key.starts_with(&head) {
+                let _ = self.prod_tx.send(countries.clone());
             }
-            let mut map = crate::production::Special::new();
-            if p.enabled {
-                let shared = self.prod.lock().unwrap();
-                for year in self.today.year() - 1..=self.today.year() + 1 {
-                    let codes = shared.codes.get(&format!("{country}-{year}")).map(|c| c.0.as_str());
-                    map.extend(crate::production::classify_year(year, &country, codes, p.show_shortened));
-                }
-            }
+            let years = self.today.year() - 1..=self.today.year() + 1;
+            let map = crate::production::merge(&countries, years, &self.prod.lock().unwrap(), p.show_shortened, en);
             self.special = Arc::new(map);
             self.special_key = key;
         }
@@ -1887,7 +1883,7 @@ pub(crate) mod testkit {
     pub struct Kit {
         pub os: Rc<FakeOs>,
         pub cal_rx: Receiver<crate::calsync::Cmd>,
-        pub prod_rx: Receiver<String>,
+        pub prod_rx: Receiver<Vec<String>>,
         pub dir: std::path::PathBuf,
         pub signal: Arc<AtomicBool>,
     }
@@ -2094,9 +2090,9 @@ mod app_tests {
         assert!(k.cal_rx.try_iter().any(|c| matches!(c, crate::calsync::Cmd::Refresh)));
         // производственный календарь: страна уходит фоновому потоку, особые дни считаются
         h.state_mut().cfg.calendar.production.enabled = true;
-        h.state_mut().cfg.calendar.production.country = "ru".into();
+        h.state_mut().cfg.calendar.production.countries = vec!["ru".into()];
         h.step();
-        assert_eq!(k.prod_rx.try_iter().last().as_deref(), Some("ru"));
+        assert_eq!(k.prod_rx.try_iter().last(), Some(vec!["ru".to_string()]));
         assert!(!h.state().special.is_empty());
         // только «сокращённые дни» — фоновому потоку писать незачем
         h.state_mut().cfg.calendar.production.show_shortened = !h.state().cfg.calendar.production.show_shortened;
@@ -2104,7 +2100,7 @@ mod app_tests {
         assert_eq!(k.prod_rx.try_iter().count(), 0);
         h.state_mut().cfg.calendar.production.enabled = false;
         h.step();
-        assert_eq!(k.prod_rx.try_iter().last().as_deref(), Some(""));
+        assert_eq!(k.prod_rx.try_iter().last(), Some(vec![]));
         assert!(h.state().special.is_empty());
         // фоновый поток загрузил события
         {
@@ -2827,7 +2823,7 @@ mod app_tests {
         use chrono::Datelike;
         let (mut app, _k) = testkit::app("app-production");
         app.cfg.calendar.production.enabled = true;
-        app.cfg.calendar.production.country = "ru".into();
+        app.cfg.calendar.production.countries = vec!["ru".into()];
         let year = app.today.year();
         let first = chrono::NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
         let days: Vec<chrono::NaiveDate> = first.iter_days().take_while(|d| d.year() == year).collect();
