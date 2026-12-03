@@ -562,9 +562,23 @@ pub fn left_button_down() -> bool {
     key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON)
 }
 
-/// Ctrl зажат прямо сейчас: при «кликах сквозь» он возвращает виджету мышь (как в Material HUD).
-pub fn ctrl_down() -> bool {
-    key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL)
+/// Код клавиши для настройки «Клавиша, возвращающая виджет» (`config::REVEAL_KEYS`); `none` и незнакомое — None.
+pub fn reveal_vk(key: &str) -> Option<u16> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    Some(match key {
+        "ctrl" => VK_CONTROL,
+        "shift" => VK_SHIFT,
+        "alt" => VK_MENU,
+        "rctrl" => VK_RCONTROL,
+        "ralt" => VK_RMENU,
+        "capslock" => VK_CAPITAL,
+        _ => return None,
+    })
+}
+
+/// Выбранная клавиша зажата прямо сейчас: при «кликах сквозь» она возвращает виджету мышь (как Ctrl в Material HUD).
+pub fn reveal_down(key: &str) -> bool {
+    reveal_vk(key).is_some_and(key_down)
 }
 
 fn key_down(vk: u16) -> bool {
@@ -780,6 +794,15 @@ mod screen_tests {
 mod tests {
     use super::*;
     use tray_icon::menu::MenuItemKind;
+
+    #[test]
+    fn every_reveal_key_has_a_key_code_except_none() {
+        for key in crate::config::REVEAL_KEYS {
+            assert_eq!(reveal_vk(key).is_some(), key != "none", "{key}");
+        }
+        assert_eq!(reveal_vk("ctrl"), Some(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL));
+        assert_eq!(reveal_vk("непонятно"), None);
+    }
 
     /// Невидимое окно только для сообщений (HWND_MESSAGE): на экране его нет, удаляется в конце теста.
     struct MsgWindow(isize);
@@ -1001,7 +1024,8 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(2));
         assert!(!session_ending());
         let _ = left_button_down();
-        let _ = ctrl_down();
+        let _ = reveal_down("ctrl");
+        assert!(!reveal_down("none"));
         let _ = foreground();
     }
 

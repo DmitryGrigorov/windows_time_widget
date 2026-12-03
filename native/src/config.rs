@@ -141,11 +141,17 @@ pub struct WindowCfg {
     /// away — тусклый, пока курсор в стороне; hover — под курсором
     pub ghost_when: String,
     pub ghost_opacity: f32,
+    /// Клавиша, которая, пока зажата, возвращает виджет при «кликах сквозь»:
+    /// ctrl | shift | alt | rctrl | ralt | capslock | none
+    pub reveal_key: String,
     /// Отдельные карточки тянутся только за ручку сверху (бейдж — за себя целиком)
     pub drag_handle: bool,
     pub x: Option<f32>,
     pub y: Option<f32>,
 }
+
+/// Допустимые значения `WindowCfg::reveal_key`.
+pub const REVEAL_KEYS: [&str; 7] = ["ctrl", "shift", "alt", "rctrl", "ralt", "capslock", "none"];
 
 impl WindowCfg {
     /// Когда виджет тусклый: `None` — никогда, `away` / `hover` — по курсору, `always` — всегда
@@ -165,7 +171,7 @@ impl WindowCfg {
 
 impl Default for WindowCfg {
     fn default() -> Self {
-        Self { level: "desktop".into(), locked: false, click_through: false, ghost: false, ghost_when: "away".into(), ghost_opacity: 20.0, drag_handle: true, x: None, y: None }
+        Self { level: "desktop".into(), locked: false, click_through: false, ghost: false, ghost_when: "away".into(), ghost_opacity: 20.0, reveal_key: "ctrl".into(), drag_handle: true, x: None, y: None }
     }
 }
 
@@ -780,6 +786,9 @@ impl AppConfig {
             w.ghost_when = "away".into();
         }
         w.ghost_opacity = w.ghost_opacity.clamp(5.0, 80.0);
+        if !REVEAL_KEYS.contains(&w.reveal_key.as_str()) {
+            w.reveal_key = "ctrl".into();
+        }
     }
 }
 
@@ -933,6 +942,15 @@ mod tests {
         // так файл сохраняют Блокнот и PowerShell 5: без поддержки BOM все настройки молча сбрасывались
         let cfg = AppConfig::from_json("\u{feff}{\"window\":{\"ghost\":true,\"ghostWhen\":\"away\"}}").unwrap();
         assert_eq!(cfg.window.ghost_mode(), Some("away"));
+    }
+
+    #[test]
+    fn reveal_key_defaults_to_ctrl_and_unknown_is_repaired() {
+        assert_eq!(AppConfig::default().window.reveal_key, "ctrl");
+        let cfg = AppConfig::from_json(r#"{"window":{"revealKey":"alt"}}"#).unwrap();
+        assert_eq!(cfg.window.reveal_key, "alt");
+        let cfg = AppConfig::from_json(r#"{"window":{"revealKey":"F13"}}"#).unwrap();
+        assert_eq!(cfg.window.reveal_key, "ctrl");
     }
 
     #[test]

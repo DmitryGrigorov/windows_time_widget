@@ -69,7 +69,8 @@ pub enum TrayCmd {
 pub trait Os {
     fn cursor_in(&self, hwnd: isize) -> Option<(f32, f32)>;
     fn cursor_over(&self, hwnd: isize) -> bool;
-    fn ctrl_down(&self) -> bool;
+    /// Клавиша `key` (из `config::REVEAL_KEYS`) зажата прямо сейчас.
+    fn reveal_down(&self, key: &str) -> bool;
     fn left_button_down(&self) -> bool;
     fn foreground(&self) -> (String, bool);
     fn work_area(&self, hwnd: isize) -> Option<[f32; 4]>;
@@ -110,8 +111,8 @@ impl Os for RealOs {
     fn cursor_over(&self, hwnd: isize) -> bool {
         platform::cursor_over(hwnd)
     }
-    fn ctrl_down(&self) -> bool {
-        platform::ctrl_down()
+    fn reveal_down(&self, key: &str) -> bool {
+        platform::reveal_down(key)
     }
     fn left_button_down(&self) -> bool {
         platform::left_button_down()
@@ -624,11 +625,16 @@ impl App {
         }
     }
 
+    /// Зажата клавиша, возвращающая виджет при «кликах сквозь» (настройка `window.reveal_key`).
+    fn reveal_held(&self) -> bool {
+        self.os.reveal_down(&self.cfg.window.reveal_key)
+    }
+
     /// Курсор над виджетом в тусклом состоянии «Призрака»?
     fn ghost_dimmed(&self) -> bool {
         let Some(when) = self.cfg.window.ghost_mode() else { return false };
-        // зажатый Ctrl при «кликах сквозь» возвращает виджет (как в Material HUD)
-        if when == "always" && self.os.ctrl_down() {
+        // зажатая клавиша (Ctrl по умолчанию) при «кликах сквозь» возвращает виджет (как в Material HUD)
+        if when == "always" && self.reveal_held() {
             return false;
         }
         let over = self.os.cursor_over(self.hwnd);
@@ -645,7 +651,7 @@ impl App {
         // окно-точка мышь не ловит
         // при «кликах сквозь» окно ловит мышь только над кнопкой «Вернуть клики» (курсор проверяем сами:
         // сквозное окно событий мыши не получает)
-        let over_btn = w.click_through && (self.os.ctrl_down() || self.restore_btn.is_some_and(|r| cursor_over_rect(&*self.os, ctx, self.hwnd, r)));
+        let over_btn = w.click_through && (self.reveal_held() || self.restore_btn.is_some_and(|r| cursor_over_rect(&*self.os, ctx, self.hwnd, r)));
         if w.click_through {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -983,8 +989,8 @@ impl App {
             let hover = cursor_over_rect(&*self.os, ctx, card_hwnd0, r);
             let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
             view::add_toggle_hits(&mut scene.hits, center, through);
-            // при «кликах сквозь» мышь ловят только значок и зажатый Ctrl
-            let card_pass = through && !hover && !self.os.ctrl_down();
+            // при «кликах сквозь» мышь ловят только значок и зажатая клавиша
+            let card_pass = through && !hover && !self.reveal_held();
             if through {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
@@ -1014,7 +1020,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !self.os.ctrl_down() } else { self.os.cursor_over(card_hwnd) != (when == "away") });
+            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !self.reveal_held() } else { self.os.cursor_over(card_hwnd) != (when == "away") });
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт
@@ -1768,8 +1774,8 @@ pub(crate) mod testkit {
         fn cursor_over(&self, _hwnd: isize) -> bool {
             self.0.over.get()
         }
-        fn ctrl_down(&self) -> bool {
-            self.0.ctrl.get()
+        fn reveal_down(&self, key: &str) -> bool {
+            key != "none" && self.0.ctrl.get()
         }
         fn left_button_down(&self) -> bool {
             self.0.left.get()
@@ -2109,6 +2115,8 @@ mod app_tests {
         assert!(app.ghost_dimmed(), "клики сквозь — всегда тусклый");
         k.os.ctrl.set(true);
         assert!(!app.ghost_dimmed(), "Ctrl возвращает");
+        app.cfg.window.reveal_key = "none".into();
+        assert!(app.ghost_dimmed(), "клавиша выключена — виджет остаётся тусклым");
     }
 
     #[test]
@@ -2691,7 +2699,7 @@ mod app_tests {
     fn real_system_queries_are_safe_to_ask() {
         // только чтение: курсор, клавиши, активное окно, тема панели задач, автозапуск — ничего не меняется
         let os = RealOs { tray: Default::default(), hotkeys: None };
-        let _ = (os.cursor_in(0), os.cursor_over(0), os.ctrl_down(), os.left_button_down(), os.foreground(), os.work_area(0));
+        let _ = (os.cursor_in(0), os.cursor_over(0), os.reveal_down("ctrl"), os.left_button_down(), os.foreground(), os.work_area(0));
         let _ = (os.find_window("нет такого окна wcw-test"), os.light_taskbar(), os.autostart_enabled());
         assert!(os.tray_actions().is_empty());
         os.tray(TrayCmd::Locked(true));
