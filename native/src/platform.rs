@@ -1,6 +1,8 @@
 //! Windows-специфика: трей, автозапуск, единственный экземпляр, курсор над окном, стекло.
+//! Решения (какой пункт меню, какие углы, куда ставить окно) вынесены в отдельные функции с тестами;
+//! вызовы Windows, которые что-то показывают или меняют (значок в трее, меню, звук, реестр), — тонкая обёртка.
 use crate::i18n::t;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -22,8 +24,9 @@ pub enum TrayAction {
     Quit,
 }
 
-pub struct Tray {
-    icon: TrayIcon,
+/// Пункты меню трея — отдельно от самого значка, чтобы подписи и флажки проверялись без значка в трее.
+struct TrayMenu {
+    menu: Menu,
     settings: MenuItem,
     calendar: MenuItem,
     lock: CheckMenuItem,
@@ -33,8 +36,124 @@ pub struct Tray {
     toggle: MenuItem,
     autostart: CheckMenuItem,
     quit: MenuItem,
-    pub rx: Receiver<TrayAction>,
     lang_en: Option<bool>,
+}
+
+impl TrayMenu {
+    fn new(locked: bool, click_through: bool, autostart: bool) -> Option<Self> {
+        let menu = Menu::new();
+        let m = Self {
+            settings: MenuItem::with_id("settings", t("Настройки…"), true, None),
+            calendar: MenuItem::with_id("calendar", t("Календарь и заметки…"), true, None),
+            rescue: MenuItem::with_id("rescue", t("Вернуть виджет на экран"), true, None),
+            toggle: MenuItem::with_id("toggle", t("Показать / скрыть виджет"), true, None),
+            lock: CheckMenuItem::with_id("lock", t("Закрепить позицию"), true, locked, None),
+            // включённое состояние видно по подписи («Вернуть клики»), флажок не ставится никогда
+            click_through: CheckMenuItem::with_id("through", t("Клики сквозь виджет"), true, false, None),
+            through_on: std::cell::Cell::new(false),
+            autostart: CheckMenuItem::with_id("autostart", t("Автозапуск с Windows"), true, autostart, None),
+            quit: MenuItem::with_id("quit", t("Выход"), true, None),
+            lang_en: None,
+            menu,
+        };
+        m.menu
+            .append_items(&[
+                &m.calendar,
+                &m.settings,
+                &PredefinedMenuItem::separator(),
+                &m.toggle,
+                &m.rescue,
+                &PredefinedMenuItem::separator(),
+                &m.lock,
+                &m.click_through,
+                &PredefinedMenuItem::separator(),
+                &m.autostart,
+                &PredefinedMenuItem::separator(),
+                &m.quit,
+            ])
+            .ok()?;
+        m.set_click_through(click_through);
+        Some(m)
+    }
+
+    fn set_locked(&self, v: bool) {
+        if self.lock.is_checked() != v {
+            self.lock.set_checked(v);
+        }
+    }
+
+    /// «Клики сквозь виджет» ↔ «Вернуть клики»: включённое состояние видно по самой подписи, флажок не нужен.
+    fn set_click_through(&self, v: bool) {
+        self.through_on.set(v);
+        self.click_through.set_checked(false);
+        self.click_through.set_text(t(if v { "Вернуть клики" } else { "Клики сквозь виджет" }));
+    }
+
+    /// Переводит подписи, если язык поменялся. true — подписи обновлены.
+    fn set_lang(&mut self, en: bool) -> bool {
+        if self.lang_en == Some(en) {
+            return false;
+        }
+        self.lang_en = Some(en);
+        self.settings.set_text(t("Настройки…"));
+        self.calendar.set_text(t("Календарь и заметки…"));
+        self.rescue.set_text(t("Вернуть виджет на экран"));
+        self.toggle.set_text(t("Показать / скрыть виджет"));
+        self.lock.set_text(t("Закрепить позицию"));
+        self.set_click_through(self.through_on.get());
+        self.autostart.set_text(t("Автозапуск с Windows"));
+        self.quit.set_text(t("Выход"));
+        true
+    }
+}
+
+/// Действие по идентификатору пункта меню (трея или меню правой кнопки). None — чужой пункт.
+fn menu_action(id: &str) -> Option<TrayAction> {
+    Some(match id {
+        "settings" => TrayAction::Settings,
+        "calendar" => TrayAction::Calendar,
+        "rescue" => TrayAction::Rescue,
+        "toggle" => TrayAction::Toggle,
+        "lock" => TrayAction::Lock,
+        "through" => TrayAction::ClickThrough,
+        "autostart" => TrayAction::Autostart,
+        "quit" => TrayAction::Quit,
+        // пункты меню правого клика (m:, v:, s:, r: — см. menu.rs)
+        id if crate::menu::is_menu_id(id) => TrayAction::Menu(id.to_string()),
+        _ => return None,
+    })
+}
+
+/// Левый клик по значку (по отпусканию кнопки) показывает виджет; прочие события значка не нужны.
+fn icon_action(e: &TrayIconEvent) -> Option<TrayAction> {
+    matches!(e, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }).then_some(TrayAction::Show)
+}
+
+/// События меню приходят в обработчик на главном потоке — пересылаем в канал и будим UI.
+fn menu_handler(tx: Sender<TrayAction>, ctx: egui::Context) -> impl Fn(MenuEvent) + Send + Sync + 'static {
+    let tx = std::sync::Mutex::new(tx);
+    move |e: MenuEvent| {
+        if let Some(a) = menu_action(e.id().as_ref()) {
+            let _ = tx.lock().unwrap().send(a);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn icon_handler(tx: Sender<TrayAction>, ctx: egui::Context) -> impl Fn(TrayIconEvent) + Send + Sync + 'static {
+    let tx = std::sync::Mutex::new(tx);
+    move |e: TrayIconEvent| {
+        if let Some(a) = icon_action(&e) {
+            let _ = tx.lock().unwrap().send(a);
+            ctx.request_repaint();
+        }
+    }
+}
+
+pub struct Tray {
+    icon: TrayIcon,
+    items: TrayMenu,
+    pub rx: Receiver<TrayAction>,
 }
 
 pub fn icon_rgba(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
@@ -82,7 +201,7 @@ pub fn text_mask(size: u32, text: &str, px: f32, rect: [i32; 4]) -> Vec<u8> {
             return mask;
         }
         let old_bmp = SelectObject(dc, bmp as _);
-        let face: Vec<u16> = "Segoe UI".encode_utf16().chain(Some(0)).collect();
+        let face = wide("Segoe UI");
         let font = CreateFontW(-(px.round() as i32), 0, 0, 0, FW_BOLD as i32, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY as u32, 0, face.as_ptr());
         let old_font = SelectObject(dc, font as _);
         SetBkMode(dc, TRANSPARENT as i32);
@@ -117,13 +236,14 @@ pub fn calendar_icon_rgba(size: u32, day: u32, light: bool) -> Vec<u8> {
 
 /// Значок трея — листок календаря с числом `day`.
 pub fn calendar_icon(day: u32, light: bool) -> Option<tray_icon::Icon> {
-    let size = small_icon_size();
-    let rgba = calendar_icon_rgba(size, day, light);
     // проверка снимком: WCW_TRAY_PNG=<файл.png> — сохранить нарисованный значок
-    if let Ok(path) = std::env::var("WCW_TRAY_PNG") {
-        if let Some(img) = image::RgbaImage::from_raw(size, size, rgba.clone()) {
-            let _ = img.save(path);
-        }
+    calendar_icon_sized(small_icon_size(), day, light, std::env::var_os("WCW_TRAY_PNG"))
+}
+
+fn calendar_icon_sized(size: u32, day: u32, light: bool, save_to: Option<std::ffi::OsString>) -> Option<tray_icon::Icon> {
+    let rgba = calendar_icon_rgba(size, day, light);
+    if let Some(img) = save_to.and_then(|p| image::RgbaImage::from_raw(size, size, rgba.clone()).map(|img| (img, p))) {
+        let _ = img.0.save(img.1);
     }
     tray_icon::Icon::from_rgba(rgba, size, size).ok()
 }
@@ -138,102 +258,38 @@ impl Tray {
 
     /// Создаётся после старта цикла событий (в окне на главном потоке).
     pub fn new(ctx: egui::Context, locked: bool, click_through: bool) -> Option<Self> {
-        let settings = MenuItem::with_id("settings", t("Настройки…"), true, None);
-        let calendar = MenuItem::with_id("calendar", t("Календарь и заметки…"), true, None);
-        let rescue = MenuItem::with_id("rescue", t("Вернуть виджет на экран"), true, None);
-        let toggle = MenuItem::with_id("toggle", t("Показать / скрыть виджет"), true, None);
-        let lock = CheckMenuItem::with_id("lock", t("Закрепить позицию"), true, locked, None);
-        let through = CheckMenuItem::with_id("through", t("Клики сквозь виджет"), true, click_through, None);
-        let autostart = CheckMenuItem::with_id("autostart", t("Автозапуск с Windows"), true, autostart_enabled(), None);
-        let quit = MenuItem::with_id("quit", t("Выход"), true, None);
-        let menu = Menu::new();
-        menu.append_items(&[
-            &calendar,
-            &settings,
-            &PredefinedMenuItem::separator(),
-            &toggle,
-            &rescue,
-            &PredefinedMenuItem::separator(),
-            &lock,
-            &through,
-            &PredefinedMenuItem::separator(),
-            &autostart,
-            &PredefinedMenuItem::separator(),
-            &quit,
-        ])
-        .ok()?;
+        let items = TrayMenu::new(locked, click_through, autostart_enabled())?;
         let (rgba, w, h) = icon_rgba(include_bytes!("../assets/tray.png"));
         let icon = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(items.menu.clone()))
             .with_menu_on_left_click(false)
             .with_tooltip(t("Мировое время"))
             .with_icon(tray_icon::Icon::from_rgba(rgba, w, h).ok()?)
             .build()
             .ok()?;
-
-        // События трея приходят в обработчики на главном потоке — пересылаем в канал и будим UI.
         let (tx, rx) = channel();
-        let tx_menu = std::sync::Mutex::new(tx.clone());
-        let c1 = ctx.clone();
-        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
-            let a = match e.id().as_ref() {
-                "settings" => TrayAction::Settings,
-                "calendar" => TrayAction::Calendar,
-                "rescue" => TrayAction::Rescue,
-                "toggle" => TrayAction::Toggle,
-                "lock" => TrayAction::Lock,
-                "through" => TrayAction::ClickThrough,
-                "autostart" => TrayAction::Autostart,
-                "quit" => TrayAction::Quit,
-                // пункты меню правого клика (m:, v:, s:, r: — см. menu.rs)
-                id if crate::menu::is_menu_id(id) => TrayAction::Menu(id.to_string()),
-                _ => return,
-            };
-            let _ = tx_menu.lock().unwrap().send(a);
-            c1.request_repaint();
-        })));
-        let tx_icon = std::sync::Mutex::new(tx);
-        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
-                let _ = tx_icon.lock().unwrap().send(TrayAction::Show);
-                ctx.request_repaint();
-            }
-        }));
-        Some(Self { icon, settings, calendar, lock, click_through: through, through_on: std::cell::Cell::new(false), rescue, toggle, autostart, quit, rx, lang_en: None })
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(menu_handler(tx.clone(), ctx.clone()))));
+        TrayIconEvent::set_event_handler(Some(icon_handler(tx, ctx)));
+        Some(Self { icon, items, rx })
     }
 
     pub fn set_locked(&self, v: bool) {
-        if self.lock.is_checked() != v {
-            self.lock.set_checked(v);
-        }
+        self.items.set_locked(v);
     }
 
-    /// «Клики сквозь виджет» ↔ «Вернуть клики»: включённое состояние видно по самой подписи, флажок не нужен.
     pub fn set_click_through(&self, v: bool) {
-        self.through_on.set(v);
-        self.click_through.set_checked(false);
-        self.click_through.set_text(t(if v { "Вернуть клики" } else { "Клики сквозь виджет" }));
+        self.items.set_click_through(v);
     }
 
     pub fn set_autostart(&self, v: bool) {
-        self.autostart.set_checked(v);
+        self.items.autostart.set_checked(v);
     }
 
     /// Переводит подписи, если язык поменялся.
     pub fn set_lang(&mut self, en: bool) {
-        if self.lang_en == Some(en) {
-            return;
+        if self.items.set_lang(en) {
+            let _ = self.icon.set_tooltip(Some(t("Мировое время")));
         }
-        self.lang_en = Some(en);
-        self.settings.set_text(t("Настройки…"));
-        self.calendar.set_text(t("Календарь и заметки…"));
-        self.rescue.set_text(t("Вернуть виджет на экран"));
-        self.toggle.set_text(t("Показать / скрыть виджет"));
-        self.lock.set_text(t("Закрепить позицию"));
-        self.set_click_through(self.through_on.get());
-        self.autostart.set_text(t("Автозапуск с Windows"));
-        self.quit.set_text(t("Выход"));
-        let _ = self.icon.set_tooltip(Some(t("Мировое время")));
     }
 }
 
@@ -266,14 +322,19 @@ fn fill_menu(append: &dyn Fn(&dyn tray_icon::menu::IsMenuItem), entries: &[MenuE
     }
 }
 
+fn build_menu(entries: &[MenuEntry]) -> Menu {
+    let menu = Menu::new();
+    fill_menu(&|i| drop(menu.append(i)), entries);
+    menu
+}
+
 /// Показать меню у курсора. Меню нативное: окно виджета подогнано под содержимое, своё меню обрезалось бы краем.
 pub fn show_context_menu(hwnd: isize, entries: &[MenuEntry]) {
     use tray_icon::menu::ContextMenu;
     if hwnd == 0 {
         return;
     }
-    let menu = Menu::new();
-    fill_menu(&|i| drop(menu.append(i)), entries);
+    let menu = build_menu(entries);
     unsafe {
         menu.show_context_menu_for_hwnd(hwnd, None);
     }
@@ -289,19 +350,28 @@ pub fn autostart_enabled() -> bool {
     winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN_KEY).and_then(|k| k.get_value::<String, _>(RUN_NAME)).is_ok()
 }
 
-/// Запись в HKCU\…\Run: старт тихо, сразу в трей (`--autostart`).
+/// Команда автозапуска: путь в кавычках (в нём бывают пробелы) и `--autostart`.
+fn autostart_value(exe: &std::path::Path) -> String {
+    format!("\"{}\" --autostart", exe.display())
+}
+
+/// Выключить автозапуск, которого и так нет, — не ошибка.
+fn missing_is_ok(r: std::io::Result<()>) -> Result<(), String> {
+    match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+        _ => Ok(()),
+    }
+}
+
+/// Запись в HKCU\…\Run. Виджет при автозапуске показывается как обычно (скрытый старт — только `--hidden`).
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     let key = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE).map_err(|e| e.to_string())?;
     if on {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        key.set_value(RUN_NAME, &format!("\"{}\" --autostart", exe.display())).map_err(|e| e.to_string())
+        key.set_value(RUN_NAME, &autostart_value(&exe)).map_err(|e| e.to_string())
     } else {
-        match key.delete_value(RUN_NAME) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
+        missing_is_ok(key.delete_value(RUN_NAME))
     }
 }
 
@@ -314,11 +384,14 @@ fn wide(s: &str) -> Vec<u16> {
 /// Имена объектов «единственный экземпляр». WCW_INSTANCE — отдельное имя для тестовых запусков, чтобы они
 /// не мешали рабочей копии пользователя и не будили её.
 fn instance_name(kind: &str) -> String {
-    let suffix = std::env::var("WCW_INSTANCE").map(|s| format!(".{s}")).unwrap_or_default();
+    instance_name_with(kind, std::env::var("WCW_INSTANCE").ok().as_deref())
+}
+
+fn instance_name_with(kind: &str, instance: Option<&str>) -> String {
+    let suffix = instance.map(|s| format!(".{s}")).unwrap_or_default();
     format!("Local\\WorldClockWidgetNative.{kind}{suffix}")
 }
 
-/// true — мы первый экземпляр. Иначе просим первый показать виджет и выходим.
 /// Подождать завершения процесса `pid` (не дольше `ms`).
 pub fn wait_process(pid: u32, ms: u32) {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -338,16 +411,20 @@ pub fn session_ending() -> bool {
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
 }
 
+/// true — мы первый экземпляр. Иначе просим первый показать виджет и выходим.
 pub fn claim_single_instance() -> bool {
+    claim_named(&instance_name("SingleInstance"), &instance_name("Show"))
+}
+
+fn claim_named(mutex: &str, show: &str) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::{CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE};
     unsafe {
-        let name = wide(&instance_name("SingleInstance"));
-        let _m = CreateMutexW(std::ptr::null(), 0, name.as_ptr()); // живёт до конца процесса
+        let _m = CreateMutexW(std::ptr::null(), 0, wide(mutex).as_ptr()); // живёт до конца процесса
         if GetLastError() != ERROR_ALREADY_EXISTS {
             return true;
         }
-        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(&instance_name("Show")).as_ptr());
+        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, wide(show).as_ptr());
         if !ev.is_null() {
             SetEvent(ev);
         }
@@ -357,8 +434,12 @@ pub fn claim_single_instance() -> bool {
 
 /// Поток ждёт сигнала от повторного запуска и вызывает `on_signal`.
 pub fn listen_second_instance(on_signal: impl Fn() + Send + 'static) {
+    listen_named(&instance_name("Show"), on_signal);
+}
+
+fn listen_named(show: &str, on_signal: impl Fn() + Send + 'static) {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
-    let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(&instance_name("Show")).as_ptr()) } as usize;
+    let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(show).as_ptr()) } as usize;
     if ev == 0 {
         return;
     }
@@ -400,17 +481,21 @@ pub fn cursor_over(hwnd: isize) -> bool {
 
 /// Активное окно: имя его класса и принадлежит ли оно этой программе (для авто-переключения).
 pub fn foreground() -> (String, bool) {
+    window_info(unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } as isize)
+}
+
+/// Класс окна и принадлежит ли оно этому процессу (нет окна — пусто).
+fn window_info(h: isize) -> (String, bool) {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowThreadProcessId};
+    if h == 0 {
+        return (String::new(), false);
+    }
     unsafe {
-        let h = GetForegroundWindow();
-        if h.is_null() {
-            return (String::new(), false);
-        }
         let mut buf = [0u16; 256];
-        let n = GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+        let n = GetClassNameW(h as _, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
         let mut pid = 0u32;
-        GetWindowThreadProcessId(h, &mut pid);
+        GetWindowThreadProcessId(h as _, &mut pid);
         (String::from_utf16_lossy(&buf[..n]), pid == GetCurrentProcessId())
     }
 }
@@ -418,21 +503,23 @@ pub fn foreground() -> (String, bool) {
 /// Левая кнопка мыши нажата прямо сейчас (по системе, а не по событиям окна: во время переноса окна
 /// Windows забирает мышь себе, и окно может не узнать, что кнопку отпустили).
 pub fn left_button_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-    unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
+    key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON)
 }
 
 /// Ctrl зажат прямо сейчас: при «кликах сквозь» он возвращает виджету мышь (как в Material HUD).
 pub fn ctrl_down() -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
-    unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 }
+    key_down(windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL)
+}
+
+fn key_down(vk: u16) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
 }
 
 /// Вопрос «Да / Нет» в системном окне. true — «Да».
 pub fn confirm(hwnd: isize, title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
-    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let (title, text) = (w(title), w(text));
+    let (title, text) = (wide(title), wide(text));
     unsafe { MessageBoxW(hwnd as _, text.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) == IDYES }
 }
 
@@ -482,18 +569,23 @@ struct WinCompAttrData {
 
 type SetWca = unsafe extern "system" fn(hwnd: *mut core::ffi::c_void, data: *mut WinCompAttrData) -> i32;
 
-/// `SetWindowCompositionAttribute` — недокументированная, но стабильная с Windows 10 функция user32 (ею пользуется
-/// сама оболочка Windows). В библиотеке импорта её нет, поэтому адрес берётся во время работы.
-fn set_wca() -> Option<SetWca> {
+/// Адрес функции `name` из системной библиотеки `dll` (нет библиотеки или функции — None).
+fn proc_addr(dll: &str, name: &std::ffi::CStr) -> Option<usize> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    static F: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let addr = *F.get_or_init(|| unsafe {
-        let lib = LoadLibraryW(wide("user32.dll").as_ptr());
+    unsafe {
+        let lib = LoadLibraryW(wide(dll).as_ptr());
         if lib.is_null() {
             return None;
         }
-        GetProcAddress(lib, c"SetWindowCompositionAttribute".as_ptr() as *const u8).map(|f| f as usize)
-    });
+        GetProcAddress(lib, name.as_ptr() as *const u8).map(|f| f as usize)
+    }
+}
+
+/// `SetWindowCompositionAttribute` — недокументированная, но стабильная с Windows 10 функция user32 (ею пользуется
+/// сама оболочка Windows). В библиотеке импорта её нет, поэтому адрес берётся во время работы.
+fn set_wca() -> Option<SetWca> {
+    static F: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let addr = *F.get_or_init(|| proc_addr("user32.dll", c"SetWindowCompositionAttribute"));
     addr.map(|a| unsafe { std::mem::transmute::<usize, SetWca>(a) })
 }
 
@@ -504,6 +596,17 @@ const DWMWCP_DEFAULT: i32 = 0;
 const DWMWCP_DONOTROUND: i32 = 1;
 const DWMWCP_ROUND: i32 = 2;
 const DWMWCP_ROUNDSMALL: i32 = 3;
+
+/// Углы окна скругляет система, вариантов три: прямые, малые (около 4 px) и обычные (около 8 px).
+/// Без стекла — как решит Windows.
+fn corner_pref(glass: bool, corners: &str) -> i32 {
+    match (glass, corners) {
+        (false, _) => DWMWCP_DEFAULT,
+        (true, "square") => DWMWCP_DONOTROUND,
+        (true, "small") => DWMWCP_ROUNDSMALL,
+        _ => DWMWCP_ROUND,
+    }
+}
 
 /// «Стекло»: Windows размывает то, что находится за окном (обои, другие окна), и скругляет углы окна.
 /// Проверено опытами на версии Electron: размытие всегда занимает всё окно целиком, обрезать его по форме нельзя,
@@ -519,20 +622,31 @@ pub fn set_glass(hwnd: isize, on: bool, corners: &str) {
         if let Some(f) = set_wca() {
             f(hwnd as *mut _, &mut data);
         }
-        // углы окна скругляет система, вариантов три: прямые, малые (около 4 px) и обычные (около 8 px)
-        let pref: i32 = match (on, corners) {
-            (false, _) => DWMWCP_DEFAULT,
-            (true, "square") => DWMWCP_DONOTROUND,
-            (true, "small") => DWMWCP_ROUNDSMALL,
-            _ => DWMWCP_ROUND,
-        };
+        let pref = corner_pref(on, corners);
         DwmSetWindowAttribute(hwnd as *mut _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as *const _, 4);
     }
 }
 
-/// Открыть ссылку в браузере по умолчанию (вызывающий проверяет, что это http/https).
+/// Ссылка для браузера: только http/https без пробелов. Иначе через `url.dll` открылся бы и файл, и программа.
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower.strip_prefix("https://").or_else(|| lower.strip_prefix("http://"));
+    rest.is_some_and(|r| !r.is_empty()) && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn url_command(url: &str) -> Option<std::process::Command> {
+    is_web_url(url).then(|| {
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        c
+    })
+}
+
+/// Открыть ссылку в браузере по умолчанию (только http/https: остальное молча не открывается).
 pub fn open_url(url: &str) {
-    let _ = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
+    if let Some(mut c) = url_command(url) {
+        let _ = c.spawn();
+    }
 }
 
 /// Системный звуковой сигнал (конец фазы Pomodoro, напоминание).
@@ -544,6 +658,11 @@ pub fn beep() {
 
 /// Окно этого процесса по заголовку (для окон отдельных карточек: стекло и меню требуют HWND).
 pub fn find_window(title: &str) -> isize {
+    find_window_in(0, title, |pid| pid == std::process::id())
+}
+
+/// Окно с заголовком `title` среди дочерних `parent` (0 — верхнего уровня), чей процесс подходит `mine`.
+fn find_window_in(parent: isize, title: &str, mine: impl Fn(u32) -> bool) -> isize {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
     // окна с тем же заголовком бывают и у другой копии программы (тестовой, портативной) — перебираем все,
     // пока не найдётся своё: иначе карточка теряла своё окно («Призрак» и стекло у неё не работали)
@@ -551,13 +670,13 @@ pub fn find_window(title: &str) -> isize {
     let mut prev = std::ptr::null_mut();
     unsafe {
         loop {
-            let hwnd = FindWindowExW(std::ptr::null_mut(), prev, std::ptr::null(), title.as_ptr());
+            let hwnd = FindWindowExW(parent as _, prev, std::ptr::null(), title.as_ptr());
             if hwnd.is_null() {
                 return 0;
             }
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, &mut pid);
-            if pid == std::process::id() {
+            if mine(pid) {
                 return hwnd as isize;
             }
             prev = hwnd;
@@ -565,9 +684,15 @@ pub fn find_window(title: &str) -> isize {
     }
 }
 
+fn folder_command(path: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new("explorer");
+    c.arg(path);
+    c
+}
+
 /// Открыть папку в Проводнике.
 pub fn open_folder(path: &std::path::Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    let _ = folder_command(path).spawn();
 }
 
 #[cfg(test)]
@@ -588,13 +713,154 @@ mod screen_tests {
 }
 
 #[cfg(test)]
-mod tray_icon_tests {
-    /// Таблица значков для чисел 0..=31 размером 16, 20, 24 и 32 на тёмной и светлой панели:
-    /// `WCW_TRAY_SHEET=<файл.png> cargo test tray_sheet -- --ignored`.
+mod tests {
+    use super::*;
+    use tray_icon::menu::MenuItemKind;
+
+    /// Невидимое окно только для сообщений (HWND_MESSAGE): на экране его нет, удаляется в конце теста.
+    struct MsgWindow(isize);
+
+    impl MsgWindow {
+        fn new(title: &str) -> Self {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+            let h = unsafe { CreateWindowExW(0, wide("STATIC").as_ptr(), wide(title).as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+            assert!(!h.is_null());
+            Self(h as isize)
+        }
+    }
+
+    impl Drop for MsgWindow {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0 as _) };
+        }
+    }
+
     #[test]
-    #[ignore]
+    fn tray_menu_items_and_states() {
+        let mut m = TrayMenu::new(true, true, false).unwrap();
+        let items = m.menu.items();
+        let ids: Vec<String> = items.iter().map(|k| k.id().as_ref().to_string()).collect();
+        let order: Vec<&str> = ids.iter().map(|s| s.as_str()).filter(|s| menu_action(s).is_some()).collect();
+        assert_eq!(order, ["calendar", "settings", "toggle", "rescue", "lock", "through", "autostart", "quit"]);
+        assert_eq!(items.len(), 12, "с разделителями");
+        assert_eq!(items.iter().filter(|k| matches!(k, MenuItemKind::Predefined(_))).count(), 4);
+        // включённые «клики сквозь» видны по подписи, флажка нет
+        assert!(!m.click_through.is_checked());
+        assert_eq!(m.click_through.text(), t("Вернуть клики"));
+        assert!(m.lock.is_checked());
+        assert!(!m.autostart.is_checked());
+        m.set_locked(false);
+        assert!(!m.lock.is_checked());
+        m.set_locked(false);
+        assert!(!m.lock.is_checked(), "повтор ничего не меняет");
+        m.set_click_through(false);
+        assert_eq!(m.click_through.text(), t("Клики сквозь виджет"));
+        // язык: подписи обновляются один раз на смену, состояние «кликов сквозь» сохраняется
+        m.set_click_through(true);
+        assert!(m.set_lang(true));
+        assert!(!m.set_lang(true));
+        assert_eq!(m.click_through.text(), t("Вернуть клики"));
+        assert!(m.set_lang(false));
+        assert_eq!(items[0].as_menuitem().unwrap().text(), t("Календарь и заметки…"));
+    }
+
+    #[test]
+    fn menu_ids_become_actions() {
+        for (id, a) in [
+            ("settings", TrayAction::Settings),
+            ("calendar", TrayAction::Calendar),
+            ("rescue", TrayAction::Rescue),
+            ("toggle", TrayAction::Toggle),
+            ("lock", TrayAction::Lock),
+            ("through", TrayAction::ClickThrough),
+            ("autostart", TrayAction::Autostart),
+            ("quit", TrayAction::Quit),
+        ] {
+            assert_eq!(menu_action(id), Some(a));
+        }
+        for id in ["m:mode", "v:clock", "s:1.25", "r:x"] {
+            assert_eq!(menu_action(id), Some(TrayAction::Menu(id.into())), "пункт меню правого клика доходит до приложения");
+        }
+        assert_eq!(menu_action("x:unknown"), None);
+        assert_eq!(menu_action(""), None);
+    }
+
+    #[test]
+    fn handlers_forward_actions_to_the_channel() {
+        use tray_icon::dpi::PhysicalPosition;
+        use tray_icon::{Rect, TrayIconId};
+        let ctx = egui::Context::default();
+        let (tx, rx) = channel();
+        let menu = menu_handler(tx.clone(), ctx.clone());
+        menu(MenuEvent { id: "quit".into() });
+        menu(MenuEvent { id: "чужой".into() });
+        menu(MenuEvent { id: "m:settings".into() });
+        let icon = icon_handler(tx, ctx);
+        let click = |button, button_state| TrayIconEvent::Click { id: TrayIconId::new("t"), position: PhysicalPosition::default(), rect: Rect::default(), button, button_state };
+        icon(click(MouseButton::Left, MouseButtonState::Down));
+        icon(click(MouseButton::Right, MouseButtonState::Up));
+        icon(click(MouseButton::Left, MouseButtonState::Up));
+        icon(TrayIconEvent::Enter { id: TrayIconId::new("t"), position: PhysicalPosition::default(), rect: Rect::default() });
+        let got: Vec<TrayAction> = rx.try_iter().collect();
+        assert_eq!(got, [TrayAction::Quit, TrayAction::Menu("m:settings".into()), TrayAction::Show], "левый клик — по отпусканию, остальное не действие");
+    }
+
+    #[test]
+    fn context_menu_is_built_from_entries() {
+        let entries = vec![
+            MenuEntry::Label("Заголовок".into()),
+            MenuEntry::Item("m:a".into(), "Пункт".into()),
+            MenuEntry::Check("m:b".into(), "Флажок".into(), true),
+            MenuEntry::Sep,
+            MenuEntry::Sub("Ещё".into(), vec![MenuEntry::Item("m:c".into(), "Внутри".into()), MenuEntry::Sep]),
+        ];
+        let menu = build_menu(&entries);
+        let items = menu.items();
+        assert_eq!(items.len(), 5);
+        let label = items[0].as_menuitem().unwrap();
+        assert!(!label.is_enabled(), "заголовок не нажимается");
+        assert_eq!(label.text(), "Заголовок");
+        assert_eq!(items[1].id().as_ref(), "m:a");
+        assert!(items[2].as_check_menuitem().unwrap().is_checked());
+        assert!(matches!(items[3], MenuItemKind::Predefined(_)));
+        let MenuItemKind::Submenu(sub) = &items[4] else { panic!("подменю") };
+        assert_eq!(sub.text(), "Ещё");
+        assert_eq!(sub.items().len(), 2);
+        assert_eq!(sub.items()[0].id().as_ref(), "m:c");
+        // без окна меню не показывается
+        show_context_menu(0, &entries);
+    }
+
+    #[test]
+    fn icons_and_digit_masks() {
+        let (rgba, w, h) = icon_rgba(include_bytes!("../assets/icon.png"));
+        assert_eq!((w, h), (256, 256));
+        assert_eq!(rgba.len(), 256 * 256 * 4);
+        let (_, tw, th) = icon_rgba(include_bytes!("../assets/tray.png"));
+        assert!(tw > 0 && th > 0);
+        let size = small_icon_size();
+        assert!((16..=64).contains(&size));
+        let mask = text_mask(32, "7", 20.0, [0, 0, 32, 32]);
+        assert_eq!(mask.len(), 32 * 32);
+        assert!(mask.iter().filter(|m| **m > 128).count() > 10, "цифра нарисована");
+        assert!(mask[0] == 0 && mask[31] == 0, "углы пустые");
+        assert!(text_mask(0, "7", 20.0, [0, 0, 0, 0]).is_empty());
+        let icon = calendar_icon_rgba(32, 17, true);
+        assert_eq!(icon.len(), 32 * 32 * 4);
+        // на светлой панели цифры тёмные
+        let dark_digit = icon.chunks(4).any(|p| p[3] == 255 && p[0] < 0x40 && p[1] < 0x40);
+        assert!(dark_digit);
+        let png = std::env::temp_dir().join(format!("wcw-tray-{}.png", std::process::id()));
+        assert!(calendar_icon_sized(20, 3, false, Some(png.clone().into_os_string())).is_some());
+        assert_eq!(image::open(&png).unwrap().into_rgba8().dimensions(), (20, 20), "снимок значка сохранён");
+        let _ = std::fs::remove_file(&png);
+        assert!(calendar_icon(5, light_taskbar()).is_some());
+    }
+
+    /// Таблица значков для чисел 0..=31 размером 16, 20, 24 и 32 на тёмной и светлой панели —
+    /// чтобы посмотреть глазами: `WCW_TRAY_SHEET=<файл.png> cargo test tray_sheet` (иначе — во временную папку).
+    #[test]
     fn tray_sheet() {
-        let Ok(path) = std::env::var("WCW_TRAY_SHEET") else { return };
         let sizes = [16u32, 20, 24, 32];
         let cell = 40u32;
         let (cols, rows) = (32u32, sizes.len() as u32 * 2);
@@ -624,6 +890,132 @@ mod tray_icon_tests {
                 }
             }
         }
-        sheet.save(path).unwrap();
+        let path = std::env::var_os("WCW_TRAY_SHEET").map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("wcw-tray-sheet-{}.png", std::process::id())));
+        sheet.save(&path).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn autostart_command_and_errors() {
+        assert_eq!(autostart_value(std::path::Path::new(r"C:\Program Files\W\w.exe")), r#""C:\Program Files\W\w.exe" --autostart"#);
+        assert_eq!(missing_is_ok(Ok(())), Ok(()));
+        assert_eq!(missing_is_ok(Err(std::io::ErrorKind::NotFound.into())), Ok(()), "выключить несуществующий — не ошибка");
+        assert!(missing_is_ok(Err(std::io::ErrorKind::PermissionDenied.into())).is_err());
+        // только чтение реестра
+        let _ = autostart_enabled();
+        let _ = light_taskbar();
+    }
+
+    #[test]
+    fn single_instance_wakes_the_first_copy() {
+        assert_eq!(instance_name_with("Show", None), "Local\\WorldClockWidgetNative.Show");
+        assert_eq!(instance_name_with("Show", Some("t1")), "Local\\WorldClockWidgetNative.Show.t1");
+        assert!(instance_name("SingleInstance").starts_with("Local\\WorldClockWidgetNative.SingleInstance"));
+        assert_eq!(wide("ab"), [97, 98, 0]);
+        let tag = format!("wcw-test-{}", std::process::id());
+        let (mutex, show) = (instance_name_with("SingleInstance", Some(&tag)), instance_name_with("Show", Some(&tag)));
+        let (tx, rx) = channel();
+        listen_named(&show, move || {
+            let _ = tx.send(());
+        });
+        assert!(claim_named(&mutex, &show), "первая копия");
+        assert!(!claim_named(&mutex, &show), "вторая копия уступает");
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "первая копия получила сигнал «показать виджет»");
+        // имя занято объектом другого типа — событие не создаётся, слушать нечего
+        listen_named(&mutex, || panic!("не должно вызываться"));
+    }
+
+    #[test]
+    fn process_and_session_queries() {
+        // своё же завершение не ждём дольше заданного, несуществующий процесс — сразу
+        let t = std::time::Instant::now();
+        wait_process(std::process::id(), 10);
+        wait_process(u32::MAX - 3, 10_000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        assert!(!session_ending());
+        let _ = left_button_down();
+        let _ = ctrl_down();
+        let _ = foreground();
+    }
+
+    #[test]
+    fn hidden_window_queries() {
+        assert_eq!(cursor_in(0), None);
+        assert!(!cursor_over(0));
+        assert_eq!(work_area(0), None);
+        assert_eq!(window_info(0), (String::new(), false));
+        let w = MsgWindow::new("wcw-test-window");
+        assert!(cursor_in(w.0).is_some());
+        assert!(!cursor_over(w.0), "у окна без размера курсора над ним не бывает");
+        let (class, mine) = window_info(w.0);
+        assert!(class.eq_ignore_ascii_case("static") && mine);
+        let a = work_area(w.0).unwrap();
+        assert!(a[2] > a[0] && a[3] > a[1]);
+        set_glass(0, true, "round");
+        set_glass(w.0, true, "small");
+        set_glass(w.0, false, "small");
+    }
+
+    #[test]
+    fn own_window_is_found_among_same_titles() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+        let title = format!("wcw-test-find-{}", std::process::id());
+        let (a, b) = (MsgWindow::new(&title), MsgWindow::new(&title));
+        let parent = HWND_MESSAGE as isize;
+        let first = find_window_in(parent, &title, |_| true);
+        assert!(first == a.0 || first == b.0);
+        // «чужое» окно с тем же заголовком пропускается
+        let other = if first == a.0 { b.0 } else { a.0 };
+        let seen = std::cell::Cell::new(0);
+        let found = find_window_in(parent, &title, |_| {
+            seen.set(seen.get() + 1);
+            seen.get() == 2
+        });
+        assert_eq!(found, other);
+        assert_eq!(find_window_in(parent, &title, |_| false), 0, "своего нет");
+        assert!([a.0, b.0].contains(&find_window(&title)), "своё окно находится и без родителя");
+    }
+
+    #[test]
+    fn window_handles() {
+        use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+        struct Win(isize);
+        impl HasWindowHandle for Win {
+            fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+                match std::num::NonZeroIsize::new(self.0) {
+                    Some(h) => Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(h))) }),
+                    None => Err(HandleError::Unavailable),
+                }
+            }
+        }
+        assert_eq!(hwnd_of(&Win(42)), 42);
+        assert_eq!(hwnd_of(&Win(0)), 0);
+    }
+
+    #[test]
+    fn glass_corners_and_system_functions() {
+        assert_eq!(corner_pref(false, "square"), DWMWCP_DEFAULT);
+        assert_eq!(corner_pref(true, "square"), DWMWCP_DONOTROUND);
+        assert_eq!(corner_pref(true, "small"), DWMWCP_ROUNDSMALL);
+        assert_eq!(corner_pref(true, "round"), DWMWCP_ROUND);
+        assert_eq!(corner_pref(true, "что-то"), DWMWCP_ROUND);
+        assert!(set_wca().is_some(), "SetWindowCompositionAttribute есть в user32");
+        assert_eq!(proc_addr("нет-такой-библиотеки.dll", c"X"), None);
+        assert_eq!(proc_addr("user32.dll", c"NoSuchFunctionHere"), None);
+    }
+
+    #[test]
+    fn only_web_links_are_opened() {
+        let c = url_command("https://github.com/x").unwrap();
+        assert_eq!(c.get_program(), "rundll32");
+        assert_eq!(c.get_args().collect::<Vec<_>>(), ["url.dll,FileProtocolHandler", "https://github.com/x"]);
+        assert!(url_command("HTTP://example.com").is_some());
+        for bad in ["", "https://", "file:///C:/Windows/System32/calc.exe", "C:\\Windows\\notepad.exe", "javascript:alert(1)", "https://a b", "https://a\nb", "mailto:x@y"] {
+            assert!(url_command(bad).is_none(), "{bad:?}");
+        }
+        open_url("not a link");
+        let f = folder_command(std::path::Path::new(r"C:\Temp"));
+        assert_eq!(f.get_program(), "explorer");
+        assert_eq!(f.get_args().collect::<Vec<_>>(), [r"C:\Temp"]);
     }
 }

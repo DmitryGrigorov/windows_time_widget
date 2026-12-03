@@ -158,6 +158,43 @@ mod tests {
         // тёмная тема: поверхность тёмная, текст светлый
         assert!(dark.surface.r() < 60 && dark.on_surface.r() > 180);
         assert!(light.surface.r() > 200 && light.on_surface.r() < 80);
+        // нечитаемый цвет — Indigo по умолчанию
+        assert_eq!(M3::build("не цвет", true), M3::build("#3F51B5", true));
+    }
+
+    #[test]
+    fn hex_round_trip_and_alpha() {
+        for (_, hex) in SEED_PRESETS {
+            assert_eq!(to_hex(parse_hex(hex).unwrap()), *hex);
+        }
+        assert_eq!(to_hex(Color32::from_rgb(1, 2, 255)), "#0102FF");
+        let c = Color32::from_rgb(200, 100, 50);
+        let [r, g, b, a] = alpha(c, 0.5).to_srgba_unmultiplied();
+        assert_eq!(a, 128);
+        assert!(r.abs_diff(200) <= 2 && g.abs_diff(100) <= 2 && b.abs_diff(50) <= 2, "цвет тот же");
+        assert_eq!(alpha(c, 2.0).a(), 255, "больше 1 — непрозрачный");
+        assert_eq!(alpha(c, -1.0).a(), 0);
+    }
+
+    #[test]
+    fn settings_style_follows_the_scheme() {
+        for dark in [true, false] {
+            let m = M3::build("#009688", dark);
+            let ctx = egui::Context::default();
+            apply_settings_style(&ctx, &m);
+            let s = ctx.global_style();
+            let v = &s.visuals;
+            assert_eq!(v.dark_mode, dark);
+            assert_eq!(v.panel_fill, m.surface);
+            assert_eq!(v.window_fill, m.surface_container_high);
+            assert_eq!(v.override_text_color, Some(m.on_surface));
+            assert_eq!(v.selection.stroke.color, m.primary);
+            assert_eq!(v.widgets.inactive.bg_fill, m.surface_container_highest);
+            assert_eq!(v.widgets.active.bg_stroke.color, m.primary);
+            assert_eq!(v.widgets.open.bg_fill, m.secondary_container);
+            assert_eq!(v.widgets.hovered.expansion, 0.0, "кнопки не «прыгают» при наведении");
+            assert_eq!(s.spacing.interact_size.y, 32.0);
+        }
     }
 }
 

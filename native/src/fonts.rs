@@ -82,24 +82,31 @@ fn faces() -> &'static Vec<Face> {
     F.get_or_init(|| {
         use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
         use winreg::RegKey;
-        let mut out = Vec::new();
-        for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-            let Ok(key) = RegKey::predef(root).open_subkey(KEY) else { continue };
-            for (name, value) in key.enum_values().flatten() {
-                let file = value.to_string();
-                let file = file.trim_matches('"');
-                let path = if file.contains('\\') { PathBuf::from(file) } else { fonts_dir().join(file) };
-                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-                if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
-                    continue;
-                }
-                for (family, weight, italic) in parse_name(&name) {
-                    out.push(Face { family, weight, italic, file: path.clone() });
-                }
-            }
-        }
-        out
+        // шрифты для всех (HKLM) и установленные только для пользователя (HKCU, полный путь к файлу)
+        let entries = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .into_iter()
+            .filter_map(|root| RegKey::predef(root).open_subkey(KEY).ok())
+            .flat_map(|key| key.enum_values().flatten().map(|(name, value)| (name, value.to_string())).collect::<Vec<_>>());
+        faces_from(entries, &fonts_dir())
     })
+}
+
+/// Записи реестра (название, файл) → начертания. Файл без пути — в папке шрифтов Windows; не TrueType/OpenType
+/// (растровые .fon) egui не прочитает — пропускаются.
+fn faces_from(entries: impl Iterator<Item = (String, String)>, dir: &std::path::Path) -> Vec<Face> {
+    let mut out = Vec::new();
+    for (name, file) in entries {
+        let file = file.trim_matches('"');
+        let path = if file.contains('\\') { PathBuf::from(file) } else { dir.join(file) };
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if !matches!(ext.as_str(), "ttf" | "otf" | "ttc") {
+            continue;
+        }
+        for (family, weight, italic) in parse_name(&name) {
+            out.push(Face { family, weight, italic, file: path.clone() });
+        }
+    }
+    out
 }
 
 /// Семейства шрифтов Windows для выбора в настройках.
@@ -109,10 +116,15 @@ pub fn system_families() -> Vec<String> {
 
 /// Файл ближайшего по толщине прямого (не курсивного) начертания семейства.
 fn face_file(family: &str, weight: u32) -> Option<PathBuf> {
-    let list: Vec<&Face> = faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family) && !f.italic).collect();
+    nearest(faces(), family, weight)
+}
+
+fn nearest(faces: &[Face], family: &str, weight: u32) -> Option<PathBuf> {
     // при равенстве расстояний берём более жирное: 500 → 600 у Segoe UI выглядит ближе к Medium
-    list.iter()
-        .min_by_key(|f| ((f.weight as i32 - weight as i32).abs() * 2, if f.weight >= weight { 0 } else { 1 }))
+    faces
+        .iter()
+        .filter(|f| f.family.eq_ignore_ascii_case(family) && !f.italic)
+        .min_by_key(|f| ((f.weight as i32 - weight as i32).abs(), if f.weight >= weight { 0 } else { 1 }))
         .map(|f| f.file.clone())
 }
 
@@ -192,4 +204,92 @@ pub fn build(widget_family: &str) -> FontDefinitions {
 /// Есть ли семейство в системе.
 pub fn has_family(name: &str) -> bool {
     faces().iter().any(|f| f.family.eq_ignore_ascii_case(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_names() {
+        assert_eq!(parse_name("Segoe UI Semibold Italic (TrueType)"), [("Segoe UI".to_string(), 600, true)]);
+        assert_eq!(parse_name("Segoe UI (TrueType)"), [("Segoe UI".to_string(), 400, false)]);
+        assert_eq!(parse_name("Arial Narrow Bold Oblique"), [("Arial".to_string(), 700, true)]);
+        // в .ttc несколько семейств через « & »
+        assert_eq!(parse_name("Cambria & Cambria Math (TrueType)"), [("Cambria".to_string(), 400, false), ("Cambria Math".to_string(), 400, false)]);
+        // первая найденная толщина главнее: «Light Condensed Bold» не бывает, но порядок предсказуем
+        assert_eq!(parse_name("Bahnschrift Light Condensed")[0], ("Bahnschrift".to_string(), 300, false));
+        // вертикальные (@) и пустые имена — не семейства
+        assert!(parse_name("@MS Gothic (TrueType)").is_empty());
+        assert!(parse_name(" (TrueType)").is_empty());
+    }
+
+    #[test]
+    fn faces_from_registry_entries() {
+        let dir = std::path::Path::new(r"C:\Fonts");
+        let entries = [
+            ("Segoe UI (TrueType)", "segoeui.ttf"),
+            ("Segoe UI Bold (TrueType)", "\"segoeuib.ttf\""),
+            ("My Font (OpenType)", r"C:\Users\u\AppData\Local\Microsoft\Windows\Fonts\my.OTF"),
+            ("Courier 10,12,15", "COURE.FON"),
+            ("Без расширения", "noext"),
+        ]
+        .map(|(a, b)| (a.to_string(), b.to_string()));
+        let f = faces_from(entries.into_iter(), dir);
+        assert_eq!(f.len(), 3, "растровые и без расширения пропускаются");
+        assert_eq!(f[0].file, dir.join("segoeui.ttf"));
+        assert_eq!(f[1].file, dir.join("segoeuib.ttf"), "кавычки снимаются");
+        assert_eq!(f[2].file, PathBuf::from(r"C:\Users\u\AppData\Local\Microsoft\Windows\Fonts\my.OTF"), "полный путь — как есть");
+        assert_eq!((f[1].family.as_str(), f[1].weight), ("Segoe UI", 700));
+    }
+
+    #[test]
+    fn nearest_weight() {
+        let face = |w: u32, italic: bool| Face { family: "F".into(), weight: w, italic, file: PathBuf::from(format!("{w}{italic}")) };
+        let list = [face(300, false), face(400, false), face(600, false), face(700, true)];
+        let pick = |w| nearest(&list, "f", w).unwrap().display().to_string();
+        assert_eq!(pick(400), "400false");
+        assert_eq!(pick(500), "600false", "при равенстве — более жирное");
+        assert_eq!(pick(700), "600false", "курсив не берётся");
+        assert_eq!(pick(100), "300false");
+        assert_eq!(nearest(&list, "Другой", 400), None);
+    }
+
+    #[test]
+    fn family_names() {
+        assert_eq!(weight_family(450), FontFamily::Name("w400".into()));
+        assert_eq!(weight_family(1000), FontFamily::Name("w800".into()));
+        assert_eq!(weight_family(0), FontFamily::Name("w300".into()));
+        assert_eq!(icons(), FontFamily::Name("icons".into()));
+        assert_eq!(ui_bold(), FontFamily::Name("ui-bold".into()));
+        assert!(fonts_dir().ends_with("Fonts"));
+    }
+
+    /// Шрифты этой Windows (реестр и папка Fonts только читаются).
+    #[test]
+    fn system_fonts_are_loaded() {
+        let families = system_families();
+        assert!(families.iter().any(|f| f == "Segoe UI"), "Segoe UI есть в любой Windows 10/11");
+        assert!(families.windows(2).all(|w| w[0] < w[1]), "по алфавиту без повторов");
+        assert!(has_family("segoe ui"));
+        assert!(!has_family("Нет Такого Шрифта"));
+        let defs = build("Нет Такого Шрифта");
+        for w in WEIGHTS {
+            let list = &defs.families[&weight_family(w)];
+            assert!(list[0].starts_with("file:"), "неизвестное семейство заменяется на Segoe UI");
+        }
+        assert!(defs.families[&icons()][0].to_lowercase().contains("icons") || defs.families[&icons()][0].to_lowercase().contains("mdl2"));
+        assert!(defs.families[&FontFamily::Monospace][0].to_lowercase().contains("consola"));
+        let prop = &defs.families[&FontFamily::Proportional];
+        assert!(prop.windows(2).all(|w| w[0] != w[1]), "без повторов подряд");
+        // один файл загружается один раз
+        let mut cache = BTreeMap::new();
+        let mut d = FontDefinitions::default();
+        let path = face_file("Segoe UI", 400).unwrap();
+        let a = load(&path, &mut cache, &mut d).unwrap();
+        let n = d.font_data.len();
+        assert_eq!(load(&path, &mut cache, &mut d), Some(a));
+        assert_eq!(d.font_data.len(), n);
+        assert_eq!(load(&PathBuf::from(r"C:\нет\такого.ttf"), &mut cache, &mut d), None);
+    }
 }
