@@ -739,7 +739,7 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
         s.translate(pad);
         out.push(s);
     }
-    // клик по капсуле открывает окно задач на сегодня
+    // кликов у капсулы нет: её целиком перетаскивают (ручки у мини-бейджа нет)
     Block { shapes: out, size, hits: vec![] }
 }
 
@@ -775,7 +775,7 @@ pub fn build_card(egui: &egui::Context, inp: &Input, kind: Card) -> Scene {
         Card::Calendar if cfg.view.mode_calendar_agenda() => panel(&c, view_cal::agenda_list(&c, &ci, cal_w), 0.0),
         Card::Calendar => grid_with_day_block(&c, &ci, 0.0),
         Card::Pomodoro => pomodoro_block(&c, inp, 0.0),
-        Card::Checklist => view_cards::checklist_block(&c, 0.0),
+        Card::Checklist => view_cards::checklist_block(&c, inp.local_now.date(), 0.0),
     };
     let block = if !view_cards::badge_state(cfg, kind).0 {
         full()
@@ -874,7 +874,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
     let show_pomo = pm.enabled && pm.display != "detached" && (pm.show_when_idle || inp.pomo.phase != crate::pomodoro::Phase::Idle);
     let clocks_list_full = |w: f32| view_cards::clocks_list_block(&c, inp, w);
     let clocks_list = |w: f32| slot(Card::Clocks, w, &clocks_list_full);
-    let checklist_full = |w: f32| view_cards::checklist_block(&c, w);
+    let checklist_full = |w: f32| view_cards::checklist_block(&c, inp.local_now.date(), w);
     let checklist = |w: f32| slot(Card::Checklist, w, &checklist_full);
 
     let mut shapes = vec![];
@@ -890,7 +890,8 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
         if v.show_calendar {
             cards.push(if v.mode_calendar_agenda() { &agenda } else { &grid_only });
         }
-        if pm.enabled && pm.display != "detached" {
+        // «Показывать таймер, когда он не запущен» действует и здесь (раньше карточка была всегда)
+        if show_pomo {
             cards.push(&pomo);
         }
         if v.show_checklist {
@@ -964,15 +965,177 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
     Scene { shapes, size: (size + vec2(MARGIN, MARGIN) * 2.0).ceil(), hits }
 }
 
+/// Общее для тестов сцены (view, view_cal, view_cards): контекст egui со шрифтами без чтения системы,
+/// входные данные с постоянной датой и разбор сцены — тексты и области кликов.
 #[cfg(test)]
-mod tests {
+pub(crate) mod testkit {
     use super::*;
-    use crate::config::ClockEntry;
+    use crate::tasks::Note;
+    use crate::view_cards::Card;
+    use chrono::TimeZone;
+    use std::collections::HashSet;
+
+    /// Контекст egui: семейства «w300…w800» и значки указывают на встроенный шрифт egui (системные шрифты
+    /// тестам не нужны — проверяется поведение, а не вид).
+    pub fn egui_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        let mut defs = egui::FontDefinitions::default();
+        let base = defs.families[&egui::FontFamily::Proportional].clone();
+        for w in crate::fonts::WEIGHTS {
+            defs.families.insert(weight_family(w), base.clone());
+        }
+        defs.families.insert(icons(), base);
+        ctx.set_fonts(defs);
+        // текстуры шрифтов загружать некуда — их изменения просто отбрасываются
+        ctx.run_pass(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        ctx
+    }
+
+    /// Среда, 2 декабря 2026: в UTC 09:00, в Москве (основной пояс) 12:00.
+    pub fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 2).unwrap()
+    }
+
+    pub fn day(m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, m, d).unwrap()
+    }
+
+    pub struct Fx {
+        pub egui: egui::Context,
+        pub cfg: AppConfig,
+        pub m3: M3,
+        pub snap: Snapshot,
+        pub pomo: crate::pomodoro::State,
+        pub expanded: HashSet<Card>,
+        pub now: DateTime<Utc>,
+        pub local_now: NaiveDateTime,
+        pub selected: NaiveDate,
+        pub month: (i32, u32),
+        pub now_ms: i64,
+        pub en: bool,
+    }
+
+    impl Fx {
+        pub fn new() -> Self {
+            let mut cfg = AppConfig::default();
+            cfg.local.time_zone = "Europe/Moscow".into();
+            cfg.clocks = vec![crate::config::ClockEntry { id: "t".into(), time_zone: "Asia/Tokyo".into(), label: String::new() }];
+            let now = Utc.with_ymd_and_hms(2026, 12, 2, 9, 0, 0).unwrap();
+            Fx {
+                egui: egui_ctx(),
+                cfg,
+                m3: M3::build("#3F51B5", false),
+                snap: Snapshot::default(),
+                pomo: Default::default(),
+                expanded: HashSet::new(),
+                now,
+                local_now: today().and_hms_opt(12, 0, 0).unwrap(),
+                selected: today(),
+                month: (2026, 12),
+                now_ms: now.timestamp_millis(),
+                en: false,
+            }
+        }
+
+        pub fn input(&self) -> Input<'_> {
+            Input { cfg: &self.cfg, m3: &self.m3, now: self.now, local_now: self.local_now, en: self.en, snap: &self.snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms: self.now_ms, expanded: &self.expanded }
+        }
+
+        pub fn scene(&self) -> Scene {
+            build(&self.egui, &self.input())
+        }
+
+        pub fn card(&self, kind: Card) -> Scene {
+            build_card(&self.egui, &self.input(), kind)
+        }
+
+        /// Контекст рисования блока: в окне виджета или в окне отдельной карточки.
+        pub fn ctx(&self, card_window: bool) -> Ctx<'_> {
+            Ctx { egui: &self.egui, cfg: &self.cfg, m: &self.m3, en: self.en, text_alpha: self.cfg.theme.text_opacity / 100.0, card_window }
+        }
+
+        pub fn cal(&self) -> CalInput<'_> {
+            CalInput { snap: &self.snap, now: self.local_now, selected: self.selected, month: self.month, pomo: &self.pomo }
+        }
+
+        /// Задача на день `d`.
+        pub fn add_note(&mut self, d: NaiveDate, n: Note) {
+            let notes = &mut self.snap.notes;
+            notes.entry(crate::tasks::date_key(d)).or_default().push(n);
+        }
+
+        /// Только этот блок в основном виджете (раскладка «Часы + сетка месяца»).
+        pub fn only(&mut self, clocks: bool, calendar: bool, pomodoro: bool) {
+            self.cfg.view.show_clocks = clocks;
+            self.cfg.view.show_calendar = calendar;
+            self.cfg.pomodoro.enabled = pomodoro;
+        }
+    }
+
+    pub fn note(id: &str, text: &str) -> Note {
+        Note { id: id.into(), text: text.into(), ..Default::default() }
+    }
+
+    pub fn timed(id: &str, text: &str, from: &str, to: &str) -> Note {
+        Note { time: Some(from.into()), end_time: Some(to.into()), ..note(id, text) }
+    }
+
+    /// Тексты сцены в порядке рисования.
+    pub fn texts(shapes: &[Shape]) -> Vec<String> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn has_text(shapes: &[Shape], needle: &str) -> bool {
+        texts(shapes).iter().any(|t| t.contains(needle))
+    }
+
+    /// Номер первой строки с `needle` (для проверки порядка).
+    pub fn pos_of(shapes: &[Shape], needle: &str) -> usize {
+        texts(shapes).iter().position(|t| t.contains(needle)).unwrap_or_else(|| panic!("нет «{needle}» в {:?}", texts(shapes)))
+    }
+
+    /// Цвет, которым нарисован текст с `needle`.
+    pub fn text_color(shapes: &[Shape], needle: &str) -> Color32 {
+        shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Text(t) if t.galley.text().contains(needle) => t.override_text_color,
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("нет «{needle}»"))
+    }
 
     /// Что сработает от клика в точке `p` — первая область, как в app.rs
-    fn click(hits: &[(Rect, Action)], p: Pos2) -> Option<Action> {
+    pub fn click(hits: &[(Rect, Action)], p: Pos2) -> Option<Action> {
         hits.iter().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone())
     }
+
+    /// Куда кликнуть, чтобы сработало `a`: середина его области, если её не перекрывает другая.
+    pub fn spot(hits: &[(Rect, Action)], a: &Action) -> Option<Pos2> {
+        hits.iter().filter(|(_, x)| x == a).map(|(r, _)| r.center()).find(|p| click(hits, *p).as_ref() == Some(a))
+    }
+
+    /// Действие доступно кликом.
+    pub fn can(hits: &[(Rect, Action)], a: &Action) -> bool {
+        spot(hits, a).is_some()
+    }
+
+    pub fn count(hits: &[(Rect, Action)], f: impl Fn(&Action) -> bool) -> usize {
+        hits.iter().filter(|(_, a)| f(a)).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+    use crate::config::ClockEntry;
 
     #[test]
     fn clicks_toggle_does_not_steal_badge_clicks() {
@@ -1037,5 +1200,436 @@ mod tests {
         assert_eq!(all.len(), 2);
         // «local» — основной пояс из настроек
         assert_eq!((all[0].time_zone.as_str(), all[0].is_local, all[0].name.as_str()), ("Europe/Helsinki", true, "Хельсинки"));
+    }
+
+    use crate::pomodoro::{Cmd, Phase};
+    use crate::tasks::Note;
+    use crate::view_cards::Card;
+    use chrono::TimeZone;
+
+    fn sel(d: NaiveDate) -> Action {
+        Action::SelectDay(d)
+    }
+
+    #[test]
+    fn scaled_block_scales_its_click_areas() {
+        let b = Block { shapes: vec![], size: vec2(100.0, 50.0), hits: vec![(Rect::from_min_size(pos2(10.0, 10.0), vec2(20.0, 20.0)), Action::ThisMonth)] };
+        let same = Block { shapes: vec![], size: b.size, hits: b.hits.clone() }.scaled(1.0);
+        assert_eq!((same.size, same.hits[0].0), (b.size, b.hits[0].0));
+        let big = b.scaled(1.5);
+        assert_eq!(big.size, vec2(150.0, 75.0));
+        assert_eq!(click(&big.hits, pos2(40.0, 40.0)), Some(Action::ThisMonth), "та же кнопка — на увеличенном месте");
+        // блок, перенесённый в общий список, кликается на новом месте
+        let (mut shapes, mut hits) = (vec![], vec![]);
+        big.widen(400.0).place(vec2(100.0, 0.0), &mut shapes, &mut hits);
+        assert_eq!(click(&hits, pos2(140.0, 40.0)), Some(Action::ThisMonth));
+        assert_eq!(click(&hits, pos2(40.0, 40.0)), None);
+        assert_eq!(Block::empty().size, Vec2::ZERO);
+    }
+
+    #[test]
+    fn clicks_toggle_and_handles_stay_inside_the_window() {
+        for (size, inset, radius) in [(vec2(300.0, 200.0), MARGIN, 24.0), (vec2(120.0, 40.0), 0.0, 0.0), (vec2(120.0, 40.0), 0.0, 255.0)] {
+            let c = badge_center(size, inset, radius);
+            let area = Rect::from_min_size(Pos2::ZERO, size);
+            // значок целиком в окне, в правом нижнем углу
+            assert!(area.shrink(6.5).contains(c) && c.x > size.x - 10.0 && c.y > size.y - 10.0, "{size:?} {c:?}");
+        }
+        // состояние значка видно: при «кликах сквозь» — волны вокруг точки, при наведении — подсветка
+        let m = M3::build("#3F51B5", false);
+        let c = pos2(10.0, 10.0);
+        assert!(touch_badge(c, true, &m, false).len() > touch_badge(c, false, &m, false).len());
+        assert!(touch_badge(c, false, &m, true).len() > touch_badge(c, false, &m, false).len());
+
+        // ручка отдельной карточки — сверху по центру, внутри карточки, даже у очень маленькой
+        for size in [vec2(300.0, 200.0), vec2(40.0, 8.0)] {
+            let h = card_handle(size);
+            let area = Rect::from_min_size(Pos2::ZERO, size);
+            assert!(area.contains_rect(h) && h.min.y == 0.0 && (h.center().x - size.x / 2.0).abs() < 0.01);
+            assert!(h.contains(handle_bar(h).center()));
+        }
+        // ручка общей подложки — в нижнем поле, под карточками
+        let h = widget_handle(vec2(300.0, 200.0));
+        assert!(h.min.y >= 200.0 - MARGIN && h.max.y <= 200.0);
+    }
+
+    #[test]
+    fn card_window_corners_follow_the_window() {
+        let mut fx = Fx::new();
+        for (corners, r) in [("square", 0.0), ("small", 4.0), ("round", 8.0)] {
+            fx.cfg.theme.panel_corners = corners.into();
+            assert_eq!(window_corner(&fx.cfg), r);
+            // в окне карточки скругление не больше, чем у окна (иначе по углам видно стекло); в виджете — как задано
+            assert_eq!(fx.ctx(true).corner(24.0), r as u8);
+            assert_eq!(fx.ctx(false).corner(24.0), 24);
+        }
+        // пустая строка не ломает выравнивание по центру
+        let g = fx.ctx(false).galley("", 14.0, 400);
+        assert_eq!(ink_center(&g), g.size() / 2.0);
+    }
+
+    #[test]
+    fn clock_cards_show_city_time_date_and_difference() {
+        let mut fx = Fx::new();
+        fx.only(true, false, false);
+        fx.cfg.clocks.push(ClockEntry { id: "la".into(), time_zone: "America/Los_Angeles".into(), label: String::new() });
+        for mode in ["column", "row", "grid"] {
+            fx.cfg.layout.mode = mode.into();
+            let s = fx.scene();
+            // Москва 12:00, Токио 18:00, Лос-Анджелес 01:00 — у всех город и время с секундами
+            for t in ["Москва", "Токио", "Лос-Анджелес", "12:00", "18:00", "01:00", ":00"] {
+                assert!(has_text(&s.shapes, t), "{mode}: нет {t} в {:?}", texts(&s.shapes));
+            }
+            // день и ночь, разница с основным поясом; у основных часов разницы нет
+            assert!(has_text(&s.shapes, "\u{E706}") && has_text(&s.shapes, "\u{E708}"));
+            assert!(has_text(&s.shapes, &tc::format_diff(360, false)) && has_text(&s.shapes, &tc::format_diff(-660, false)));
+            assert!(!texts(&s.shapes).contains(&tc::format_diff(0, false)));
+            assert!(has_text(&s.shapes, &tc::format_date(fx.now, "Europe/Moscow", false)));
+            assert!(s.hits.is_empty(), "часы не кликаются — за них тянут виджет");
+        }
+        // «Вчера» / «Завтра» — только когда день другой (в 09:00 UTC везде 2 декабря)
+        let (yesterday, tomorrow) = (tc::day_relation_label(-1, false), tc::day_relation_label(1, false));
+        let s = fx.scene();
+        assert!(!has_text(&s.shapes, &yesterday) && !has_text(&s.shapes, &tomorrow));
+        fx.now = Utc.with_ymd_and_hms(2026, 12, 2, 20, 0, 0).unwrap();
+        assert!(has_text(&fx.scene().shapes, &tomorrow), "в Токио уже 3-е");
+        fx.now = Utc.with_ymd_and_hms(2026, 12, 2, 22, 0, 0).unwrap();
+        assert!(has_text(&fx.scene().shapes, &yesterday), "в Москве 3-е, в Лос-Анджелесе ещё 2-е");
+    }
+
+    #[test]
+    fn clock_card_parts_follow_format_settings() {
+        let mut fx = Fx::new();
+        fx.only(true, false, false);
+        fx.m3 = M3::build("#3F51B5", true);
+        fx.now = Utc.with_ymd_and_hms(2026, 12, 2, 20, 0, 0).unwrap();
+        fx.cfg.format.hour12 = true;
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "11:00") && has_text(&s.shapes, "PM") && has_text(&s.shapes, "\u{E708}"));
+        // только разница — шапка без значка и города; основные часы — первый город, не местные
+        fx.cfg.format.show_day_night = false;
+        fx.cfg.format.show_city = false;
+        fx.cfg.local.show = false;
+        assert!(has_text(&fx.scene().shapes, &tc::format_diff(360, false)));
+        fx.cfg.local.show = true;
+        // всё лишнее выключено — остаётся только время
+        let f = &mut fx.cfg.format;
+        (f.hour12, f.show_seconds, f.show_date, f.show_diff, f.show_day_night, f.show_city) = (false, false, false, false, false, false);
+        fx.cfg.layout.emphasize_main = false;
+        let t = texts(&fx.scene().shapes);
+        assert_eq!(t, vec!["23:00", "05:00"]);
+        // только город и разница — шапка без значка
+        fx.cfg.format.show_diff = true;
+        fx.cfg.format.show_city = true;
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Токио") && !has_text(&s.shapes, "\u{E708}"));
+        // только значок без города
+        fx.cfg.format.show_city = false;
+        fx.cfg.format.show_diff = false;
+        fx.cfg.format.show_day_night = true;
+        assert!(has_text(&fx.scene().shapes, "\u{E708}"));
+    }
+
+    #[test]
+    fn grid_of_clocks_shows_every_city_even_with_one_column() {
+        let mut fx = Fx::new();
+        fx.only(true, false, false);
+        fx.cfg.layout.mode = "grid".into();
+        fx.cfg.layout.grid_columns = 0;
+        fx.cfg.clocks.push(ClockEntry { id: "l".into(), time_zone: "Europe/London".into(), label: "Офис".into() });
+        let s = fx.scene();
+        assert!(["Москва", "Токио", "Офис"].iter().all(|t| has_text(&s.shapes, t)));
+        // без выделения основных часов все идут сеткой
+        fx.cfg.layout.emphasize_main = false;
+        fx.cfg.layout.grid_columns = 5;
+        let s = fx.scene();
+        assert!(["Москва", "Токио", "Офис"].iter().all(|t| has_text(&s.shapes, t)));
+    }
+
+    #[test]
+    fn no_clocks_and_no_blocks_explain_what_to_do() {
+        let mut fx = Fx::new();
+        fx.only(true, false, false);
+        fx.cfg.local.show = false;
+        fx.cfg.clocks.clear();
+        assert!(has_text(&fx.scene().shapes, "Нет часов"));
+        fx.only(false, false, false);
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Все блоки скрыты") && s.hits.is_empty());
+        fx.en = true;
+        assert!(has_text(&fx.scene().shapes, "hidden"));
+    }
+
+    #[test]
+    fn month_layout_grid_selects_days_and_switches_months() {
+        let mut fx = Fx::new();
+        let s = fx.scene();
+        // все дни сетки (с соседними месяцами) кликаются
+        assert_eq!(count(&s.hits, |a| matches!(a, Action::SelectDay(_))), 42);
+        for a in [sel(today()), sel(day(12, 31)), sel(day(11, 30)), Action::PrevMonth, Action::NextMonth, Action::ThisMonth] {
+            assert!(can(&s.hits, &a), "{a:?}");
+        }
+        assert!(has_text(&s.shapes, "Декабрь 2026"));
+        // под сеткой — дела выбранного дня; пустой день — «Свободный день», клик открывает задачи
+        assert!(has_text(&s.shapes, "Свободный день") && can(&s.hits, &Action::OpenTasks(today())));
+        // список под сеткой можно выключить
+        fx.cfg.calendar.show_day_list = false;
+        let s = fx.scene();
+        assert!(!has_text(&s.shapes, "Свободный день") && !can(&s.hits, &Action::OpenTasks(today())));
+    }
+
+    #[test]
+    fn agenda_and_split_layouts() {
+        let mut fx = Fx::new();
+        fx.add_note(today(), note("a", "Позвонить"));
+        fx.cfg.view.mode = "agenda".into();
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Повестка") && has_text(&s.shapes, "Позвонить"));
+        assert_eq!(count(&s.hits, |a| matches!(a, Action::SelectDay(_))), 0, "в повестке нет сетки");
+        // сбоку от часов — то же содержимое
+        fx.cfg.view.blocks = "side".into();
+        assert!(has_text(&fx.scene().shapes, "Позвонить"));
+        // часы списком — и в этой раскладке
+        fx.cfg.view.free_clocks = "list".into();
+        fx.m3 = M3::build("#3F51B5", true);
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Часы") && has_text(&s.shapes, "Токио"));
+        fx.cfg.view.free_clocks = "cards".into();
+
+        // Split View: сетка и дела выбранного дня с «+»
+        fx.cfg.view.mode = "split".into();
+        fx.selected = day(12, 10);
+        let s = fx.scene();
+        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::OpenTasks(day(12, 10))));
+        assert!(has_text(&s.shapes, "Заметок на этот день нет"));
+        // без часов — сетка и дела всё равно рядом
+        fx.cfg.view.show_clocks = false;
+        let s = fx.scene();
+        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::OpenTasks(day(12, 10))));
+    }
+
+    #[test]
+    fn split_view_with_calendar_badge() {
+        let mut fx = Fx::new();
+        fx.cfg.view.mode = "split".into();
+        fx.cfg.badges.calendar.on = true;
+        let s = fx.scene();
+        // свёрнут: один бейдж вместо сетки и списка
+        assert_eq!(count(&s.hits, |a| matches!(a, Action::SelectDay(_))), 0);
+        assert!(can(&s.hits, &Action::ExpandBadge(Card::Calendar)));
+        // раскрыт: сетка, дела дня и кнопка «свернуть»
+        fx.expanded.insert(Card::Calendar);
+        let s = fx.scene();
+        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::CollapseBadge(Card::Calendar)));
+        assert!(has_text(&s.shapes, "Свободный день") || has_text(&s.shapes, "Заметок на этот день нет"));
+        assert!(!can(&s.hits, &Action::ExpandBadge(Card::Calendar)));
+    }
+
+    #[test]
+    fn badges_collapse_and_expand_every_block() {
+        let mut fx = Fx::new();
+        fx.cfg.pomodoro.enabled = true;
+        for kind in [Card::Clocks, Card::Calendar, Card::Pomodoro] {
+            match kind {
+                Card::Clocks => fx.cfg.badges.clocks.on = true,
+                Card::Calendar => fx.cfg.badges.calendar.on = true,
+                _ => fx.cfg.badges.pomodoro.on = true,
+            }
+        }
+        let s = fx.scene();
+        for kind in [Card::Clocks, Card::Calendar, Card::Pomodoro] {
+            assert!(can(&s.hits, &Action::ExpandBadge(kind)), "{kind:?}");
+        }
+        assert!(!can(&s.hits, &Action::Pomodoro(Cmd::Toggle)), "свёрнутый таймер — только бейдж");
+        fx.expanded.insert(Card::Pomodoro);
+        let s = fx.scene();
+        assert!(can(&s.hits, &Action::Pomodoro(Cmd::Toggle)) && can(&s.hits, &Action::CollapseBadge(Card::Pomodoro)));
+    }
+
+    #[test]
+    fn card_scale_enlarges_the_card_and_its_buttons() {
+        let mut fx = Fx::new();
+        fx.only(false, true, false);
+        let width = |s: &Scene| s.hits.iter().find(|(_, a)| *a == sel(today())).unwrap().0.width();
+        let normal = width(&fx.scene());
+        fx.cfg.card_scale.calendar = 150.0;
+        let s = fx.scene();
+        assert!((width(&s) - normal * 1.5).abs() < 0.5);
+        assert!(can(&s.hits, &sel(today())) && can(&s.hits, &Action::NextMonth));
+    }
+
+    #[test]
+    fn pomodoro_card_buttons_follow_the_timer_state() {
+        let mut fx = Fx::new();
+        fx.only(false, false, true);
+        // не запущен: 25:00, «Готов к фокусу», пропустить и сбросить нечего
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "25:00") && has_text(&s.shapes, "ГОТОВ К ФОКУСУ") && has_text(&s.shapes, "Классика 25/5"));
+        assert!(can(&s.hits, &Action::Pomodoro(Cmd::Toggle)));
+        assert!(!can(&s.hits, &Action::Pomodoro(Cmd::Skip)) && !can(&s.hits, &Action::Pomodoro(Cmd::Reset)));
+        // идёт фокус на задаче: осталось 15:00, видно задачу, работают все кнопки
+        fx.pomo = crate::pomodoro::State { phase: Phase::Work, running: true, started_at: fx.now_ms - 10 * 60_000, duration: 25 * 60_000, task: "Отчёт".into(), ..Default::default() };
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "15:00") && has_text(&s.shapes, "ФОКУС") && has_text(&s.shapes, "Отчёт"));
+        assert!(has_text(&s.shapes, "\u{E769}"), "идёт — кнопка паузы");
+        for cmd in [Cmd::Toggle, Cmd::Skip, Cmd::Reset] {
+            assert!(can(&s.hits, &Action::Pomodoro(cmd)), "{cmd:?}");
+        }
+        // перерыв
+        fx.pomo.phase = Phase::Short;
+        fx.pomo.running = false;
+        assert!(has_text(&fx.scene().shapes, "КОРОТКИЙ ПЕРЕРЫВ"));
+        // Flowtime не запущен — секундомер с нуля
+        fx.pomo = Default::default();
+        fx.cfg.pomodoro.profile_id = "flowtime".into();
+        assert!(has_text(&fx.scene().shapes, "00:00"));
+    }
+
+    #[test]
+    fn pomodoro_card_hides_when_idle_or_detached() {
+        let mut fx = Fx::new();
+        fx.only(true, false, true);
+        fx.cfg.pomodoro.show_when_idle = false;
+        assert!(!can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)), "не запущен — не показывается");
+        fx.pomo = crate::pomodoro::State { phase: Phase::Work, running: true, started_at: fx.now_ms, duration: 25 * 60_000, ..Default::default() };
+        assert!(can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)));
+        // в Split View и «справа от часов» — в правой колонке, но тоже есть
+        fx.cfg.view.blocks = "side".into();
+        assert!(can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)));
+        fx.cfg.pomodoro.display = "detached".into();
+        assert!(!can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)), "отдельным окном — не в виджете");
+    }
+
+    #[test]
+    fn simple_pomodoro_ring_has_plus_minus_and_phase_switch() {
+        let mut fx = Fx::new();
+        fx.only(false, false, true);
+        fx.cfg.view.free_pomodoro = "simple".into();
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "25:00") && has_text(&s.shapes, "Фокус") && has_text(&s.shapes, "Перерыв"));
+        for cmd in [Cmd::Toggle, Cmd::Plus, Cmd::Minus, Cmd::Focus, Cmd::Break] {
+            assert!(can(&s.hits, &Action::Pomodoro(cmd)), "{cmd:?}");
+        }
+        // перерыв идёт: оставшееся время и кнопка паузы
+        fx.pomo = crate::pomodoro::State { phase: Phase::Short, running: true, started_at: fx.now_ms - 60_000, duration: 5 * 60_000, ..Default::default() };
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "04:00") && has_text(&s.shapes, "\u{E769}"));
+        // Flowtime — без «−» и «+»: длительности нет
+        fx.cfg.pomodoro.profile_id = "flowtime".into();
+        let s = fx.scene();
+        assert!(!can(&s.hits, &Action::Pomodoro(Cmd::Plus)) && !can(&s.hits, &Action::Pomodoro(Cmd::Minus)));
+    }
+
+    #[test]
+    fn cards_in_a_row_show_enabled_cards() {
+        let mut fx = Fx::new();
+        fx.cfg.view.mode = "cards".into();
+        fx.cfg.pomodoro.enabled = true;
+        fx.cfg.checklist.items = vec![crate::config::ChecklistItem { id: "1".into(), text: "Молоко".into(), done: false }];
+        let s = fx.scene();
+        // часы списком, сетка месяца, Pomodoro и чек-лист
+        assert!(has_text(&s.shapes, "Часы") && has_text(&s.shapes, "Токио") && has_text(&s.shapes, "Молоко"));
+        for a in [sel(today()), Action::Pomodoro(Cmd::Toggle), Action::ToggleCheck("1".into())] {
+            assert!(can(&s.hits, &a), "{a:?}");
+        }
+        // календарь повесткой
+        fx.cfg.view.cards_calendar = "agenda".into();
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Повестка") && !can(&s.hits, &sel(today())));
+        // всё выключено — подсказка
+        fx.cfg.view.show_checklist = false;
+        fx.only(false, false, false);
+        assert!(has_text(&fx.scene().shapes, "Все блоки скрыты"));
+    }
+
+    #[test]
+    fn cards_in_a_row_respect_show_timer_when_idle() {
+        // «Показывать таймер, когда он не запущен» выключено — в «Карточках в ряд» таймера без дела тоже нет
+        let mut fx = Fx::new();
+        fx.cfg.view.mode = "cards".into();
+        fx.cfg.pomodoro.enabled = true;
+        fx.cfg.pomodoro.show_when_idle = false;
+        assert!(!can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)));
+        fx.pomo = crate::pomodoro::State { phase: Phase::Work, running: true, started_at: fx.now_ms, duration: 25 * 60_000, ..Default::default() };
+        assert!(can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)));
+        fx.cfg.pomodoro.display = "detached".into();
+        assert!(!can(&fx.scene().hits, &Action::Pomodoro(Cmd::Toggle)), "отдельным окном — не в ряду");
+    }
+
+    #[test]
+    fn pill_shows_time_and_enabled_extras_and_has_no_clicks() {
+        let mut fx = Fx::new();
+        fx.cfg.view.mode = "pill".into();
+        fx.add_note(today(), timed("a", "Созвон с командой", "15:00", "16:00"));
+        fx.add_note(today(), Note { done: true, ..note("b", "Готово") });
+        let s = fx.scene();
+        // одна зона, основная — время без подписи; дата, неделя, одно открытое дело, ближайшее событие
+        let t = texts(&s.shapes);
+        assert!(t.contains(&"12:00:00".to_string()), "{t:?}");
+        assert!(!has_text(&s.shapes, "Москва"));
+        assert!(has_text(&s.shapes, "нед. 49") && has_text(&s.shapes, "дел: 1") && has_text(&s.shapes, "Созвон с командой"));
+        assert!(has_text(&s.shapes, &crate::calendar::short_date(today(), false)));
+        assert!(s.hits.is_empty(), "за капсулу её перетаскивают");
+        // все зоны — с подписями; 12-часовой формат; таймер идёт
+        fx.cfg.compact.display = "all".into();
+        fx.cfg.format.hour12 = true;
+        fx.cfg.compact.show_seconds = false;
+        fx.cfg.pomodoro.enabled = true;
+        fx.pomo = crate::pomodoro::State { phase: Phase::Long, running: true, started_at: fx.now_ms, duration: 15 * 60_000, ..Default::default() };
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Москва") && has_text(&s.shapes, "12:00 PM") && has_text(&s.shapes, "Длинный перерыв 15:00"));
+        // фокус идёт; ближайших событий нет — части нет
+        fx.pomo.phase = Phase::Work;
+        fx.snap.notes.clear();
+        fx.m3 = M3::build("#3F51B5", true);
+        let s = fx.scene();
+        assert!(has_text(&s.shapes, "Фокус 15:00") && !has_text(&s.shapes, "Созвон"));
+        // всё лишнее выключено, столбиком
+        let cm = &mut fx.cfg.compact;
+        (cm.show_date, cm.show_week, cm.show_tasks, cm.show_next_event, cm.vertical, cm.display) = (false, false, false, false, true, "single".into());
+        fx.cfg.pomodoro.enabled = false;
+        fx.cfg.format.hour12 = false;
+        assert_eq!(texts(&fx.scene().shapes), vec!["12:00"]);
+        // нет открытых дел — числа дел нет
+        fx.cfg.compact.show_tasks = true;
+        fx.snap.notes.clear();
+        assert_eq!(texts(&fx.scene().shapes), vec!["12:00"]);
+        // столбиком с датой — время над датой
+        fx.cfg.compact.show_date = true;
+        assert_eq!(texts(&fx.scene().shapes), vec!["12:00".to_string(), crate::calendar::short_date(today(), false)]);
+    }
+
+    #[test]
+    fn free_cards_build_each_card_window() {
+        let mut fx = Fx::new();
+        fx.cfg.pomodoro.enabled = true;
+        fx.cfg.checklist.items = vec![crate::config::ChecklistItem { id: "1".into(), text: "Молоко".into(), done: false }];
+        let clocks = fx.card(Card::Clocks);
+        assert!(has_text(&clocks.shapes, "Москва") && has_text(&clocks.shapes, "Токио"));
+        fx.cfg.view.free_clocks = "list".into();
+        assert!(has_text(&fx.card(Card::Clocks).shapes, "Часы"));
+        assert!(can(&fx.card(Card::Calendar).hits, &sel(today())));
+        fx.cfg.view.cards_calendar = "agenda".into();
+        assert!(has_text(&fx.card(Card::Calendar).shapes, "Повестка"));
+        assert!(!can(&fx.card(Card::Pomodoro).hits, &Action::Pomodoro(Cmd::Skip)));
+        assert!(can(&fx.card(Card::Pomodoro).hits, &Action::Pomodoro(Cmd::Toggle)));
+        fx.cfg.view.free_pomodoro = "simple".into();
+        assert!(can(&fx.card(Card::Pomodoro).hits, &Action::Pomodoro(Cmd::Plus)));
+        assert!(can(&fx.card(Card::Checklist).hits, &Action::ToggleCheck("1".into())));
+    }
+
+    #[test]
+    fn free_card_badge_expands_and_collapses() {
+        let mut fx = Fx::new();
+        fx.cfg.badges.clocks.on = true;
+        let s = fx.card(Card::Clocks);
+        // свёрнут — всё окно один бейдж
+        assert_eq!(s.hits.len(), 1);
+        assert_eq!(click(&s.hits, (s.size / 2.0).to_pos2()), Some(Action::ExpandBadge(Card::Clocks)));
+        fx.expanded.insert(Card::Clocks);
+        fx.cfg.card_scale.clocks = 120.0;
+        let s = fx.card(Card::Clocks);
+        assert_eq!(s.hits[0].1, Action::CollapseBadge(Card::Clocks));
+        assert!(can(&s.hits, &Action::CollapseBadge(Card::Clocks)) && has_text(&s.shapes, "Токио"));
     }
 }

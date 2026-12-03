@@ -46,7 +46,8 @@ fn fit(c: &Ctx, text: &str, size: f32, weight: u32, max: f32) -> std::sync::Arc<
 fn item_row(c: &Ctx, ci: &CalInput, it: &AgendaItem, origin: Pos2, width: f32, today: bool, out: &mut Vec<Shape>, hits: &mut Vec<(Rect, Action)>) -> f32 {
     let m = c.m;
     let f = fs(c);
-    let past = today && agenda::is_past(it, ci.now);
+    // просроченная задача из прошлого дня «прошедшей» не считается: её выделяет красный, приглушать её нельзя
+    let past = today && !it.overdue && agenda::is_past(it, ci.now);
     // закончившееся событие — приглушённо; выполненное — зачёркнуто и бледнее
     let k = if it.done { 0.5 } else if past { 0.5 } else { 1.0 };
     let box_size = f + 4.0;
@@ -203,10 +204,14 @@ pub fn selected_day_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
         c.text(&mut shapes, pos2(0.0, y), &g, col);
         y += g.size().y + 4.0;
     }
-    if items.is_empty() && special.is_none() {
-        let g = c.galley(translate("Свободный день", c.en), f, 400);
-        c.text(&mut shapes, pos2(0.0, y), &g, m.on_surface_variant);
-        y += g.size().y;
+    if items.is_empty() {
+        if special.is_none() {
+            let g = c.galley(translate("Свободный день", c.en), f, 400);
+            c.text(&mut shapes, pos2(0.0, y), &g, m.on_surface_variant);
+            y += g.size().y;
+        }
+        // дел нет — клик по списку открывает окно задач на этом дне (и в праздник тоже: иначе добавить дело
+        // отсюда было нельзя)
         hits.push((Rect::from_min_size(pos2(0.0, 0.0), vec2(width, y + 6.0)), Action::OpenTasks(ci.selected)));
     }
     for it in items.iter().take(5) {
@@ -305,4 +310,208 @@ pub fn day_panel(c: &Ctx, ci: &CalInput, width: f32) -> Block {
         y += item_row(c, ci, it, pos2(0.0, y), width, today, &mut shapes, &mut hits) + 2.0;
     }
     Block { shapes, size: vec2(width, y), hits }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::production::DayInfo;
+    use crate::tasks::{Note, Repeat};
+    use crate::view::testkit::*;
+    use chrono::Duration;
+
+    fn special(fx: &mut Fx, list: &[(NaiveDate, DayKind, &'static str)]) {
+        fx.snap.special = std::sync::Arc::new(list.iter().map(|(d, kind, name)| (*d, DayInfo { kind: *kind, name })).collect());
+    }
+
+    fn ext(title: &str, from: NaiveDateTime, to: NaiveDateTime) -> agenda::ExtEvent {
+        agenda::ExtEvent { id: title.into(), source_id: "s".into(), title: title.into(), start: from, end: to, all_day: false, description: String::new(), location: String::new(), url: String::new() }
+    }
+
+    fn at(d: NaiveDate, h: u32) -> NaiveDateTime {
+        d.and_hms_opt(h, 0, 0).unwrap()
+    }
+
+    /// Сегодня (12:00): прошедшее, идущее позже, на весь день, выполненное и внешнее событие.
+    fn busy_today(fx: &mut Fx) {
+        fx.add_note(today(), timed("m", "Утро", "09:00", "10:00"));
+        fx.add_note(today(), timed("l", "Обед", "13:00", "14:00"));
+        fx.add_note(today(), note("w", "Весь день"));
+        fx.add_note(today(), Note { done: true, ..note("d", "Сделано") });
+        fx.snap.external.push(ext("Встреча", at(today(), 15), at(today(), 16)));
+    }
+
+    #[test]
+    fn month_grid_selects_days_and_flips_months() {
+        let mut fx = Fx::new();
+        fx.selected = day(12, 10);
+        let g = month_grid(&fx.ctx(false), &fx.cal());
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 42, "6 недель вместе с соседними месяцами");
+        for a in [Action::SelectDay(day(11, 30)), Action::SelectDay(today()), Action::SelectDay(day(12, 10)), Action::ThisMonth, Action::PrevMonth, Action::NextMonth] {
+            assert!(can(&g.hits, &a), "{a:?}");
+        }
+        assert!(has_text(&g.shapes, "Декабрь 2026") && has_text(&g.shapes, "пн"));
+        // номера недель — по настройке
+        assert!(texts(&g.shapes).contains(&"49".to_string()));
+        fx.cfg.calendar.show_week_numbers = false;
+        fx.cfg.calendar.show_adjacent = false;
+        let g = month_grid(&fx.ctx(false), &fx.cal());
+        assert!(!texts(&g.shapes).contains(&"49".to_string()));
+        // без соседних месяцев — только 31 день декабря
+        assert_eq!(count(&g.hits, |a| matches!(a, Action::SelectDay(_))), 31);
+        assert!(!can(&g.hits, &Action::SelectDay(day(11, 30))));
+        // другой месяц
+        fx.month = (2027, 1);
+        fx.en = true;
+        let g = month_grid(&fx.ctx(false), &fx.cal());
+        assert!(has_text(&g.shapes, "January 2027") && can(&g.hits, &Action::SelectDay(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap())));
+    }
+
+    #[test]
+    fn month_grid_marks_special_days_and_busy_days() {
+        let mut fx = Fx::new();
+        special(&mut fx, &[(day(12, 7), DayKind::Holiday, "Праздник"), (day(12, 8), DayKind::DayOff, "Выходной"), (day(12, 9), DayKind::Short, "Сокращённый день"), (day(12, 12), DayKind::Workday, "Рабочая суббота"), (day(11, 30), DayKind::Short, "Сокращённый день")]);
+        busy_today(&mut fx);
+        fx.add_note(day(11, 30), note("n", "В соседнем месяце"));
+        fx.snap.external.push(ext("Событие", at(day(11, 30), 10), at(day(11, 30), 11)));
+        let g = month_grid(&fx.ctx(false), &fx.cal());
+        // особые и занятые дни выбираются так же, как обычные
+        for d in [day(12, 7), day(12, 8), day(12, 9), day(12, 12), day(11, 30), today()] {
+            assert!(can(&g.hits, &Action::SelectDay(d)), "{d}");
+        }
+    }
+
+    #[test]
+    fn todays_list_live_first_then_past_then_done() {
+        let mut fx = Fx::new();
+        busy_today(&mut fx);
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        // идущие и предстоящие → закончившиеся → выполненные
+        assert!(pos_of(&l.shapes, "Весь день") < pos_of(&l.shapes, "Обед"));
+        assert!(pos_of(&l.shapes, "Встреча") < pos_of(&l.shapes, "Утро"));
+        assert!(pos_of(&l.shapes, "Утро") < pos_of(&l.shapes, "Сделано"));
+        // закончившееся — приглушённо
+        assert!(text_color(&l.shapes, "Утро").a() < text_color(&l.shapes, "Обед").a());
+        // флажки — только у своих задач, у события календаря его нет
+        assert_eq!(count(&l.hits, |a| matches!(a, Action::ToggleDone { .. })), 4);
+        assert!(can(&l.hits, &Action::ToggleDone { base: today(), id: "l".into(), day: today() }));
+        assert!(can(&l.hits, &Action::OpenTasks(today())));
+        assert!(!has_text(&l.shapes, "ещё"));
+        // больше пяти — «…ещё N», клик открывает задачи
+        fx.add_note(today(), note("x", "Ещё одна"));
+        fx.add_note(today(), note("y", "И ещё"));
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&l.shapes, "…ещё 2"));
+        let more = l.hits.last().unwrap();
+        assert_eq!(more.1, Action::OpenTasks(today()));
+        // другой день: порядок обычный, ничего не приглушено
+        fx.selected = today() + Duration::days(1);
+        fx.local_now = at(today() - Duration::days(1), 12);
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&l.shapes, "Свободный день"));
+    }
+
+    #[test]
+    fn repeating_task_is_ticked_for_this_day() {
+        let mut fx = Fx::new();
+        fx.add_note(day(11, 1), Note { repeat: Some(Repeat::Daily), ..note("r", "Зарядка") });
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(can(&l.hits, &Action::ToggleDone { base: day(11, 1), id: "r".into(), day: today() }));
+    }
+
+    #[test]
+    fn holiday_without_tasks_still_opens_tasks() {
+        // раньше в праздник без дел клик по списку под сеткой ничего не делал — добавить дело отсюда было нельзя
+        let mut fx = Fx::new();
+        special(&mut fx, &[(today(), DayKind::Holiday, "День Конституции")]);
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&l.shapes, "День Конституции") && !has_text(&l.shapes, "Свободный день"));
+        assert!(can(&l.hits, &Action::OpenTasks(today())));
+        // рабочий выходной с делом — название дня и дело
+        special(&mut fx, &[(today(), DayKind::Workday, "Рабочая суббота")]);
+        fx.add_note(today(), note("a", "Дело"));
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&l.shapes, "Рабочая суббота") && has_text(&l.shapes, "Дело"));
+    }
+
+    #[test]
+    fn agenda_shows_overdue_first_and_not_dimmed() {
+        let mut fx = Fx::new();
+        fx.add_note(day(12, 1), timed("o", "Просрочено", "09:00", "10:00"));
+        busy_today(&mut fx);
+        fx.add_note(day(12, 3), note("t", "Завтрашнее"));
+        let a = agenda_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&a.shapes, "Повестка") && has_text(&a.shapes, "СЕГОДНЯ") && has_text(&a.shapes, "ЗАВТРА"));
+        // просроченное — первым, с датой своего дня
+        assert!(pos_of(&a.shapes, "Просрочено") < pos_of(&a.shapes, "Весь день"));
+        assert!(has_text(&a.shapes, &cal::short_date(day(12, 1), false)));
+        assert!(can(&a.hits, &Action::ToggleDone { base: day(12, 1), id: "o".into(), day: day(12, 1) }));
+        // просроченное выделено, а не приглушено как закончившееся сегодня
+        assert!(text_color(&a.shapes, "Просрочено").a() > text_color(&a.shapes, "Утро").a());
+        // заголовок дня открывает задачи на нём; дни по порядку
+        assert!(can(&a.hits, &Action::OpenTasks(day(12, 3))));
+        assert!(pos_of(&a.shapes, "Сделано") < pos_of(&a.shapes, "Завтрашнее"));
+        // горизонт «сегодня»
+        fx.cfg.view.agenda_horizon = "today".into();
+        let a = agenda_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(!has_text(&a.shapes, "Завтрашнее"));
+        // пустой сегодняшний день
+        fx.snap = Default::default();
+        let a = agenda_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&a.shapes, "Свободный день") && can(&a.hits, &Action::OpenTasks(today())));
+    }
+
+    #[test]
+    fn day_panel_lists_the_selected_day() {
+        let mut fx = Fx::new();
+        fx.add_note(day(12, 1), note("o", "Просрочено"));
+        fx.add_note(today(), note("a", "Сегодняшнее"));
+        let p = day_panel(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&p.shapes, "СЕГОДНЯ") && has_text(&p.shapes, &cal::long_date(today(), false)));
+        assert!(pos_of(&p.shapes, "Просрочено") < pos_of(&p.shapes, "Сегодняшнее"));
+        assert!(can(&p.hits, &Action::OpenTasks(today())));
+        // другой день: просроченных нет, пустой день, «+» на нём, праздник строкой
+        fx.selected = day(12, 12);
+        special(&mut fx, &[(day(12, 12), DayKind::DayOff, "Перенос"), (day(12, 13), DayKind::Short, "Короткий")]);
+        let p = day_panel(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(!has_text(&p.shapes, "Просрочено") && has_text(&p.shapes, "Заметок на этот день нет") && has_text(&p.shapes, "Перенос"));
+        assert!(can(&p.hits, &Action::OpenTasks(day(12, 12))));
+        fx.selected = day(12, 13);
+        assert!(has_text(&day_panel(&fx.ctx(false), &fx.cal(), 300.0).shapes, "Короткий"));
+        // очень узкая колонка — дата обрезается, но панель строится
+        let p = day_panel(&fx.ctx(false), &fx.cal(), 20.0);
+        assert!(can(&p.hits, &Action::OpenTasks(day(12, 13))));
+    }
+
+    #[test]
+    fn rows_show_tags_meeting_links_and_focus_button() {
+        let mut fx = Fx::new();
+        fx.cfg.pomodoro.enabled = true;
+        fx.add_note(today(), Note { priority: Some(3), tags: Some(vec!["work".into()]), description: Some("https://meet.google.com/abc-defg-hij".into()), ..timed("a", "Планёрка", "15:00", "16:00") });
+        fx.add_note(today(), Note { done: true, ..note("d", "Сделано") });
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 300.0);
+        assert!(has_text(&l.shapes, "#work") && has_text(&l.shapes, "⦿"));
+        // «фокус на задаче» — у невыполненной, не у выполненной
+        assert!(can(&l.hits, &Action::FocusTask("Планёрка".into())));
+        assert!(!can(&l.hits, &Action::FocusTask("Сделано".into())));
+        assert!(has_text(&l.shapes, "\u{E916}"));
+        // эта задача в фокусе: идёт — пауза, на паузе — продолжить
+        fx.pomo = crate::pomodoro::State { phase: crate::pomodoro::Phase::Work, running: true, task: "Планёрка".into(), duration: 1, ..Default::default() };
+        assert!(has_text(&selected_day_list(&fx.ctx(false), &fx.cal(), 300.0).shapes, "\u{E769}"));
+        fx.pomo.running = false;
+        assert!(has_text(&selected_day_list(&fx.ctx(false), &fx.cal(), 300.0).shapes, "\u{E768}"));
+        // Pomodoro выключен — кнопки нет
+        fx.cfg.pomodoro.enabled = false;
+        assert!(!can(&selected_day_list(&fx.ctx(false), &fx.cal(), 300.0).hits, &Action::FocusTask("Планёрка".into())));
+    }
+
+    #[test]
+    fn long_titles_are_cut_with_ellipsis() {
+        let mut fx = Fx::new();
+        let long = "Очень длинное название задачи, которое никак не помещается в узкую колонку";
+        fx.add_note(today(), note("a", long));
+        let l = selected_day_list(&fx.ctx(false), &fx.cal(), 160.0);
+        assert!(!has_text(&l.shapes, long) && has_text(&l.shapes, "…"));
+        assert!(has_text(&l.shapes, "Очень"));
+    }
 }

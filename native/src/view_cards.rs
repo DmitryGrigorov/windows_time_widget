@@ -309,7 +309,7 @@ pub fn badge(c: &Ctx, inp: &Input, kind: Card) -> Block {
     shell(c, parts, vertical, kind)
 }
 
-/// Раскрытая карточка с кружком «свернуть в бейдж» в левом верхнем углу.
+/// Раскрытая карточка с кружком «свернуть в бейдж» в правом верхнем углу.
 pub fn with_collapse(c: &Ctx, mut block: Block, kind: Card) -> Block {
     // Маленький кружок в правом верхнем углу, в поле карточки: «свернуть» всегда в углу (решение пользователя).
     // «+1 ч» у часов и стрелки у календаря начинаются ниже, в пределах поля — кружок их не задевает
@@ -370,8 +370,9 @@ pub fn clocks_list_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
     panel(c, Block { shapes, size: vec2(width, y), hits: vec![] }, min_w)
 }
 
-/// Чек-лист: флажки отмечаются кликом; пункты добавляются и удаляются в окне «Календарь и задачи».
-pub fn checklist_block(c: &Ctx, min_w: f32) -> Block {
+/// Чек-лист: флажки отмечаются кликом; пункты добавляются и удаляются в окне «Календарь и задачи»
+/// (`today` — день, на котором оно откроется: «сегодня» сцены, а не системные часы).
+pub fn checklist_block(c: &Ctx, today: chrono::NaiveDate, min_w: f32) -> Block {
     let m = c.m;
     let f = c.cfg.fonts.label.size.max(10.0);
     let list = &c.cfg.checklist;
@@ -384,7 +385,7 @@ pub fn checklist_block(c: &Ctx, min_w: f32) -> Block {
     let plus = Rect::from_min_size(pos2(width - 22.0, -2.0), vec2(22.0, 22.0));
     let g = c.icon('\u{E710}', f, m.primary);
     shapes.push(Shape::galley_with_override_text_color(plus.center() - crate::view::ink_center(&g), g, c.col(m.primary)));
-    hits.push((plus, Action::OpenTasks(chrono::Local::now().date_naive())));
+    hits.push((plus, Action::OpenTasks(today)));
     let mut y = title.size().y + 8.0;
     let shown: Vec<_> = list.items.iter().filter(|x| !(list.hide_done && x.done)).collect();
     if shown.is_empty() {
@@ -419,6 +420,8 @@ pub fn checklist_block(c: &Ctx, min_w: f32) -> Block {
     if shown.len() > 12 {
         let g = c.galley(fill(translate("…ещё {n}", c.en), &[("n", &(shown.len() - 12).to_string())]), f, 500);
         c.text(&mut shapes, pos2(0.0, y), &g, m.primary);
+        // как «…ещё» под сеткой: остальные пункты — в окне задач
+        hits.push((Rect::from_min_size(pos2(0.0, y), vec2(width, g.size().y)), Action::OpenTasks(today)));
         y += g.size().y;
     }
     panel(c, Block { shapes, size: vec2(width, y), hits }, min_w)
@@ -492,5 +495,180 @@ mod tests {
         assert_eq!(clock_badge_date(&cfg, now, true), vec!["Tue", "1", "Dec"]);
         cfg.badges.clocks.date = false;
         assert_eq!(clock_badge_date(&cfg, now, true), vec!["Tue", "Dec"]);
+    }
+
+    use crate::config::ChecklistItem;
+    use crate::view::testkit::*;
+
+    fn badge_of(fx: &Fx, kind: Card, card_window: bool) -> Block {
+        badge(&fx.ctx(card_window), &fx.input(), kind)
+    }
+
+    fn items(n: usize, done: usize) -> Vec<ChecklistItem> {
+        (0..n).map(|i| ChecklistItem { id: i.to_string(), text: format!("Пункт {i}"), done: i < done }).collect()
+    }
+
+    /// Свёрнутый бейдж кликается целиком — раскрывается
+    fn expands_whole(b: &Block, kind: Card) {
+        assert_eq!(b.hits.len(), 1);
+        assert_eq!(b.hits[0], (Rect::from_min_size(Pos2::ZERO, b.size), Action::ExpandBadge(kind)));
+    }
+
+    #[test]
+    fn clock_badge_shows_time_date_and_city() {
+        let mut fx = Fx::new();
+        let b = &mut fx.cfg.badges.clocks;
+        (b.on, b.seconds, b.city, b.date, b.weekday, b.month) = (true, true, true, true, true, true);
+        let h = badge_of(&fx, Card::Clocks, false);
+        assert!(has_text(&h.shapes, "12:00:00") && has_text(&h.shapes, "СР 2 дек") && has_text(&h.shapes, "Москва"));
+        expands_whole(&h, Card::Clocks);
+        // столбиком: часы над минутами, секунды без двоеточия, день недели отдельно от числа с месяцем
+        fx.cfg.badges.clocks.vertical = true;
+        let v = badge_of(&fx, Card::Clocks, true);
+        let t = texts(&v.shapes);
+        assert_eq!(t, vec!["12", "00", "00", "СР", "2 дек", "Москва"]);
+        expands_whole(&v, Card::Clocks);
+        // только день недели / только число; 12-часовой формат
+        fx.cfg.badges.clocks.date = false;
+        fx.cfg.badges.clocks.month = false;
+        fx.cfg.format.hour12 = true;
+        let t = texts(&badge_of(&fx, Card::Clocks, true).shapes);
+        assert!(t.contains(&"СР".to_string()) && t.contains(&"PM".to_string()));
+        fx.cfg.badges.clocks.weekday = false;
+        fx.cfg.badges.clocks.date = true;
+        assert!(texts(&badge_of(&fx, Card::Clocks, true).shapes).contains(&"2".to_string()));
+        fx.cfg.badges.clocks.seconds = false;
+        fx.m3 = crate::theme::M3::build("#3F51B5", true);
+        assert!(texts(&badge_of(&fx, Card::Clocks, true).shapes).contains(&"00".to_string()));
+        fx.cfg.badges.clocks.vertical = false;
+        assert!(texts(&badge_of(&fx, Card::Clocks, false).shapes).contains(&"12:00".to_string()));
+        // городов нет — время и дата основного пояса
+        fx.cfg.local.show = false;
+        fx.cfg.clocks.clear();
+        assert!(texts(&badge_of(&fx, Card::Clocks, false).shapes).contains(&"2".to_string()));
+    }
+
+    #[test]
+    fn calendar_badge_dot_means_open_tasks_today() {
+        let mut fx = Fx::new();
+        fx.cfg.badges.calendar.on = true;
+        let empty = badge_of(&fx, Card::Calendar, false);
+        assert_eq!(texts(&empty.shapes), vec!["СР", "2"]);
+        expands_whole(&empty, Card::Calendar);
+        fx.add_note(today(), note("a", "Дело"));
+        let busy = badge_of(&fx, Card::Calendar, false);
+        assert_eq!(busy.shapes.len(), empty.shapes.len() + 1, "точка «есть дела»");
+        // выполненное дело — точки нет; точку можно выключить
+        fx.snap.notes.clear();
+        fx.add_note(today(), crate::tasks::Note { done: true, ..note("a", "Дело") });
+        assert_eq!(badge_of(&fx, Card::Calendar, false).shapes.len(), empty.shapes.len());
+        fx.add_note(today(), note("b", "Ещё"));
+        fx.cfg.badges.calendar.dot = false;
+        fx.cfg.badges.calendar.vertical = true;
+        fx.cfg.badges.calendar.month = true;
+        assert_eq!(texts(&badge_of(&fx, Card::Calendar, true).shapes), vec!["СР", "2", "дек"]);
+    }
+
+    #[test]
+    fn pomodoro_and_checklist_badges() {
+        let mut fx = Fx::new();
+        assert!(has_text(&badge_of(&fx, Card::Pomodoro, false).shapes, "25:00"));
+        fx.cfg.pomodoro.profile_id = "flowtime".into();
+        assert!(has_text(&badge_of(&fx, Card::Pomodoro, false).shapes, "00:00"));
+        fx.pomo = crate::pomodoro::State { phase: Phase::Short, running: true, started_at: fx.now_ms - 60_000, duration: 5 * 60_000, ..Default::default() };
+        fx.cfg.badges.pomodoro.vertical = true;
+        let p = badge_of(&fx, Card::Pomodoro, true);
+        assert!(has_text(&p.shapes, "04:00"));
+        expands_whole(&p, Card::Pomodoro);
+
+        fx.cfg.checklist.items = items(3, 1);
+        assert!(has_text(&badge_of(&fx, Card::Checklist, false).shapes, "1 / 3"));
+        fx.cfg.badges.checklist.vertical = true;
+        let c = badge_of(&fx, Card::Checklist, true);
+        assert!(texts(&c.shapes).contains(&"1".to_string()) && has_text(&c.shapes, "из 3"));
+    }
+
+    #[test]
+    fn clicks_toggle_place_is_inside_the_card_badge() {
+        let mut fx = Fx::new();
+        for vertical in [false, true] {
+            for locked in [false, true] {
+                fx.cfg.badges.checklist.vertical = vertical;
+                fx.cfg.window.locked = locked;
+                let b = badge_of(&fx, Card::Checklist, true);
+                let p = badge_toggle_at(b.size, vertical);
+                // значок на фоне бейджа: клик мимо значка по бейджу его раскрывает
+                assert_eq!(view_click(&b, p), Some(Action::ExpandBadge(Card::Checklist)));
+            }
+        }
+    }
+
+    fn view_click(b: &Block, p: Pos2) -> Option<Action> {
+        click(&b.hits, p)
+    }
+
+    #[test]
+    fn collapse_button_is_first_and_in_the_top_right_corner() {
+        let fx = Fx::new();
+        let inner = Block { shapes: vec![], size: vec2(200.0, 100.0), hits: vec![(Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0)), Action::ThisMonth)] };
+        let b = with_collapse(&fx.ctx(false), inner, Card::Calendar);
+        let (r, a) = &b.hits[0];
+        assert_eq!(*a, Action::CollapseBadge(Card::Calendar));
+        assert!(r.center().x > 150.0 && r.center().y < 30.0);
+        assert_eq!(click(&b.hits, r.center()), Some(Action::CollapseBadge(Card::Calendar)));
+        assert_eq!(click(&b.hits, pos2(100.0, 60.0)), Some(Action::ThisMonth), "остальная карточка кликается как раньше");
+    }
+
+    #[test]
+    fn clocks_list_rows() {
+        let mut fx = Fx::new();
+        let l = clocks_list_block(&fx.ctx(false), &fx.input(), 0.0);
+        for t in ["Часы", "Москва", "UTC+03:00", "12:00", "Токио", "UTC+09:00", "18:00"] {
+            assert!(has_text(&l.shapes, t), "{t}");
+        }
+        assert!(l.hits.is_empty());
+        fx.now = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 2, 20, 0, 0).unwrap();
+        fx.cfg.format.hour12 = true;
+        let l = clocks_list_block(&fx.ctx(false), &fx.input(), 400.0);
+        assert!(has_text(&l.shapes, "Завтра") && has_text(&l.shapes, "11:00 PM"));
+        fx.cfg.local.show = false;
+        fx.cfg.clocks.clear();
+        assert!(has_text(&clocks_list_block(&fx.ctx(false), &fx.input(), 0.0).shapes, "Нет часов"));
+    }
+
+    fn checklist_scene(fx: &Fx) -> Block {
+        checklist_block(&fx.ctx(false), fx.local_now.date(), 0.0)
+    }
+
+    #[test]
+    fn checklist_ticks_items_and_hides_done() {
+        let mut fx = Fx::new();
+        assert!(has_text(&checklist_scene(&fx).shapes, "Список пуст"));
+        fx.cfg.checklist.items = items(3, 1);
+        fx.cfg.checklist.items[2].text = "Очень длинный пункт чек-листа, который не помещается в карточку целиком".into();
+        let c = checklist_scene(&fx);
+        for i in 0..3 {
+            assert!(can(&c.hits, &Action::ToggleCheck(i.to_string())));
+        }
+        assert!(has_text(&c.shapes, "Пункт 0") && has_text(&c.shapes, "…"));
+        fx.cfg.checklist.hide_done = true;
+        let c = checklist_scene(&fx);
+        assert!(!has_text(&c.shapes, "Пункт 0") && !can(&c.hits, &Action::ToggleCheck("0".into())));
+    }
+
+    #[test]
+    fn checklist_plus_and_more_open_tasks_on_the_scene_day() {
+        // «+» и «…ещё N» открывают окно задач на «сегодня» сцены (раньше «+» брал системные часы, а «…ещё» не кликался)
+        let mut fx = Fx::new();
+        fx.cfg.checklist.items = items(15, 0);
+        let c = checklist_scene(&fx);
+        assert_eq!(count(&c.hits, |a| matches!(a, Action::ToggleCheck(_))), 12);
+        assert!(has_text(&c.shapes, "…ещё 3"));
+        assert_eq!(count(&c.hits, |a| *a == Action::OpenTasks(today())), 2);
+        let more = c.hits.last().unwrap();
+        assert_eq!(more.1, Action::OpenTasks(today()));
+        assert_eq!(click(&c.hits, more.0.center()), Some(Action::OpenTasks(today())));
+        let plus = &c.hits[0];
+        assert_eq!((click(&c.hits, plus.0.center()), &plus.1), (Some(Action::OpenTasks(today())), &Action::OpenTasks(today())));
     }
 }
