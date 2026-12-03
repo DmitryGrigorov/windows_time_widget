@@ -8,6 +8,12 @@ The interface is available in English and Russian.
 
 <p align="center"><img src="docs/combined-split.png" width="560" alt="Split View with a shared background: clocks, month grid, Pomodoro and agenda"></p>
 
+## Backstory
+
+The idea came from the desktop widgets of macOS and Linux and from the simple, clean clocks on Xiaomi devices:
+a glance at the desktop is enough to see the time in other cities, the date and what is coming up next. Such widgets
+usually live only inside one operating system, and I wanted the same thing on Windows too — so this widget was born.
+
 ## Download
 
 Download `WorldClockWidget-<version>.exe` from [Releases](https://github.com/DmitryGrigorov/windows_time_widget/releases)
