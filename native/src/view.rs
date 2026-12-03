@@ -98,21 +98,34 @@ impl Block {
     }
 }
 
-/// Переключатель «клики сквозь виджет» — кружок размером с «свернуть» в правом нижнем углу окна.
-/// Клики сквозь (`through`): голый палец без рамки, кнопка видна всегда, и окно ловит мышь только над ней.
-/// Клики работают: палец, нажимающий кнопку в рамке, — виден, пока курсор над виджетом.
-/// `inset` — поле окна вокруг карточек: кнопка стоит в углу карточки, как «свернуть» (в 4 px от её краёв).
-pub fn clicks_button(egui: &egui::Context, m: &M3, size: Vec2, through: bool, inset: f32) -> (Vec<Shape>, Rect) {
-    let d = 14.0;
-    let r = Rect::from_min_size(pos2(size.x - inset - d - 4.0, size.y - inset - d - 4.0), vec2(d, d));
-    let mut out = vec![
-        Shape::circle_filled(r.center(), d / 2.0, m.secondary_container),
-        Shape::circle_stroke(r.center(), d / 2.0, Stroke::new(1.0, alpha(m.outline, 0.5))),
-    ];
-    let glyph = if through { '\u{F271}' } else { '\u{EDA4}' };
-    let g = egui.fonts_mut(|f| f.layout_no_wrap(glyph.to_string(), FontId::new(9.0, icons()), Color32::WHITE));
-    out.push(Shape::galley_with_override_text_color(r.center() - ink_center(&g), g, m.on_secondary_container));
-    (out, r.expand(3.0))
+/// Значок «клики сквозь виджет» (как в Material HUD): радиус области нажатия и подсветки при наведении.
+pub const BADGE_R: f32 = 11.0;
+
+/// Где центр значка «клики сквозь» — в правом нижнем углу окна, в пустом скруглении угла: так он не ложится
+/// на содержимое и не требует места. `inset` — поле окна вокруг карточек (у отдельной карточки и мини-бейджа 0),
+/// `radius` — скругление угла карточки.
+pub fn badge_center(size: Vec2, inset: f32, radius: f32) -> Pos2 {
+    // значок (6.5 px) не задевает дугу угла карточки: центр на диагонали угла не дальше `k` от края окна
+    let fit = inset + radius - (radius + 6.5) / std::f32::consts::SQRT_2;
+    let k = fit.clamp(7.0, 9.0);
+    pos2(size.x - k, size.y - k)
+}
+
+/// Значок-переключатель кликов, как в Material HUD: точка клика; при кликах сквозь — вокруг неё ещё два
+/// кольца-волны (внешнее бледнее). Без подложки, при наведении — подсветка. Рисуется без тусклости «Призрака».
+pub fn touch_badge(center: Pos2, through: bool, m: &M3, hover: bool) -> Vec<Shape> {
+    let fg = m.on_surface;
+    let mut out = vec![];
+    if hover {
+        out.push(Shape::circle_filled(center, BADGE_R, alpha(fg, 0.10)));
+    }
+    let color = if through { m.primary } else { alpha(fg, 0.7) };
+    out.push(Shape::circle_filled(center, 2.0, color));
+    if through {
+        out.push(Shape::circle_stroke(center, 4.0, Stroke::new(1.1, alpha(color, 0.8))));
+        out.push(Shape::circle_stroke(center, 6.0, Stroke::new(1.1, alpha(color, 0.45))));
+    }
+    out
 }
 
 pub struct Scene {
@@ -704,7 +717,9 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
         }
         (vec2(x, h), vec2((f * 0.9).round(), (f * 0.35).round()), 255)
     };
-    let size = content + pad * 2.0;
+    // капсула в строку: справа ещё 8 px под значок «клики сквозь» (как в Material HUD) — он стоит там, по
+    // центру высоты, и не касается текста
+    let size = content + pad * 2.0 + if cm.vertical { Vec2::ZERO } else { vec2(8.0, 0.0) };
     let bg = (cfg.theme.bg_opacity / 100.0).max(0.35);
     let mut out = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), radius, alpha(m.surface_container_high, bg), Stroke::new(1.0, alpha(Color32::WHITE, if m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
     for mut s in shapes {

@@ -329,6 +329,10 @@ impl App {
     /// Курсор над виджетом в тусклом состоянии «Призрака»?
     fn ghost_dimmed(&self) -> bool {
         let Some(when) = self.cfg.window.ghost_mode() else { return false };
+        // зажатый Ctrl при «кликах сквозь» возвращает виджет (как в Material HUD)
+        if when == "always" && platform::ctrl_down() {
+            return false;
+        }
         let over = platform::cursor_over(self.hwnd);
         match when {
             "always" => true,
@@ -343,7 +347,7 @@ impl App {
         // окно-точка мышь не ловит
         // при «кликах сквозь» окно ловит мышь только над кнопкой «Вернуть клики» (курсор проверяем сами:
         // сквозное окно событий мыши не получает)
-        let over_btn = w.click_through && self.restore_btn.is_some_and(|r| cursor_over_rect(ctx, self.hwnd, r));
+        let over_btn = w.click_through && (platform::ctrl_down() || self.restore_btn.is_some_and(|r| cursor_over_rect(ctx, self.hwnd, r)));
         if w.click_through {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -535,21 +539,21 @@ impl App {
             }
             scene.size = (scene.size * self.fit).ceil();
         }
-        // Переключатель «клики сквозь виджет» в правом нижнем углу: при «кликах сквозь» виден всегда (и только он
-        // ловит мышь), иначе — пока курсор над виджетом
-        self.restore_btn = None;
+        // Значок «клики сквозь виджет» (как в Material HUD) в пустом скруглении правого нижнего угла: виден всегда;
+        // при «кликах сквозь» только он ловит мышь. Не тускнеет вместе с виджетом — рисуется отдельно, поверх.
         let through = self.cfg.window.click_through;
-        // кнопка не тускнеет вместе с виджетом — её рисуем отдельно, поверх
-        let mut btn_shapes = vec![];
-        if through || platform::cursor_over(self.hwnd) {
-            let inset = if self.eff.view.mode == "pill" { 0.0 } else { view::MARGIN };
-            let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through, inset);
-            btn_shapes = shapes;
-            scene.hits.insert(0, (r, Action::ToggleClicks));
-            if through {
-                self.restore_btn = Some(r);
-            }
-        }
+        let (inset, radius) = if self.eff.view.mode == "pill" { (0.0, 0.0) } else { (view::MARGIN, self.eff.layout.radius) };
+        let center = if self.eff.view.mode == "pill" && !self.eff.compact.vertical {
+            // капсула в строку низкая: значок — в её правом поле, по центру высоты (поле шире значка)
+            pos2(scene.size.x - 12.0, scene.size.y / 2.0)
+        } else {
+            view::badge_center(scene.size, inset, radius)
+        };
+        let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
+        let hover = cursor_over_rect(ctx, self.hwnd, r);
+        let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
+        scene.hits.insert(0, (r, Action::ToggleClicks));
+        self.restore_btn = Some(r);
         // Размер окна — по содержимому. Если окно оказалось другого размера (перенесли на монитор с другим масштабом:
         // точек в окне стало больше или меньше), поправляем — не чаще двух раз в секунду и не во время перетаскивания.
         let actual = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
@@ -654,18 +658,17 @@ impl App {
                 }
                 scene.size = (scene.size * zoom).ceil();
             }
-            let mut card_pass = false;
             let through = self.cfg.window.click_through;
             let card_hwnd0 = self.card_glass.get(&kind).map_or(0, |e| e.0);
-            let mut btn_shapes = vec![];
-            if through || platform::cursor_over(card_hwnd0) {
-                let (shapes, r) = view::clicks_button(ctx, &self.wm3, scene.size, through, 0.0);
-                btn_shapes = shapes;
-                scene.hits.insert(0, (r, Action::ToggleClicks));
-                if through {
-                    card_pass = !cursor_over_rect(ctx, card_hwnd0, r);
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
+            let center = view::badge_center(scene.size, 0.0, view::window_corner(&self.cfg));
+            let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
+            let hover = cursor_over_rect(ctx, card_hwnd0, r);
+            let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
+            scene.hits.insert(0, (r, Action::ToggleClicks));
+            // при «кликах сквозь» мышь ловят только значок и зажатый Ctrl
+            let card_pass = through && !hover && !platform::ctrl_down();
+            if through {
+                ctx.request_repaint_after(Duration::from_millis(100));
             }
             // несдвинутые карточки стоят в ряд от правого верхнего угла
             let saved = self.cfg.card_windows.get(kind.key()).copied().unwrap_or_default();
@@ -693,7 +696,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost_mode().is_some_and(|when| when == "always" || platform::cursor_over(card_hwnd) != (when == "away"));
+            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !platform::ctrl_down() } else { platform::cursor_over(card_hwnd) != (when == "away") });
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт

@@ -422,6 +422,12 @@ pub fn left_button_down() -> bool {
     unsafe { (GetAsyncKeyState(VK_LBUTTON as i32) as u16 & 0x8000) != 0 }
 }
 
+/// Ctrl зажат прямо сейчас: при «кликах сквозь» он возвращает виджету мышь (как в Material HUD).
+pub fn ctrl_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    unsafe { (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0 }
+}
+
 /// Вопрос «Да / Нет» в системном окне. true — «Да».
 pub fn confirm(hwnd: isize, title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
