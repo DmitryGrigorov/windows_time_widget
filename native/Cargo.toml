@@ -1,6 +1,6 @@
 [package]
 name = "world-clock-widget"
-version = "0.0.7"
+version = "0.0.8"
 edition = "2021"
 description = "Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
@@ -43,12 +43,12 @@ opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
-# Ð½Ðµ "abort": Ð¿Ñ€Ð¾Ð¿ÑƒÑ‰ÐµÐ½Ð½Ñ‹Ð¹ ÐºÐ°Ð´Ñ€ Ð´Ð¾Ñ‡ÐµÑ€Ð½ÐµÐ³Ð¾ Ð¾ÐºÐ½Ð° Ð½ÑƒÐ¶Ð½Ð¾ Ð¿Ð¾Ð¹Ð¼Ð°Ñ‚ÑŒ (`app::show_child`); Ð¾ÑÑ‚Ð°Ð»ÑŒÐ½Ñ‹Ðµ Ð¿Ð°Ð½Ð¸ÐºÐ¸
-# Ñ…ÑƒÐº Ð² main.rs Ð·Ð°Ð¿Ð¸ÑÑ‹Ð²Ð°ÐµÑ‚, Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐºÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ð³Ñ€Ð°Ð¼Ð¼Ñƒ Ð¸ Ð·Ð°Ð²ÐµÑ€ÑˆÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ñ†ÐµÑÑ ÑÐ°Ð¼
+# ÃÂ½ÃÂµ "abort": ÃÂ¿Ã‘â‚¬ÃÂ¾ÃÂ¿Ã‘Æ’Ã‘â€°ÃÂµÃÂ½ÃÂ½Ã‘â€¹ÃÂ¹ ÃÂºÃÂ°ÃÂ´Ã‘â‚¬ ÃÂ´ÃÂ¾Ã‘â€¡ÃÂµÃ‘â‚¬ÃÂ½ÃÂµÃÂ³ÃÂ¾ ÃÂ¾ÃÂºÃÂ½ÃÂ° ÃÂ½Ã‘Æ’ÃÂ¶ÃÂ½ÃÂ¾ ÃÂ¿ÃÂ¾ÃÂ¹ÃÂ¼ÃÂ°Ã‘â€šÃ‘Å’ (`app::show_child`); ÃÂ¾Ã‘ÂÃ‘â€šÃÂ°ÃÂ»Ã‘Å’ÃÂ½Ã‘â€¹ÃÂµ ÃÂ¿ÃÂ°ÃÂ½ÃÂ¸ÃÂºÃÂ¸
+# Ã‘â€¦Ã‘Æ’ÃÂº ÃÂ² main.rs ÃÂ·ÃÂ°ÃÂ¿ÃÂ¸Ã‘ÂÃ‘â€¹ÃÂ²ÃÂ°ÃÂµÃ‘â€š, ÃÂ¿ÃÂµÃ‘â‚¬ÃÂµÃÂ·ÃÂ°ÃÂ¿Ã‘Æ’Ã‘ÂÃÂºÃÂ°ÃÂµÃ‘â€š ÃÂ¿Ã‘â‚¬ÃÂ¾ÃÂ³Ã‘â‚¬ÃÂ°ÃÂ¼ÃÂ¼Ã‘Æ’ ÃÂ¸ ÃÂ·ÃÂ°ÃÂ²ÃÂµÃ‘â‚¬Ã‘Ë†ÃÂ°ÃÂµÃ‘â€š ÃÂ¿Ã‘â‚¬ÃÂ¾Ã‘â€ ÃÂµÃ‘ÂÃ‘Â Ã‘ÂÃÂ°ÃÂ¼
 panic = "unwind"
 
 [lints.rust]
-# `cargo +nightly llvm-cov` включает `coverage_nightly`: см. пометки coverage(off) в main.rs
+# `cargo +nightly llvm-cov` Ð²ÐºÐ»ÑŽÑ‡Ð°ÐµÑ‚ `coverage_nightly`: ÑÐ¼. Ð¿Ð¾Ð¼ÐµÑ‚ÐºÐ¸ coverage(off) Ð² main.rs
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)", "cfg(coverage)"] }
 
 [dev-dependencies]
