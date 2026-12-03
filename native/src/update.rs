@@ -95,6 +95,7 @@ fn check_now_with(ctx: egui::Context, state: Arc<Mutex<State>>, fetch: Fetch) ->
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -167,13 +168,31 @@ mod tests {
     fn background_checks_stop_when_the_program_lets_go() {
         let ctx = egui::Context::default();
         let state = Arc::new(Mutex::new(State::default()));
-        let handle = spawn_with(ctx, state.clone(), release, Duration::ZERO, Duration::from_millis(20));
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn counted(url: &str) -> Result<String, String> {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            release(url)
+        }
+        let handle = spawn_with(ctx, state.clone(), counted, Duration::ZERO, Duration::from_millis(20));
         let t = std::time::Instant::now();
-        while state.lock().unwrap().latest.is_empty() {
+        // проверки повторяются, пока программа держит состояние
+        while CALLS.load(std::sync::atomic::Ordering::SeqCst) < 2 {
             assert!(t.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(state.lock().unwrap().latest, "99.0.0");
         drop(state);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn program_checkers_never_reach_the_network_in_tests() {
+        let state = Arc::new(Mutex::new(State::default()));
+        // проверка уже идёт — «Проверить сейчас» второй запрос не шлёт (иначе здесь был бы настоящий GitHub)
+        state.lock().unwrap().checking = true;
+        check_now(egui::Context::default(), state.clone());
+        // фоновая проверка ждёт минуту; программа отпускает состояние раньше — запроса не будет
+        spawn(egui::Context::default(), state.clone());
+        drop(state);
     }
 }

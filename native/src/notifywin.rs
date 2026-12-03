@@ -79,6 +79,7 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
 
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use crate::app::testkit;
     use crate::reminders::Card;

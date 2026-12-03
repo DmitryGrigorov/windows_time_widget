@@ -47,5 +47,9 @@ strip = true
 # Ñ…ÑƒÐº Ð² main.rs Ð·Ð°Ð¿Ð¸ÑÑ‹Ð²Ð°ÐµÑ‚, Ð¿ÐµÑ€ÐµÐ·Ð°Ð¿ÑƒÑÐºÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ð³Ñ€Ð°Ð¼Ð¼Ñƒ Ð¸ Ð·Ð°Ð²ÐµÑ€ÑˆÐ°ÐµÑ‚ Ð¿Ñ€Ð¾Ñ†ÐµÑÑ ÑÐ°Ð¼
 panic = "unwind"
 
+[lints.rust]
+# `cargo +nightly llvm-cov` включает `coverage_nightly`: см. пометки coverage(off) в main.rs
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(coverage_nightly)"] }
+
 [dev-dependencies]
 egui_kittest = "0.37"

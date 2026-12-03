@@ -430,6 +430,7 @@ pub fn checklist_block(c: &Ctx, today: chrono::NaiveDate, min_w: f32) -> Block {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::config::AppConfig;

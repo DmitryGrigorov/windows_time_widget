@@ -208,6 +208,7 @@ pub fn apply(cfg: &mut AppConfig, id: &str, state: State) -> Option<Vec<Effect>>
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::card_menu::CARDS;

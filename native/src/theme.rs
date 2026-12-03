@@ -136,6 +136,7 @@ pub fn alpha(c: Color32, a: f32) -> Color32 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -199,6 +200,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod palette_tests {
     use super::M3;
 

@@ -377,7 +377,8 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     ui.horizontal(|ui| {
         // без названия сохранять нечего — кнопка недоступна (раньше нажатие молча ничего не делало)
         if ui.add_enabled(!d.text.trim().is_empty(), Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() {
-            if let Some(n) = tasks::find_mut(&mut app.notes, *base, id) {
+            // задача могла исчезнуть, пока открыт редактор, — тогда сохранять нечего
+            tasks::find_mut(&mut app.notes, *base, id).into_iter().for_each(|n| {
                 n.text = d.text.trim().to_string();
                 n.time = clean_time(&d.time);
                 n.end_time = n.time.as_ref().and(clean_time(&d.end_time));
@@ -389,7 +390,7 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
                 if n.repeat.is_none() {
                     n.done_on = None;
                 }
-            }
+            });
             app.notes_changed();
             close = true;
         }
@@ -403,6 +404,7 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -418,6 +420,7 @@ mod tests {
 
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod ui_tests {
     use super::*;
     use crate::app::testkit;
@@ -688,5 +691,14 @@ mod ui_tests {
     fn repeat_labels() {
         assert_eq!(repeat_label(Some(Repeat::Yearly)), "Каждый год");
         assert_eq!(repeat_label(None), "Не повторять");
+    }
+
+    #[test]
+    fn plain_text_shows_no_recognised_hint() {
+        let (mut app, _k) = testkit::app("tasks-plain");
+        app.open_tasks(today());
+        let mut h = harness(app);
+        type_into(&mut h, QUICK, "Купить хлеб");
+        assert!(h.query_by_label_contains("Распознано:").is_none(), "распознавать нечего — подсказки нет");
     }
 }

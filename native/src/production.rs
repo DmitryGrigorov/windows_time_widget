@@ -224,6 +224,7 @@ fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: Strin
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

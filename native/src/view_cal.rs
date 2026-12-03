@@ -313,6 +313,7 @@ pub fn day_panel(c: &Ctx, ci: &CalInput, width: f32) -> Block {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::production::DayInfo;
@@ -513,5 +514,16 @@ mod tests {
         let l = selected_day_list(&fx.ctx(false), &fx.cal(), 160.0);
         assert!(!has_text(&l.shapes, long) && has_text(&l.shapes, "…"));
         assert!(has_text(&l.shapes, "Очень"));
+    }
+
+    #[test]
+    fn local_row_without_task_ids_is_drawn_but_not_clickable() {
+        let fx = Fx::new();
+        let mut it = agenda::items_for_day(&{ let mut s = fx.snap.clone(); crate::tasks::add(&mut s.notes, today(), note("a", "Задача")); s }, true, false, today()).remove(0);
+        it.note_id = None;
+        let (mut out, mut hits) = (vec![], vec![]);
+        item_row(&fx.ctx(false), &fx.cal(), &it, pos2(0.0, 0.0), 300.0, true, &mut out, &mut hits);
+        assert!(!out.is_empty());
+        assert!(!hits.iter().any(|(_, a)| matches!(a, Action::ToggleDone { .. })));
     }
 }

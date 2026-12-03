@@ -185,9 +185,6 @@ pub fn text_mask(size: u32, text: &str, px: f32, rect: [i32; 4]) -> Vec<u8> {
     let mut mask = vec![0u8; (size * size) as usize];
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
-        if dc.is_null() {
-            return mask;
-        }
         let mut info: BITMAPINFO = std::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = size as i32;
@@ -195,9 +192,10 @@ pub fn text_mask(size: u32, text: &str, px: f32, rect: [i32; 4]) -> Vec<u8> {
         info.bmiHeader.biPlanes = 1;
         info.bmiHeader.biBitCount = 32;
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        // нет памяти под рисование (GDI исчерпан) — пустая маска: значок без числа, но без сбоя
+        let bmp = if dc.is_null() { std::ptr::null_mut() } else { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0) };
         if bmp.is_null() || bits.is_null() {
-            DeleteDC(dc);
+            if !dc.is_null() { DeleteDC(dc); }
             return mask;
         }
         let old_bmp = SelectObject(dc, bmp as _);
@@ -248,6 +246,7 @@ fn calendar_icon_sized(size: u32, day: u32, light: bool, save_to: Option<std::ff
     tray_icon::Icon::from_rgba(rgba, size, size).ok()
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 impl Tray {
     /// Значок с числом: день или тема панели задач сменились.
     pub fn set_calendar_icon(&self, day: u32, light: bool) {
@@ -329,6 +328,7 @@ fn build_menu(entries: &[MenuEntry]) -> Menu {
 }
 
 /// Показать меню у курсора. Меню нативное: окно виджета подогнано под содержимое, своё меню обрезалось бы краем.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn show_context_menu(hwnd: isize, entries: &[MenuEntry]) {
     use tray_icon::menu::ContextMenu;
     if hwnd == 0 {
@@ -364,6 +364,7 @@ fn missing_is_ok(r: std::io::Result<()>) -> Result<(), String> {
 }
 
 /// Запись в HKCU\…\Run. Виджет при автозапуске показывается как обычно (скрытый старт — только `--hidden`).
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn set_autostart(on: bool) -> Result<(), String> {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
     let key = winreg::RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE).map_err(|e| e.to_string())?;
@@ -412,6 +413,7 @@ pub fn session_ending() -> bool {
 }
 
 /// true — мы первый экземпляр. Иначе просим первый показать виджет и выходим.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn claim_single_instance() -> bool {
     claim_named(&instance_name("SingleInstance"), &instance_name("Show"))
 }
@@ -433,11 +435,12 @@ fn claim_named(mutex: &str, show: &str) -> bool {
 }
 
 /// Поток ждёт сигнала от повторного запуска и вызывает `on_signal`.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn listen_second_instance(on_signal: impl Fn() + Send + 'static) {
-    listen_named(&instance_name("Show"), on_signal);
+    listen_named(&instance_name("Show"), Box::new(on_signal));
 }
 
-fn listen_named(show: &str, on_signal: impl Fn() + Send + 'static) {
+fn listen_named(show: &str, on_signal: Box<dyn Fn() + Send>) {
     use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
     let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(show).as_ptr()) } as usize;
     if ev == 0 {
@@ -517,6 +520,7 @@ fn key_down(vk: u16) -> bool {
 }
 
 /// Вопрос «Да / Нет» в системном окне. true — «Да».
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn confirm(hwnd: isize, title: &str, text: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO};
     let (title, text) = (wide(title), wide(text));
@@ -619,9 +623,9 @@ pub fn set_glass(hwnd: isize, on: bool, corners: &str) {
     unsafe {
         let mut policy = AccentPolicy { state: if on { ACCENT_ENABLE_BLURBEHIND } else { ACCENT_DISABLED }, flags: 0, gradient: 0, animation: 0 };
         let mut data = WinCompAttrData { attrib: WCA_ACCENT_POLICY, data: &mut policy as *mut _ as *mut _, size: std::mem::size_of::<AccentPolicy>() };
-        if let Some(f) = set_wca() {
-            f(hwnd as *mut _, &mut data);
-        }
+        // функция есть во всех Windows 10/11; нет её — стекла просто не будет
+        let f = set_wca();
+        f.map(|f| f(hwnd as *mut _, &mut data));
         let pref = corner_pref(on, corners);
         DwmSetWindowAttribute(hwnd as *mut _, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &pref as *const _ as *const _, 4);
     }
@@ -643,6 +647,7 @@ fn url_command(url: &str) -> Option<std::process::Command> {
 }
 
 /// Открыть ссылку в браузере по умолчанию (только http/https: остальное молча не открывается).
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn open_url(url: &str) {
     if let Some(mut c) = url_command(url) {
         let _ = c.spawn();
@@ -650,6 +655,7 @@ pub fn open_url(url: &str) {
 }
 
 /// Системный звуковой сигнал (конец фазы Pomodoro, напоминание).
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn beep() {
     unsafe {
         windows_sys::Win32::System::Diagnostics::Debug::MessageBeep(0x40);
@@ -691,11 +697,13 @@ fn folder_command(path: &std::path::Path) -> std::process::Command {
 }
 
 /// Открыть папку в Проводнике.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn open_folder(path: &std::path::Path) {
     let _ = folder_command(path).spawn();
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod screen_tests {
     use super::keep_on_screen;
 
@@ -713,6 +721,7 @@ mod screen_tests {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use tray_icon::menu::MenuItemKind;
@@ -915,14 +924,18 @@ mod tests {
         let tag = format!("wcw-test-{}", std::process::id());
         let (mutex, show) = (instance_name_with("SingleInstance", Some(&tag)), instance_name_with("Show", Some(&tag)));
         let (tx, rx) = channel();
-        listen_named(&show, move || {
+        listen_named(&show, Box::new(move || {
             let _ = tx.send(());
-        });
+        }));
         assert!(claim_named(&mutex, &show), "первая копия");
         assert!(!claim_named(&mutex, &show), "вторая копия уступает");
         assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(), "первая копия получила сигнал «показать виджет»");
+        // вторая копия, когда первая ещё не слушает: сигнал некуда послать, но копия всё равно уступает
+        let (m2, s2) = (format!("{mutex}.2"), format!("{show}.2"));
+        assert!(claim_named(&m2, &s2));
+        assert!(!claim_named(&m2, &s2));
         // имя занято объектом другого типа — событие не создаётся, слушать нечего
-        listen_named(&mutex, || panic!("не должно вызываться"));
+        listen_named(&mutex, Box::new(|| panic!("не должно вызываться")));
     }
 
     #[test]

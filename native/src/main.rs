@@ -1,5 +1,9 @@
 //! World Clock Widget — нативный виджет мирового времени для Windows на Rust + egui (без Electron и WebView).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Покрытие тестами (`cargo +nightly llvm-cov`): функции с пометкой `coverage(off)` — тонкий слой, который делает с
+// Windows что-то видимое, слышимое или постоянное (трей, меню, звук, реестр, запуск программ, точка входа). В тестах его
+// не запускают; решения, которые он исполняет, вынесены в отдельные функции и покрыты.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 
 // Часть функций повестки понадобится следующим шагам (мини-бейдж, напоминания)
 #[allow(dead_code)]
@@ -70,8 +74,9 @@ fn append_log(path: &std::path::Path, line: &str) {
 }
 
 /// Как `crash_log`, но одна и та же строка — не чаще раза в минуту (ошибки, которые повторяются каждый кадр).
+static SEEN: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+
 pub fn crash_log_limited(line: &str) {
-    static SEEN: std::sync::Mutex<Vec<(String, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
     let first = first_in_a_minute(&mut SEEN.lock().unwrap_or_else(|e| e.into_inner()), line, std::time::Instant::now());
     if first {
         crash_log(line);
@@ -119,9 +124,9 @@ fn restart_plan(lived: std::time::Duration, restarts: u32, session_ending: bool)
 }
 
 /// Аргументы новой копии: окна настроек (`--settings [вкладка]`) и задач (`--tasks`) заново не открываются.
-fn restart_args(args: impl Iterator<Item = String>) -> Vec<String> {
+fn restart_args(args: &[String]) -> Vec<String> {
     let mut out = vec![];
-    let mut it = args.peekable();
+    let mut it = args.iter().cloned().peekable();
     while let Some(a) = it.next() {
         if a == "--settings" {
             if it.peek().is_some_and(|v| !v.starts_with("--")) {
@@ -144,12 +149,13 @@ fn restart_command(exe: &std::path::Path, args: Vec<String>, n: u32, pid: u32) -
 }
 
 /// Запустить программу заново после неожиданной остановки (паника или цикл окон закончился сам).
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn restart_self() {
     let Some(&(started, restarts)) = STARTED.get() else { return };
     match restart_plan(started.elapsed(), restarts, platform::session_ending()) {
         Err(why) => crash_log(why),
         Ok(n) => {
-            let r = std::env::current_exe().and_then(|exe| restart_command(&exe, restart_args(std::env::args().skip(1)), n, std::process::id()).spawn());
+            let r = std::env::current_exe().and_then(|exe| restart_command(&exe, restart_args(&std::env::args().skip(1).collect::<Vec<_>>()), n, std::process::id()).spawn());
             crash_log(&format!("restart #{n}: {}", if r.is_ok() { "started" } else { "failed" }));
         }
     }
@@ -212,6 +218,7 @@ fn env_num(name: &str) -> Option<u32> {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn main() {
     // Перезапуск после сбоя: подождать, пока старый процесс завершится (иначе он ещё держит «единственный экземпляр»)
     if let Some(pid) = env_num("WCW_WAIT_PID") {
@@ -250,6 +257,7 @@ fn main() {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
@@ -312,7 +320,7 @@ mod tests {
         assert!(restart_plan(short, 5, false).unwrap_err().contains("5 restarts"), "не по кругу");
         assert_eq!(restart_plan(Duration::from_secs(601), 5, false), Ok(1), "прожила больше 10 минут — счёт заново");
         assert!(restart_plan(short, 0, true).unwrap_err().contains("shutting down"), "Windows выключается");
-        let args = |v: &[&str]| restart_args(v.iter().map(|s| s.to_string()));
+        let args = |v: &[&str]| restart_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(args(&["--settings", "3", "--hidden"]), ["--hidden"]);
         assert_eq!(args(&["--settings", "--hidden"]), ["--hidden"]);
         assert_eq!(args(&["--tasks", "--settings"]), Vec::<String>::new());
@@ -346,6 +354,8 @@ mod tests {
         assert_eq!(a(&["w.exe", "--settings"]), (false, Some(0)));
         assert_eq!(a(&["w.exe", "--settings", "--hidden"]), (true, Some(0)));
         assert_eq!(env_num("WCW_TEST_SURELY_UNSET_VARIABLE"), None);
+        // число из окружения читается (переменная есть в любой Windows)
+        assert!(env_num("NUMBER_OF_PROCESSORS").is_some_and(|n| n >= 1));
     }
 
     #[test]
@@ -377,5 +387,17 @@ mod tests {
         let (code, line) = exit_report(&Err("no GL"));
         assert_eq!(code, 4);
         assert!(line.ends_with("(code 4): no GL"));
+    }
+
+    #[test]
+    fn limited_log_survives_a_panic_in_another_thread() {
+        // поток упал, держа список: журнал не должен падать следом
+        let _ = std::thread::spawn(|| {
+            let _g = SEEN.lock().unwrap();
+            panic!("падение потока в тесте");
+        })
+        .join();
+        crash_log_limited("строка после падения потока");
+        assert!(SEEN.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(l, _)| l == "строка после падения потока"));
     }
 }

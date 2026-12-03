@@ -101,6 +101,7 @@ pub fn is_dnd(until: i64, now: i64) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::tasks::{self, Note};

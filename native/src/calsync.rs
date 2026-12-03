@@ -221,6 +221,7 @@ pub fn all_events(shared: &Arc<Mutex<Shared>>) -> Vec<ExtEvent> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -374,5 +375,11 @@ mod tests {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let tx = spawn(egui::Context::default(), shared, vec![], 60);
         drop(tx);
+    }
+
+    #[test]
+    fn body_in_a_broken_encoding_is_an_error() {
+        let resp = ureq::http::Response::builder().status(200).body(ureq::Body::builder().data(vec![0xFF, 0xFE, 0xFD])).unwrap();
+        assert!(read_body(resp).is_err());
     }
 }

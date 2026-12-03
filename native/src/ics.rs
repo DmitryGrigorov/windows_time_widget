@@ -466,6 +466,7 @@ pub fn normalize_url(url: &str) -> String {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -637,5 +638,21 @@ mod tests {
         // 30-е число: декабрь и январь есть, в феврале 30-го нет, март — уже за краем окна
         let ev = parse("BEGIN:VEVENT\nUID:m30\nDTSTART:20261130T100000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=30\nSUMMARY:Тридцатое\nEND:VEVENT");
         assert_eq!(starts(&ev), vec![dt(2026, 11, 30, 10, 0), dt(2026, 12, 30, 10, 0), dt(2027, 1, 30, 10, 0)]);
+    }
+
+    #[test]
+    fn stray_end_without_begin_is_ignored() {
+        let ev = parse("END:VEVENT\nBEGIN:VEVENT\nUID:a\nDTSTART:20261201T100000Z\nSUMMARY:Целое\nEND:VEVENT");
+        assert_eq!(ev.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), vec!["Целое"]);
+    }
+
+    #[test]
+    fn events_without_uid_and_with_equal_start() {
+        let ev = parse(
+            "BEGIN:VEVENT\nDTSTART:20261201T100000Z\nSUMMARY:Бета\nEND:VEVENT\n\
+             BEGIN:VEVENT\nDTSTART:20261201T100000Z\nSUMMARY:Альфа\nEND:VEVENT",
+        );
+        assert_eq!(ev.iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), vec!["Альфа", "Бета"], "одно время — по названию");
+        assert_ne!(ev[0].id, ev[1].id, "без UID id собирается из времени и названия");
     }
 }

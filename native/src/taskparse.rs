@@ -394,6 +394,7 @@ pub fn parse_task(raw: &str, today: NaiveDate) -> ParsedTask {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

@@ -1209,6 +1209,7 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -1227,6 +1228,7 @@ mod tests {
 
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod ui_tests {
     use super::*;
     use crate::app::testkit::{self, Kit};

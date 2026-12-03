@@ -355,6 +355,7 @@ pub fn countdown(it: &AgendaItem, now: NaiveDateTime, hour12: bool, en: bool) ->
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -564,5 +565,10 @@ mod tests {
         assert_eq!(countdown(&it, at(day - Duration::days(1), 9, 0), false, true), "tomorrow at 10:00");
         it.start = None;
         assert_eq!(countdown(&it, now, false, false), "", "у задачи без времени отсчёта нет");
+    }
+
+    #[test]
+    fn plain_http_meeting_links_are_found_too() {
+        assert_eq!(find_meeting_link(&["Созвон http://zoom.us/j/123"]).map(|l| l.1), Some("Zoom"));
     }
 }

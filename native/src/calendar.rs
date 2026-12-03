@@ -102,6 +102,7 @@ pub fn add_months(year: i32, month: u32, delta: i32) -> (i32, u32) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

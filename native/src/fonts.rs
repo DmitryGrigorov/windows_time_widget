@@ -19,7 +19,11 @@ struct Face {
 }
 
 fn fonts_dir() -> PathBuf {
-    std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts")
+    fonts_dir_in(std::env::var_os("WINDIR"))
+}
+
+fn fonts_dir_in(windir: Option<std::ffi::OsString>) -> PathBuf {
+    windir.map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("Fonts")
 }
 
 const STYLES: &[(&str, u32)] = &[
@@ -207,6 +211,7 @@ pub fn has_family(name: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -291,5 +296,17 @@ mod tests {
         assert_eq!(load(&path, &mut cache, &mut d), Some(a));
         assert_eq!(d.font_data.len(), n);
         assert_eq!(load(&PathBuf::from(r"C:\нет\такого.ttf"), &mut cache, &mut d), None);
+    }
+
+    #[test]
+    fn two_weight_words_keep_the_last_one() {
+        // «Semibold Light»: снаружи — Light, он и считается начертанием
+        assert_eq!(parse_name("Demo Semibold Light (TrueType)"), vec![("Demo".to_string(), 300, false)]);
+    }
+
+    #[test]
+    fn fonts_folder_without_windir() {
+        assert_eq!(fonts_dir_in(None), PathBuf::from(r"C:\Windows\Fonts"));
+        assert_eq!(fonts_dir_in(Some("D:\\Win".into())), PathBuf::from(r"D:\Win\Fonts"));
     }
 }

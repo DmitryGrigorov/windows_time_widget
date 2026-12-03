@@ -57,6 +57,7 @@ pub fn local_display_name(main_zone: &str, custom_main: bool, label: &str, en: b
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

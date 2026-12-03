@@ -137,6 +137,7 @@ pub fn ico(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -214,5 +215,20 @@ mod tests {
         assert!(img.pixels().filter(|p| p.0 == [0x1B, 0x1B, 0x1F, 255]).count() > 500);
         let ico_bytes = std::fs::read(dir.join("icon.ico")).unwrap();
         assert_eq!(u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]), sizes.len() as u16);
+    }
+
+    #[test]
+    fn short_digit_mask_draws_the_page_without_a_number() {
+        // маска числа не нарисовалась (нет памяти GDI) — листок всё равно рисуется, без сбоя
+        let full = draw(32, false, &[]);
+        assert_eq!(full.len(), 32 * 32 * 4);
+        assert!(full.chunks(4).any(|p| p[3] > 0));
+    }
+
+    #[test]
+    fn app_icon_without_digit_mask_still_draws() {
+        let img = app_icon(32, &[]);
+        assert_eq!(img.len(), 32 * 32 * 4);
+        assert!(img.chunks(4).any(|p| p[3] > 0));
     }
 }

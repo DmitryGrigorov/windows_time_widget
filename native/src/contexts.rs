@@ -88,6 +88,7 @@ pub fn classify(class: &str, own_process: bool) -> Option<State> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

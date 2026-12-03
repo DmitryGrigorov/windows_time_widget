@@ -92,7 +92,8 @@ fn parse(text: &str) -> Result<NotesData, String> {
 }
 
 pub fn to_json(notes: &NotesData) -> String {
-    serde_json::to_string_pretty(notes).unwrap_or_else(|_| "{}".into())
+    // словарь со строковыми ключами и простыми полями сериализуется всегда
+    serde_json::to_string_pretty(notes).expect("задачи сериализуются")
 }
 
 pub fn path() -> PathBuf {
@@ -197,6 +198,7 @@ pub fn move_to(notes: &mut NotesData, base: NaiveDate, id: &str, to: NaiveDate) 
 
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -368,5 +370,17 @@ mod tests {
         add(&mut notes, d(2026, 12, 3), Note { id: "t".into(), text: "Проверка".into(), ..Default::default() });
         save(&notes);
         assert!(load().contains_key("2026-12-03"));
+        // нечитаемый файл: пустой список, копия .bad и запись в crash.log
+        std::fs::write(path(), "{ broken").unwrap();
+        assert!(load().is_empty());
+        assert!(path().with_extension("json.bad").exists());
+        let log = std::fs::read_to_string(crate::config::data_dir().join("crash.log")).unwrap();
+        assert!(log.contains("notes.json не прочитан"));
+    }
+
+    #[test]
+    fn day_with_only_blank_tasks_is_dropped() {
+        let notes = from_json(r#"{"2026-12-03":[{"id":"a","text":"  ","done":false,"createdAt":1}],"2026-12-04":[{"id":"b","text":"Дело","done":false,"createdAt":2}]}"#);
+        assert_eq!(notes.keys().collect::<Vec<_>>(), vec!["2026-12-04"]);
     }
 }

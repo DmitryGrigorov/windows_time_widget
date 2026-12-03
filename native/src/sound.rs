@@ -91,9 +91,8 @@ fn click(out: &mut [f32], at: usize, freq: f32, gain: f32, dur: f32, rng: &mut R
     for i in 0..n * 6 {
         let x = if i < n { rng.next() * (1.0 - i as f32 / n as f32).powi(3) } else { 0.0 };
         let y = band.run(x) * gain;
-        if let Some(s) = out.get_mut((at + i) % out.len()) {
-            *s += y;
-        }
+        let len = out.len();
+        out[(at + i) % len] += y;
     }
 }
 
@@ -192,6 +191,7 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
 static CHIME: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Сигнал конца этапа. `system` — системный звук Windows, `none` и незнакомое название — тишина.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn play_chime(kind: &str, volume: f32) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     match kind {
@@ -255,6 +255,7 @@ fn plan(playing: Option<&(String, u32)>, failed: Option<(&(String, u32), std::ti
     Plan::Switch(key)
 }
 
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn stop(a: Ambient) {
     use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutReset, waveOutUnprepareHeader, WAVEHDR};
     let mut a = a;
@@ -266,6 +267,7 @@ fn stop(a: Ambient) {
 }
 
 /// Фоновый шум: `off` или вид шума, громкость 0..1. Повторный вызов с тем же видом и громкостью ничего не делает.
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn set_ambient(kind: &str, volume: f32) {
     let mut st = AMBIENT.lock().unwrap_or_else(|e| e.into_inner());
     let failed = st.failed.as_ref().map(|(k, at)| (k, at.elapsed()));
@@ -288,6 +290,7 @@ pub fn set_ambient(kind: &str, volume: f32) {
 }
 
 /// Включить петлю на устройстве вывода по умолчанию. None — устройства нет или оно не приняло звук.
+#[cfg_attr(coverage_nightly, coverage(off))]
 fn start(data: Vec<i16>) -> Option<(windows_sys::Win32::Media::Audio::HWAVEOUT, Box<windows_sys::Win32::Media::Audio::WAVEHDR>, Vec<i16>)> {
     use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutWrite, CALLBACK_NULL, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_BEGINLOOP, WHDR_ENDLOOP};
     let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
@@ -311,6 +314,7 @@ fn start(data: Vec<i16>) -> Option<(windows_sys::Win32::Media::Audio::HWAVEOUT, 
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

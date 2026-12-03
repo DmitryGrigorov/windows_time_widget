@@ -170,6 +170,7 @@ pub fn reset_cards_look(cfg: &mut AppConfig) {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 

@@ -873,6 +873,7 @@ pub(crate) fn save_to(path: &Path, cfg: &AppConfig) -> bool {
 
 /// Пустая временная папка для тестов чтения и записи файлов (настоящие данные программы не трогаются).
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub fn test_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("wcw-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -881,6 +882,7 @@ pub fn test_dir(name: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -1225,5 +1227,21 @@ mod tests {
         c.view.cards_calendar = "agenda".into();
         assert!(c.view.mode_calendar_agenda());
         assert_eq!(c.hotkeys.list().len(), 3);
+    }
+
+    #[test]
+    fn normalize_keeps_valid_alternatives() {
+        let mut c = AppConfig::default();
+        c.view.blocks = "side".into();
+        c.view.free_clocks = "list".into();
+        c.view.free_pomodoro = "simple".into();
+        c.view.cards_calendar = "agenda".into();
+        c.pomodoro.display = "detached".into();
+        c.compact.display = "all".into();
+        c.checklist.items = vec![ChecklistItem { id: "mine".into(), text: "Пункт".into(), done: false }];
+        c.calendar.sources = vec![CalendarSource { id: "cal-x".into(), url: "https://x/a.ics".into(), ..Default::default() }];
+        let before = c.to_json();
+        c.normalize();
+        assert_eq!(c.to_json(), before, "допустимые значения нормализация не трогает");
     }
 }

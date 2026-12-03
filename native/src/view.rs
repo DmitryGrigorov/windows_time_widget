@@ -978,6 +978,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
 /// Общее для тестов сцены (view, view_cal, view_cards): контекст egui со шрифтами без чтения системы,
 /// входные данные с постоянной датой и разбор сцены — тексты и области кликов.
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub(crate) mod testkit {
     use super::*;
     use crate::tasks::Note;
@@ -1142,6 +1143,7 @@ pub(crate) mod testkit {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::testkit::*;
     use super::*;

@@ -369,6 +369,7 @@ pub fn focus_ms_on(history: &[Session], day_start: i64) -> i64 {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -622,5 +623,20 @@ mod tests {
         assert_eq!(s.duration, MIN, "меньше минуты не бывает");
         s.command(Cmd::Toggle, r, T0, &mut h);
         assert_eq!(s.display(T0 + 30_000), 30_000, "обратный отсчёт");
+    }
+
+    #[test]
+    fn focus_and_break_buttons_do_not_restart_the_running_phase() {
+        let r = rules("classic", false, false);
+        let mut h = vec![];
+        let mut s = State::default();
+        s.command(Cmd::Focus, r, T0, &mut h);
+        s.command(Cmd::Toggle, r, T0, &mut h);
+        s.command(Cmd::Focus, r, T0 + 5 * MIN, &mut h);
+        assert_eq!((s.phase, s.elapsed(T0 + 5 * MIN)), (Phase::Work, 5 * MIN), "повторный «Фокус» не сбрасывает идущий фокус");
+        s.command(Cmd::Break, r, T0 + 6 * MIN, &mut h);
+        s.command(Cmd::Toggle, r, T0 + 6 * MIN, &mut h);
+        s.command(Cmd::Break, r, T0 + 7 * MIN, &mut h);
+        assert_eq!((s.phase, s.elapsed(T0 + 7 * MIN)), (Phase::Short, MIN), "и «Перерыв» — идущий перерыв");
     }
 }

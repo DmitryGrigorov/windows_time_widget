@@ -7,7 +7,12 @@ use chrono_tz::Tz;
 /// Пояс системы (Windows) в виде идентификатора IANA.
 pub fn system_zone() -> String {
     static Z: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    Z.get_or_init(|| iana_time_zone::get_timezone().ok().filter(|z| is_valid_zone(z)).unwrap_or_else(|| "UTC".into())).clone()
+    Z.get_or_init(|| zone_or_utc(iana_time_zone::get_timezone().ok())).clone()
+}
+
+/// Пояс, который сообщила система, или UTC, если его нет или он неизвестен.
+fn zone_or_utc(found: Option<String>) -> String {
+    found.filter(|z| is_valid_zone(z)).unwrap_or_else(|| "UTC".into())
 }
 
 pub fn is_valid_zone(tz: &str) -> bool {
@@ -133,6 +138,7 @@ pub fn is_daytime(now: DateTime<Utc>, tz: &str) -> bool {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -210,5 +216,12 @@ mod tests {
         assert!(is_daytime(at(2026, 6, 1, 17, 59, 59), "UTC"));
         assert!(!is_daytime(at(2026, 6, 1, 18, 0, 0), "UTC"));
         assert!(!is_daytime(at(2026, 6, 1, 5, 59, 59), "UTC"));
+    }
+
+    #[test]
+    fn unknown_system_zone_falls_back_to_utc() {
+        assert_eq!(zone_or_utc(None), "UTC");
+        assert_eq!(zone_or_utc(Some("Mars/Base".into())), "UTC");
+        assert_eq!(zone_or_utc(Some("Europe/Helsinki".into())), "Europe/Helsinki");
     }
 }
