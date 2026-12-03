@@ -616,6 +616,38 @@ mod tests {
     }
 
     #[test]
+    fn nager_entries_without_a_date_or_name_are_skipped() {
+        let body = r#"[{"name":"x"},{"date":5,"name":"x"},{"date":"2026-01-01"},{"date":"2026-01-01","name":5},{"date":"2026-01-02","localName":"Local"}]"#;
+        assert_eq!(parse_nager(body).unwrap(), vec![(d(2026, 1, 2), "Local".to_string(), true)]);
+    }
+
+    #[test]
+    fn duplicate_nager_days_are_shown_once_and_a_day_off_beats_a_short_day() {
+        // перенесённый выходной в России (понедельник 2 ноября) и дважды присланный региональный праздник в Германии
+        let mut shared = Shared::default();
+        shared.codes.insert("ru-2026".into(), (codes(2026, "ru", &[(11, 2, b'1')]), 0));
+        let regional = (d(2026, 11, 2), "All Souls' Day".to_string(), false);
+        shared.holidays.insert("de-2026".into(), (vec![regional.clone(), regional], 0));
+        let both = merge(&["ru".into(), "de".into()], 2026..=2026, &shared, true, false);
+        assert_eq!(both[&d(2026, 11, 2)], DayMark { kind: DayKind::DayOff, label: "RU: Перенесённый выходной; DE: All Souls' Day".into() });
+        let de = merge(&["de".into()], 2026..=2026, &shared, true, false);
+        assert_eq!(de[&d(2026, 11, 2)].label, "All Souls' Day");
+    }
+
+    #[test]
+    fn background_loader_saves_holidays_of_other_countries() {
+        let dir = crate::config::test_dir("production-nager-loop");
+        let this = chrono::Utc::now().year();
+        let fetch: crate::calsync::Fetch = Arc::new(move |_: &str| Ok(NAGER_DE.replace("2026", &this.to_string())));
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let hcache = dir.join("holidays-cache.json");
+        let tx = spawn_with(egui::Context::default(), shared.clone(), vec!["de".into()], dir.join("production-cache.json"), hcache.clone(), fetch, Duration::ZERO);
+        assert!(wait_for(&shared, |_| hcache.exists()), "праздники записаны в кэш");
+        assert!(load_holidays(&hcache).contains_key(&format!("de-{this}")));
+        drop(tx);
+    }
+
+    #[test]
     fn country_names_and_codes() {
         assert_eq!(COUNTRIES.len(), 195);
         assert!(known("ru") && known("de") && !known("xx"));

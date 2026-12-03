@@ -953,6 +953,14 @@ mod tests {
     }
 
     #[test]
+    fn old_single_country_becomes_the_list() {
+        let cfg = AppConfig::from_json(r#"{"calendar":{"production":{"country":"KZ"}}}"#).unwrap();
+        assert_eq!(cfg.calendar.production.countries, vec!["kz"]);
+        let cfg = AppConfig::from_json(r#"{"calendar":{"production":{"country":"xx","countries":["de"," DE ","zz"]}}}"#).unwrap();
+        assert_eq!(cfg.calendar.production.countries, vec!["de"], "незнакомые и повторы убираются");
+    }
+
+    #[test]
     fn reveal_key_defaults_to_ctrl_and_unknown_is_repaired() {
         assert_eq!(AppConfig::default().window.reveal_key, "ctrl");
         let cfg = AppConfig::from_json(r#"{"window":{"revealKey":"alt"}}"#).unwrap();

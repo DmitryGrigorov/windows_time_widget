@@ -960,7 +960,7 @@ fn ics_help(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         let items: Vec<(String, String)> = ICS_GUIDES.iter().map(|g| (g.0.to_string(), t(g.1))).collect();
         seg(ui, m, &mut st.ics_help, &items);
         ui.add_space(6.0);
-        let Some(&(_, name, site, steps)) = ICS_GUIDES.iter().find(|g| g.0 == st.ics_help) else { return };
+        let &(_, name, site, steps) = ICS_GUIDES.iter().find(|g| g.0 == st.ics_help).unwrap_or(&ICS_GUIDES[0]);
         for (i, step) in steps.iter().enumerate() {
             marked_text(ui, m, &format!("{}. {}", i + 1, t(step)));
         }
@@ -1589,6 +1589,16 @@ mod ui_tests {
         click_role(h, Role::Switch, label);
     }
 
+    #[test]
+    fn marked_text_shows_every_piece_and_skips_empty_ones() {
+        let (app, _kit) = testkit::app_with("marked-text", AppConfig::default(), Default::default());
+        let h = testkit::harness(app, [600.0, 200.0], |ui, app| {
+            let m = app.m3().clone();
+            marked_text(ui, &m, "**Жирное** обычное **ещё**");
+        });
+        assert!(has(&h, "Жирное") && has(&h, " обычное ") && has(&h, "ещё"));
+    }
+
     fn has(h: &H, label: &str) -> bool {
         h.query_all_by_label_contains(label).next().is_some()
     }
@@ -1622,6 +1632,18 @@ mod ui_tests {
 
     fn cfg(h: &H) -> &AppConfig {
         &h.state().cfg
+    }
+
+    #[test]
+    fn country_list_follows_the_interface_language() {
+        let mut c = AppConfig::default();
+        c.language = "en".into();
+        c.calendar.production.enabled = true;
+        let (mut h, _k) = open("set-countries-en", c, 5);
+        click(&mut h, "Добавить страны ▾");
+        type_into(&mut h, "Поиск страны", "germ");
+        click(&mut h, "Germany");
+        assert!(cfg(&h).calendar.production.countries.contains(&"de".to_string()));
     }
 
     #[test]
@@ -1821,6 +1843,7 @@ mod ui_tests {
             s.status.insert("c".into(), crate::calsync::SourceStatus { count: 3, synced: Some(chrono::Local::now().naive_local()), ..Default::default() });
         }
         app.prod.lock().unwrap().error = "нет сети".into();
+        app.prod.lock().unwrap().no_data.insert("va".into());
         app.hooks.settings_height = Some(3600.0);
         app.put_settings(SettingsUi::with_tab(5));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
@@ -1847,6 +1870,12 @@ mod ui_tests {
         retype(&mut h, "казах", "germ");
         click(&mut h, "Германия");
         assert_eq!(cfg(&h).calendar.production.countries, vec!["kz", "de"]);
+        click(&mut h, "Германия");
+        assert_eq!(cfg(&h).calendar.production.countries, vec!["kz"], "повторный щелчок убирает страну");
+        click(&mut h, "Германия");
+        retype(&mut h, "germ", "ватик");
+        assert!(has(&h, "Ватикан · нет данных"));
+        retype(&mut h, "ватик", "germ");
         retype(&mut h, "germ", "xyzzy");
         assert!(has(&h, "Ничего не найдено"));
         retype(&mut h, "xyzzy", "x");
