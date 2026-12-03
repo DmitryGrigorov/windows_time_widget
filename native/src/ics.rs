@@ -69,10 +69,8 @@ fn resolve_tz(raw: Option<&str>) -> Zone {
     if let Ok(tz) = raw.parse::<Tz>() {
         return Zone::Named(tz);
     }
-    if let Some((_, iana)) = WINDOWS_TZ.iter().find(|(w, _)| w.eq_ignore_ascii_case(raw)) {
-        if let Ok(tz) = iana.parse::<Tz>() {
-            return Zone::Named(tz);
-        }
+    if let Some(tz) = WINDOWS_TZ.iter().find(|(w, _)| w.eq_ignore_ascii_case(raw)).and_then(|(_, iana)| iana.parse::<Tz>().ok()) {
+        return Zone::Named(tz);
     }
     // «(UTC+03:00) Moscow» и прочие описания без имени — считаем местным временем
     Zone::Floating
@@ -575,5 +573,69 @@ mod tests {
         assert_eq!(nth_weekday(2026, 11, 0, 5), Some(30));
         assert_eq!(nth_weekday(2026, 11, 1, 5), None);
         assert!(parse("мусор, а не календарь").is_empty());
+    }
+
+    #[test]
+    fn windows_and_unknown_zone_names() {
+        let ev = parse(
+            "BEGIN:VEVENT\nUID:a\nDTSTART;TZID=Russian Standard Time:20261130T120000\nSUMMARY:Москва\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:b\nDTSTART;TZID=\"(UTC+03:00) Moscow\":20261130T120000\nSUMMARY:Описание вместо зоны\nEND:VEVENT",
+        );
+        assert_eq!(starts(&ev), vec![dt(2026, 11, 30, 11, 0), dt(2026, 11, 30, 12, 0)], "неизвестное описание зоны — местное время");
+    }
+
+    #[test]
+    fn hour_skipped_by_dst_is_moved_forward() {
+        // 29 марта 2026 в Хельсинки 03:00–04:00 не существует
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:x\r\nDTSTART;TZID=Europe/Helsinki:20260329T033000\r\nSUMMARY:Ночь\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let ev = parse_ics(text, "src", dt(2026, 3, 1, 0, 0), dt(2026, 4, 30, 0, 0), helsinki());
+        assert_eq!(ev[0].start, dt(2026, 3, 29, 4, 30));
+    }
+
+    #[test]
+    fn escapes_seconds_and_unknown_rules() {
+        let ev = parse(
+            "BEGIN:VEVENT\nUID:s\nDTSTART:20261201T100000Z\nDURATION:PT1M30S\nSUMMARY:Хвост\\\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:u\nDTSTART:20261202T100000Z\nRRULE:FREQ=HOURLY;COUNT=3\nSUMMARY:Неизвестный повтор\nEND:VEVENT",
+        );
+        assert_eq!(ev[0].title, "Хвост", "обратная косая черта в конце строки отбрасывается");
+        assert_eq!(ev[0].end - ev[0].start, Duration::seconds(90));
+        assert_eq!(ev.iter().filter(|e| e.title == "Неизвестный повтор").count(), 1, "непонятный повтор — одно событие");
+    }
+
+    #[test]
+    fn daily_rule_filters_and_bad_byday() {
+        // по будням декабря, «X» в BYDAY пропускается
+        let ev = parse("BEGIN:VEVENT\nUID:d\nDTSTART:20261130T100000\nRRULE:FREQ=DAILY;BYDAY=MO,X,WE;BYMONTH=12;COUNT=3\nSUMMARY:Будни\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 2, 10, 0), dt(2026, 12, 7, 10, 0), dt(2026, 12, 9, 10, 0)]);
+        // BYDAY раньше начала серии в первую неделю не попадает
+        let ev = parse("BEGIN:VEVENT\nUID:w\nDTSTART:20261202T100000\nRRULE:FREQ=WEEKLY;BYDAY=MO,WE;COUNT=2\nSUMMARY:С середины недели\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 12, 2, 10, 0), dt(2026, 12, 7, 10, 0)]);
+    }
+
+    #[test]
+    fn orphan_override_and_monthly_past_the_window() {
+        let ev = parse(
+            "BEGIN:VEVENT\nUID:o\nRECURRENCE-ID:20261204T080000Z\nDTSTART:20261204T100000Z\nSUMMARY:Перенос без серии\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:o2\nRECURRENCE-ID:20261205T080000Z\nSUMMARY:Без начала\nEND:VEVENT\n\
+             BEGIN:VEVENT\nUID:m\nDTSTART:20261231T100000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=31\nSUMMARY:Конец месяца\nEND:VEVENT",
+        );
+        assert_eq!(ev.iter().filter(|e| e.title == "Перенос без серии").count(), 1, "перенос без основной записи всё равно показан");
+        assert!(!ev.iter().any(|e| e.title == "Без начала"));
+        assert_eq!(starts(&ev.iter().filter(|e| e.title == "Конец месяца").cloned().collect::<Vec<_>>()), vec![dt(2026, 12, 31, 10, 0)], "дальше — за краем окна");
+    }
+
+    #[test]
+    fn every_windows_zone_maps_to_a_real_iana_zone() {
+        for (win, iana) in WINDOWS_TZ {
+            assert!(iana.parse::<Tz>().is_ok(), "{win} → {iana}");
+        }
+    }
+
+    #[test]
+    fn monthly_rule_stops_at_the_window_edge_even_in_short_months() {
+        // 30-е число: декабрь и январь есть, в феврале 30-го нет, март — уже за краем окна
+        let ev = parse("BEGIN:VEVENT\nUID:m30\nDTSTART:20261130T100000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=30\nSUMMARY:Тридцатое\nEND:VEVENT");
+        assert_eq!(starts(&ev), vec![dt(2026, 11, 30, 10, 0), dt(2026, 12, 30, 10, 0), dt(2027, 1, 30, 10, 0)]);
     }
 }

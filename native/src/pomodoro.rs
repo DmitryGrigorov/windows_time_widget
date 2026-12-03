@@ -574,4 +574,53 @@ mod tests {
         assert_eq!(split_tag("  #a Созвон  #b "), ("Созвон".to_string(), "a".to_string()));
         assert_eq!(split_tag("Просто # решётка"), ("Просто #  решётка".replace("  ", " "), String::new()));
     }
+
+    #[test]
+    fn every_phase_has_a_translated_label() {
+        for p in [Phase::Idle, Phase::Work, Phase::Short, Phase::Long, Phase::Flow, Phase::FlowBreak] {
+            assert!(crate::i18n::has_translation(p.label()), "{:?}", p);
+        }
+    }
+
+    #[test]
+    fn flowtime_counts_up_and_plus_minus_do_not_apply() {
+        let r = rules("flowtime", false, false);
+        let mut h = vec![];
+        let mut s = State::default();
+        assert_eq!((s.progress(T0), s.remaining(T0)), (0.0, 0), "до старта");
+        s.command(Cmd::Toggle, r, T0, &mut h);
+        assert_eq!(s.phase, Phase::Flow);
+        let now = T0 + 90 * MIN;
+        assert_eq!(s.display(now), 90 * MIN, "секундомер, а не обратный отсчёт");
+        assert_eq!(s.remaining(now), 0);
+        assert!((s.progress(now) - 0.5).abs() < 1e-6, "доля от условного часа");
+        s.command(Cmd::Plus, r, now, &mut h);
+        assert_eq!(s.duration, 0, "у потока нет длительности — «+» ничего не делает");
+    }
+
+    #[test]
+    fn plus_minus_steps_round_to_five_or_one_minute() {
+        let r = rules("classic", false, false);
+        let mut h = vec![];
+        let mut s = State::default();
+        s.command(Cmd::Minus, r, T0, &mut h);
+        assert_eq!((s.phase, s.duration), (Phase::Work, 20 * MIN), "из покоя ± готовит фокус: 25 → 20");
+        s.duration = 23 * MIN;
+        s.command(Cmd::Plus, r, T0, &mut h);
+        assert_eq!(s.duration, 25 * MIN, "некруглое — до ближайшего кратного 5 вверх");
+        s.duration = 23 * MIN;
+        s.command(Cmd::Minus, r, T0, &mut h);
+        assert_eq!(s.duration, 20 * MIN, "и вниз");
+        s.duration = 10 * MIN;
+        s.command(Cmd::Plus, r, T0, &mut h);
+        assert_eq!(s.duration, 15 * MIN, "от 10 вверх — шагом 5");
+        s.duration = 10 * MIN;
+        s.command(Cmd::Minus, r, T0, &mut h);
+        assert_eq!(s.duration, 9 * MIN, "от 10 вниз — по минуте");
+        s.duration = MIN;
+        s.command(Cmd::Minus, r, T0, &mut h);
+        assert_eq!(s.duration, MIN, "меньше минуты не бывает");
+        s.command(Cmd::Toggle, r, T0, &mut h);
+        assert_eq!(s.display(T0 + 30_000), 30_000, "обратный отсчёт");
+    }
 }

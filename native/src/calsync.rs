@@ -55,7 +55,11 @@ pub fn fetch(url: &str) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err("нужна ссылка https://".into());
     }
-    let mut resp = agent().get(&url).call().map_err(|e| e.to_string())?;
+    read_body(agent().get(&url).call().map_err(|e| e.to_string())?)
+}
+
+/// Ответ сервера → текст: не 2xx — ошибка с кодом, тело не больше 16 МБ.
+fn read_body(mut resp: ureq::http::Response<ureq::Body>) -> Result<String, String> {
     let code = resp.status().as_u16();
     if !(200..300).contains(&code) {
         return Err(format!("HTTP {code}"));
@@ -121,7 +125,10 @@ fn out_zone() -> chrono_tz::Tz {
     crate::timecore::system_zone().parse().unwrap_or(chrono_tz::UTC)
 }
 
-fn sync_one(src: &CalendarSource, shared: &Arc<Mutex<Shared>>, ctx: &egui::Context) {
+/// Загрузчик текста по ссылке: в программе — `fetch`, в тестах — подставной.
+pub type Fetch = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+fn sync_one(src: &CalendarSource, shared: &Arc<Mutex<Shared>>, ctx: &egui::Context, fetch: &Fetch) {
     {
         let mut s = shared.lock().unwrap();
         s.status.entry(src.id.clone()).or_default().loading = true;
@@ -162,10 +169,14 @@ fn apply_sources(s: &mut Shared, old: &[CalendarSource], list: &[CalendarSource]
 }
 
 /// Фоновый поток: синхронизация по таймеру, при смене списка источников и по команде «сейчас».
-pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<CalendarSource>, mut minutes: u64) -> Sender<Cmd> {
+pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, sources: Vec<CalendarSource>, minutes: u64) -> Sender<Cmd> {
+    spawn_with(ctx, shared, sources, minutes, cache_path(), Arc::new(fetch), Duration::from_secs(3))
+}
+
+fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<CalendarSource>, mut minutes: u64, cache: std::path::PathBuf, fetch: Fetch, first: Duration) -> Sender<Cmd> {
     let (tx, rx) = channel::<Cmd>();
     // события прошлой синхронизации — сразу, до первой загрузки
-    if let Ok(text) = std::fs::read_to_string(cache_path()) {
+    if let Ok(text) = std::fs::read_to_string(&cache) {
         let mut s = shared.lock().unwrap();
         for (id, synced, events) in cache_from_json(&text, &sources) {
             s.status.insert(id.clone(), SourceStatus { count: events.len(), synced, ..Default::default() });
@@ -174,7 +185,7 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<Ca
         s.version += 1;
     }
     std::thread::spawn(move || {
-        let mut next = Instant::now() + Duration::from_secs(3);
+        let mut next = Instant::now() + first;
         loop {
             match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
                 Ok(Cmd::Config(list, mins)) => {
@@ -191,10 +202,10 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<Ca
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             for src in sources.iter().filter(|s| s.enabled && !s.url.trim().is_empty()) {
-                sync_one(src, &shared, &ctx);
+                sync_one(src, &shared, &ctx, &fetch);
             }
             let text = cache_to_json(&sources, &shared.lock().unwrap());
-            let _ = std::fs::write(cache_path(), text);
+            let _ = std::fs::write(&cache, text);
             next = Instant::now() + Duration::from_secs(minutes.clamp(5, 24 * 60) * 60);
         }
     });
@@ -300,5 +311,68 @@ mod tests {
         assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("b", "https://x/b.ics", true)]), "включили источник");
         assert!(apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", true)]), "добавили источник");
         assert!(!apply_sources(&mut s, &old, &[src("a", "https://x/a.ics", true), src("n", "https://x/n.ics", false)]), "добавили выключенный");
+    }
+
+    /// Дождаться условия (до 10 с).
+    fn wait_for(shared: &Arc<Mutex<Shared>>, ok: impl Fn(&Shared) -> bool) -> bool {
+        (0..500).any(|_| ok(&shared.lock().unwrap()) || { std::thread::sleep(Duration::from_millis(20)); false })
+    }
+
+    #[test]
+    fn all_sources_in_one_list_sorted_by_start() {
+        let at = |h: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap().and_hms_opt(h, 0, 0).unwrap();
+        let mut s = Shared::default();
+        s.events.insert("a".into(), vec![ExtEvent { start: at(12), ..event("1", "a") }]);
+        s.events.insert("b".into(), vec![ExtEvent { start: at(9), ..event("2", "b") }]);
+        let all = all_events(&Arc::new(Mutex::new(s)));
+        assert_eq!(all.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec!["2", "1"]);
+    }
+
+    const ICS: &str = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20991201T100000Z\r\nSUMMARY:Далеко\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn background_sync_loads_saves_cache_and_follows_settings() {
+        let dir = crate::config::test_dir("calsync-loop");
+        let cache = dir.join("events-cache.json");
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let fetch: Fetch = Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            if url.contains("bad") { Err("HTTP 500".into()) } else { Ok(ICS.into()) }
+        });
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let a = src("a", "https://x/a.ics", true);
+        let tx = spawn_with(egui::Context::default(), shared.clone(), vec![a.clone()], 60, cache.clone(), fetch.clone(), Duration::ZERO);
+        assert!(wait_for(&shared, |s| s.status.get("a").is_some_and(|st| st.synced.is_some())), "первая загрузка сразу");
+        assert!(wait_for(&shared, |_| cache.exists()), "кэш записан");
+        // список не изменился — повторной загрузки нет; «Обновить» — есть
+        tx.send(Cmd::Config(vec![a.clone()], 60)).unwrap();
+        tx.send(Cmd::Refresh).unwrap();
+        assert!(wait_for(&shared, |_| calls.lock().unwrap().len() == 2));
+        // новый источник с ошибкой — загрузка сразу, ошибка видна
+        tx.send(Cmd::Config(vec![a.clone(), src("b", "https://x/bad.ics", true)], 60)).unwrap();
+        assert!(wait_for(&shared, |s| s.status.get("b").is_some_and(|st| st.error == "HTTP 500")));
+        drop(tx);
+        // следующий запуск: события из кэша видны до первой загрузки
+        let shared2 = Arc::new(Mutex::new(Shared::default()));
+        let tx2 = spawn_with(egui::Context::default(), shared2.clone(), vec![a], 60, cache, fetch, Duration::from_secs(3600));
+        assert_eq!(shared2.lock().unwrap().status["a"].count, 0, "событие 2099 года вне окна, но запись источника из кэша есть");
+        drop(tx2);
+    }
+
+    #[test]
+    fn server_answers_are_read_or_reported() {
+        let resp = |code: u16, body: &str| ureq::http::Response::builder().status(code).body(ureq::Body::builder().data(body.to_string())).unwrap();
+        assert_eq!(read_body(resp(200, "BEGIN:VCALENDAR")), Ok("BEGIN:VCALENDAR".into()));
+        assert_eq!(read_body(resp(404, "нет")), Err("HTTP 404".into()));
+        // сервер не отвечает — ошибка, а не зависание и не паника
+        assert!(fetch("https://127.0.0.1:1/a.ics").is_err());
+    }
+
+    #[test]
+    fn program_sync_thread_starts_and_stops() {
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let tx = spawn(egui::Context::default(), shared, vec![], 60);
+        drop(tx);
     }
 }

@@ -549,4 +549,25 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn every_weekday_name_is_understood() {
+        // сегодня понедельник 30 ноября: ближайший такой день впереди
+        for (words, day) in [("вт", 1), ("вторник", 1), ("среду", 2), ("thu", 3), ("четверг", 3), ("пятницу", 4), ("fri", 4), ("субботу", 5), ("sat", 5), ("воскресенье", 6), ("sunday", 6)] {
+            let t = p(&format!("Отчёт {words}"));
+            assert_eq!(t.date, d(2026, 12, day), "«{words}»");
+            assert_eq!(t.title, "Отчёт");
+        }
+    }
+
+    #[test]
+    fn odd_dates_and_times_stay_in_the_title() {
+        let t = p("Код 28.11.202 готов");
+        assert!(!t.found_date, "год из трёх цифр — не дата");
+        assert_eq!(t.title, "Код 28.11.202 готов");
+        assert_eq!(p("Встреча с").title, "Встреча с", "«с» в конце — не начало времени");
+        let t = p("с утра пораньше");
+        assert!(!t.found_time);
+        assert_eq!(t.title, "с утра пораньше");
+    }
 }

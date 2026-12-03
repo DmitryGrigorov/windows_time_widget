@@ -142,6 +142,7 @@ const EXTRA: &[(&str, &str)] = &[
     ("Призрак + клики сквозь", "Ghost + click-through"),
     ("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Зажмите Ctrl — виджет вернётся. Выключить — значком в правом нижнем углу виджета или из меню значка в трее", "While it is on, the widget stays see-through like a dim Ghost. Hold Ctrl to bring it back. Turn it off with the icon in the widget's bottom-right corner or from the tray icon menu"),
     ("Настройки не сохраняются: нет доступа к файлу {p}", "Settings are not being saved: no access to {p}"),
+    ("Задачи не сохраняются: нет доступа к файлу {p}", "Tasks are not being saved: no access to {p}"),
     ("Календарь сейчас бейджем — видно в раскрытой карточке", "The calendar is a badge now — visible in the expanded card"),
     ("Часы сейчас бейджем — видно в раскрытой карточке", "The clock is a badge now — visible in the expanded card"),
     ("Заметно, когда часов несколько", "Noticeable when there are several clocks"),
@@ -284,6 +285,11 @@ mod tests {
         ];
         // сокращения дней недели и месяцев переводятся своими таблицами
         let skip = ["пн", "вт", "ср", "чт", "пт", "сб", "вс", "янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
+        let missing = untranslated(&sources, &skip);
+        assert!(missing.is_empty(), "нет перевода:\n{}", missing.join("\n"));
+    }
+
+    fn untranslated(sources: &[(&str, &str)], skip: &[&str]) -> Vec<String> {
         let mut missing = vec![];
         for (file, src) in sources {
             for s in russian_literals(src) {
@@ -292,7 +298,20 @@ mod tests {
                 }
             }
         }
-        assert!(missing.is_empty(), "нет перевода:\n{}", missing.join("\n"));
+        missing
+    }
+
+    #[test]
+    fn missing_translation_is_reported() {
+        let src = "let a = tr(\"Сегодня\"); let b = tr(\"Строка без перевода у теста\");";
+        assert_eq!(untranslated(&[("x.rs", src)], &[]), vec!["x.rs: Строка без перевода у теста".to_string()]);
+        assert!(untranslated(&[("x.rs", src)], &["Строка без перевода у теста"]).is_empty());
+    }
+
+    #[test]
+    fn russian_is_the_default_language() {
+        set_lang("ru");
+        assert!(!EN_ON.load(Ordering::Relaxed));
     }
 
     #[test]

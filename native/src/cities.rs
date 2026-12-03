@@ -79,4 +79,14 @@ mod tests {
         assert_eq!(local_display_name("Europe/Helsinki", false, "", false), "Местное время · Хельсинки");
         assert_eq!(local_display_name("Europe/Helsinki", false, "", true), "Local time · Helsinki");
     }
+
+    #[test]
+    fn posix_offsets_and_odd_etc_names() {
+        assert_eq!(from_id("Etc/GMT-2"), "UTC+2");
+        assert_eq!(from_id("Etc/GMT+5"), "UTC−5");
+        assert_eq!(from_id("Etc/GMT"), "UTC");
+        // без числа после знака — не смещение
+        assert_ne!(from_id("Etc/GMT-"), "UTC+");
+        assert_ne!(from_id("Etc/GMT+x"), "UTC−x");
+    }
 }

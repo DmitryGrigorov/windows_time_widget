@@ -204,4 +204,18 @@ mod tests {
         assert!(!is_dnd(1_000, 1_000), "время вышло — напоминания снова приходят");
         assert!(!is_dnd(0, 1_000));
     }
+
+    #[test]
+    fn dismiss_all_clears_shown_cards_but_keeps_snoozed() {
+        let mut r = Reminders::default();
+        r.check(&snap(), true, at(14, 50, 0), 10, true, false);
+        assert!(!r.cards.is_empty());
+        let key = r.cards[0].key.clone();
+        r.snooze(&key, at(14, 50, 0), 5);
+        r.dismiss_all();
+        assert!(r.cards.is_empty());
+        assert_eq!(r.snoozed.len(), 1, "отложенное вернётся");
+        r.snooze("нет такой", at(14, 50, 0), 5);
+        assert_eq!(r.snoozed.len(), 1);
+    }
 }

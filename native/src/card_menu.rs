@@ -270,4 +270,33 @@ mod tests {
         reset_cards_look(&mut cfg);
         assert_eq!(cfg.card_scale, crate::config::CardScale::default());
     }
+
+    #[test]
+    fn unknown_view_commands_are_ignored() {
+        let mut cfg = AppConfig::default();
+        let before = cfg.to_json();
+        assert!(!apply_view(&mut cfg, "v:clocks:нет"), "неизвестное действие");
+        assert!(!apply_view(&mut cfg, "v:нет:badge"), "неизвестная карточка");
+        assert!(!apply_view(&mut cfg, "v:clocks"), "без действия");
+        assert!(!apply_view(&mut cfg, "x:clocks:badge"), "чужой префикс");
+        assert_eq!(cfg.to_json(), before);
+        // неизвестная опция бейджа ничего не меняет
+        apply_view(&mut cfg, "v:pomodoro:opt:seconds");
+        apply_view(&mut cfg, "v:checklist:full:cards");
+        let mut expected = AppConfig::default();
+        expected.badges.checklist.on = false;
+        assert_eq!(cfg.badges.pomodoro, expected.badges.pomodoro);
+        assert_eq!((cfg.view.free_clocks.as_str(), cfg.badges.checklist.on), (expected.view.free_clocks.as_str(), false));
+    }
+
+    #[test]
+    fn calendar_badge_options_flip() {
+        let mut cfg = AppConfig::default();
+        let b = cfg.badges.calendar.clone();
+        for opt in ["weekday", "month", "year", "dot"] {
+            assert!(apply_view(&mut cfg, &format!("v:calendar:opt:{opt}")));
+        }
+        let c = &cfg.badges.calendar;
+        assert_eq!((c.weekday, c.month, c.year, c.dot), (!b.weekday, !b.month, !b.year, !b.dot));
+    }
 }

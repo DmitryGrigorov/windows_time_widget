@@ -159,15 +159,25 @@ fn take_answer(answer: Result<String, String>, year: i32, this_year: i32) -> Res
 
 /// Фоновый поток: загружает текущий и следующий год выбранной страны, раз в неделю обновляет.
 /// В канал приходит код страны (пустая строка — календарь выключен).
-pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String) -> Sender<String> {
+pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, country: String) -> Sender<String> {
+    spawn_with(ctx, shared, country, cache_path(), Arc::new(crate::calsync::fetch), Duration::from_secs(5))
+}
+
+/// Когда спрашивать снова: после удачи — через 6 ч, после ошибки (нет сети при старте) — через 20 минут,
+/// а не через 6 часов, как раньше: иначе праздники полдня не появлялись.
+fn retry_after(error: &str) -> Duration {
+    Duration::from_secs(if error.is_empty() { 6 * 3600 } else { 20 * 60 })
+}
+
+fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String, cache: std::path::PathBuf, fetch: crate::calsync::Fetch, first: Duration) -> Sender<String> {
     let (tx, rx) = channel::<String>();
     {
         let mut s = shared.lock().unwrap();
-        s.codes = load_cache(&cache_path());
+        s.codes = load_cache(&cache);
         s.version += 1;
     }
     std::thread::spawn(move || {
-        let mut wait = Duration::from_secs(5);
+        let mut wait = first;
         loop {
             match rx.recv_timeout(wait) {
                 Ok(c) => country = c,
@@ -187,7 +197,7 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String
                 if fresh {
                     continue;
                 }
-                let answer = crate::calsync::fetch(&format!("https://isdayoff.ru/api/getdata?year={year}&cc={country}&pre=1"));
+                let answer = fetch(&format!("https://isdayoff.ru/api/getdata?year={year}&cc={country}&pre=1"));
                 match take_answer(answer, year, now.year()) {
                     Ok(Some(codes)) => {
                         shared.lock().unwrap().codes.insert(key, (codes, now.timestamp()));
@@ -197,9 +207,10 @@ pub fn spawn(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut country: String
                     Err(e) => error = e,
                 }
             }
+            wait = retry_after(&error);
             let mut s = shared.lock().unwrap();
             if changed {
-                save_cache(&cache_path(), &s.codes);
+                save_cache(&cache, &s.codes);
             }
             if changed || s.error != error {
                 s.error = error;
@@ -312,5 +323,55 @@ mod tests {
         assert_eq!(take_answer(Ok("100".into()), 2027, 2026), Ok(None), "следующий год ещё не опубликован");
         assert_eq!(take_answer(Ok("100".into()), 2026, 2026), Err("неожиданный ответ сервиса".into()));
         assert_eq!(take_answer(Err("HTTP 503".into()), 2026, 2026), Err("HTTP 503".into()));
+    }
+
+    /// Дождаться условия (до 10 с).
+    fn wait_for(shared: &Arc<Mutex<Shared>>, ok: impl Fn(&Shared) -> bool) -> bool {
+        (0..500).any(|_| ok(&shared.lock().unwrap()) || { std::thread::sleep(Duration::from_millis(20)); false })
+    }
+
+    #[test]
+    fn after_a_failure_it_retries_sooner() {
+        assert_eq!(retry_after(""), Duration::from_secs(6 * 3600));
+        assert!(retry_after("HTTP 503") <= Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn background_loader_fetches_both_years_once_a_week() {
+        let dir = crate::config::test_dir("production-loop");
+        let cache = dir.join("production-cache.json");
+        let this = chrono::Utc::now().year();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        // сервис знает только текущий год; у Беларуси — сбой
+        let fetch: crate::calsync::Fetch = Arc::new(move |url: &str| {
+            log.lock().unwrap().push(url.to_string());
+            if url.contains("cc=by") {
+                return Err("HTTP 503".into());
+            }
+            Ok(if url.contains(&format!("year={this}")) { "0".repeat(days_in_year(this)) } else { "error".into() })
+        });
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let tx = spawn_with(egui::Context::default(), shared.clone(), "ru".into(), cache.clone(), fetch.clone(), Duration::ZERO);
+        assert!(wait_for(&shared, |s| s.codes.contains_key(&format!("ru-{this}"))));
+        assert!(wait_for(&shared, |_| cache.exists()), "кэш записан");
+        assert!(shared.lock().unwrap().error.is_empty(), "следующий год ещё не опубликован — не ошибка");
+        // свежие данные повторно не запрашиваются
+        let before = calls.lock().unwrap().len();
+        tx.send("ru".into()).unwrap();
+        tx.send(String::new()).unwrap();
+        tx.send("by".into()).unwrap();
+        assert!(wait_for(&shared, |s| s.error == "HTTP 503"));
+        assert_eq!(calls.lock().unwrap().iter().skip(before).filter(|u| u.contains("cc=ru") && u.contains(&format!("year={this}"))).count(), 0);
+        drop(tx);
+        // новый запуск берёт ответы из кэша
+        let shared2 = Arc::new(Mutex::new(Shared::default()));
+        drop(spawn_with(egui::Context::default(), shared2.clone(), String::new(), cache, fetch, Duration::from_secs(3600)));
+        assert!(shared2.lock().unwrap().codes.contains_key(&format!("ru-{this}")));
+    }
+
+    #[test]
+    fn program_loader_starts_and_stops() {
+        drop(spawn(egui::Context::default(), Arc::new(Mutex::new(Shared::default())), String::new()));
     }
 }

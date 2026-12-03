@@ -783,10 +783,17 @@ impl AppConfig {
     }
 }
 
+/// `%APPDATA%`. В тестах — своя временная папка: тесты никогда не трогают настоящие данные пользователя.
+pub fn appdata() -> PathBuf {
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("wcw-test-appdata-{}", std::process::id()));
+    #[cfg(not(test))]
+    std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// Папка данных: `%APPDATA%\WorldClockWidgetNative`.
 pub fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("WorldClockWidgetNative");
+    let dir = appdata().join("WorldClockWidgetNative");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -797,8 +804,7 @@ pub fn config_path() -> PathBuf {
 
 /// `config.json` версии на Electron — оттуда настройки переносятся при первом запуске.
 fn electron_config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
-    base.join("World Clock Widget").join("config.json")
+    appdata().join("World Clock Widget").join("config.json")
 }
 
 /// Загрузка: свой файл → настройки версии на Electron → значения по умолчанию.
@@ -812,19 +818,44 @@ pub fn load() -> AppConfig {
 
 /// `load` для заданных файлов. Второе значение — почему свой файл не прочитан (он тогда сохранён как `.json.bad`).
 fn load_from(path: &Path, electron: &Path) -> (AppConfig, Option<String>) {
-    if let Ok(text) = std::fs::read_to_string(path) {
-        return match AppConfig::from_json(&text) {
-            Ok(cfg) => (cfg, None),
-            Err(e) => {
-                // битый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
-                let _ = std::fs::copy(path, path.with_extension("json.bad"));
-                (AppConfig::default(), Some(e))
-            }
-        };
+    // битый или нечитаемый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
+    match read_own(path).and_then(|text| text.map(|t| AppConfig::from_json(&t)).transpose()) {
+        Ok(Some(cfg)) => (cfg, None),
+        Err(e) => {
+            keep_bad(path);
+            (AppConfig::default(), Some(e))
+        }
+        Ok(None) => {
+            let cfg = std::fs::read_to_string(electron).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
+            save_to(path, &cfg);
+            (cfg, None)
+        }
     }
-    let cfg = std::fs::read_to_string(electron).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
-    save_to(path, &cfg);
-    (cfg, None)
+}
+
+/// Чтение своего файла данных. `Ok(None)` — файла нет (первый запуск: можно создать новый);
+/// `Err` — файл есть, но не прочитан (не UTF-8, занят) — его нельзя затирать как отсутствующий.
+/// Занятый файл (OneDrive, антивирус) пробуем прочитать ещё пару раз.
+pub fn read_own(path: &Path) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    let mut last = String::new();
+    for attempt in 0..3 {
+        match std::fs::read_to_string(path) {
+            Ok(text) => return Ok(Some(text)),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::InvalidData => return Err(e.to_string()),
+            Err(e) => last = e.to_string(),
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    Err(last)
+}
+
+/// Копия непрочитанного файла рядом — `<имя>.json.bad`.
+pub fn keep_bad(path: &Path) {
+    let _ = std::fs::copy(path, path.with_extension("json.bad"));
 }
 
 /// Атомарная запись: во временный файл, затем переименование.
@@ -1086,8 +1117,112 @@ mod tests {
     }
 
     #[test]
+    fn file_not_in_utf8_is_kept_as_bad_and_not_overwritten() {
+        let dir = test_dir("cfg-ansi");
+        let own = dir.join("config.json");
+        // «Москва» в cp1251 — так сохраняет Блокнот в кодировке ANSI
+        let bytes = b"{\"language\":\"\xcc\xee\xf1\xea\xe2\xe0\"}".to_vec();
+        std::fs::write(&own, &bytes).unwrap();
+        std::fs::write(dir.join("electron.json"), "{\"language\":\"en\"}").unwrap();
+        let (cfg, err) = load_from(&own, &dir.join("electron.json"));
+        assert!(err.is_some());
+        assert_eq!(cfg.language, AppConfig::default().language, "настройки версии на Electron не подставляются");
+        assert_eq!(std::fs::read(&own).unwrap(), bytes, "сам файл не затёрт");
+        assert_eq!(std::fs::read(own.with_extension("json.bad")).unwrap(), bytes);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_file_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir("cfg-locked");
+        let own = dir.join("config.json");
+        std::fs::write(&own, "{\"language\":\"en\"}").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&own).unwrap();
+        let (_, err) = load_from(&own, &dir.join("missing.json"));
+        assert!(err.is_some(), "занятый файл — ошибка, а не «первый запуск»");
+        drop(lock);
+        assert_eq!(std::fs::read_to_string(&own).unwrap(), "{\"language\":\"en\"}");
+    }
+
+    #[test]
     fn save_reports_failure_instead_of_losing_changes_silently() {
         let dir = test_dir("cfg-fail");
         assert!(!save_to(&dir.join("нет такой папки").join("config.json"), &AppConfig::default()));
+    }
+
+    #[test]
+    fn data_lives_in_its_own_folder_and_tests_never_see_the_real_one() {
+        let dir = data_dir();
+        assert!(dir.ends_with("WorldClockWidgetNative") && dir.is_dir());
+        assert!(dir.starts_with(std::env::temp_dir()), "в тестах — временная папка, не %APPDATA% пользователя");
+        assert_eq!(config_path(), dir.join("config.json"));
+        assert!(electron_config_path().ends_with(Path::new("World Clock Widget").join("config.json")));
+        let mut cfg = load();
+        cfg.language = "en".into();
+        assert!(save(&cfg));
+        assert_eq!(load().language, "en");
+        // битый файл: умолчания, копия .bad и запись в crash.log
+        std::fs::write(config_path(), "{ broken").unwrap();
+        assert_eq!(load().language, "ru");
+        assert!(config_path().with_extension("json.bad").exists());
+        assert!(std::fs::read_to_string(dir.join("crash.log")).unwrap().contains("config.json не прочитан"));
+    }
+
+    #[test]
+    fn normalize_repairs_every_choice_field() {
+        let mut c = AppConfig::default();
+        c.theme.panel_corners = "zigzag".into();
+        c.view.app_mode = "orbit".into();
+        c.view.free_clocks = "x".into();
+        c.view.free_pomodoro = "x".into();
+        c.view.cards_calendar = "x".into();
+        c.calendar.production.country = "mars".into();
+        c.contexts.desktop.seed_color = "#12345".into();
+        c.contexts.app.seed_color = "#ABCDEF".into();
+        c.contexts.app.bg_opacity = -7.0;
+        c.contexts.desktop.bg_opacity = 300.0;
+        c.card_scale.clocks = f32::NAN;
+        c.card_scale.calendar = 10.0;
+        c.pomodoro.sound = "trumpet".into();
+        c.pomodoro.ambient = "jungle".into();
+        c.pomodoro.display = "x".into();
+        c.pomodoro.profile_id = "nope".into();
+        c.pomodoro.sound_volume = 500.0;
+        c.notifications.lead_minutes = 9999;
+        c.calendar.sources = vec![CalendarSource { url: "https://x/a.ics".into(), ..Default::default() }, CalendarSource { id: "b".into(), url: "  ".into(), ..Default::default() }];
+        c.calendar.sync_minutes = 1;
+        c.compact.zones = vec![ClockEntry { id: "z".into(), time_zone: "Nowhere/X".into(), label: String::new() }];
+        c.normalize();
+        assert_eq!(c.theme.panel_corners, "round");
+        assert_eq!((c.view.app_mode.as_str(), c.view.free_clocks.as_str(), c.view.free_pomodoro.as_str(), c.view.cards_calendar.as_str()), ("pill", "cards", "full", "month"));
+        assert!(!c.view.mode_calendar_agenda());
+        assert_eq!(c.calendar.production.country, "ru");
+        assert_eq!((c.contexts.desktop.seed_color.as_str(), c.contexts.app.seed_color.as_str()), ("", "#ABCDEF"));
+        assert_eq!((c.contexts.app.bg_opacity, c.contexts.desktop.bg_opacity), (-1.0, 100.0));
+        assert_eq!((c.card_scale.get("clocks"), c.card_scale.get("calendar"), c.card_scale.get("нет")), (100.0, 50.0, 100.0));
+        assert_eq!((c.pomodoro.sound.as_str(), c.pomodoro.ambient.as_str(), c.pomodoro.display.as_str(), c.pomodoro.profile_id.as_str(), c.pomodoro.sound_volume), ("gong", "off", "embedded", "classic", 100.0));
+        assert_eq!(c.notifications.lead_minutes, 120);
+        assert_eq!(c.calendar.sources.len(), 1, "источник без ссылки отброшен");
+        assert_eq!(c.calendar.sources[0].id, "cal-0");
+        assert_eq!(c.calendar.sync_minutes, 5);
+        assert_eq!(c.compact.zones, CompactCfg::default().zones, "без единой годной зоны — зоны по умолчанию");
+    }
+
+    #[test]
+    fn per_card_settings_by_name() {
+        let mut c = AppConfig::default();
+        for k in ["clocks", "calendar", "pomodoro", "checklist"] {
+            c.card_scale.set(k, 150.0);
+            assert_eq!(c.card_scale.get(k), 150.0);
+            assert!(!c.cards_on_top.get(k));
+        }
+        c.card_scale.set("нет", 150.0);
+        assert!(!c.cards_on_top.get("нет"));
+        c.card_scale.set("clocks", 999.0);
+        assert_eq!(c.card_scale.get("clocks"), 200.0);
+        c.view.cards_calendar = "agenda".into();
+        assert!(c.view.mode_calendar_agenda());
+        assert_eq!(c.hotkeys.list().len(), 3);
     }
 }

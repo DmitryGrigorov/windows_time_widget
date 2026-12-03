@@ -516,4 +516,53 @@ mod tests {
         assert!(find_meeting_link(&["https://example.com/zoom.us/j/1", "просто текст", "https://zoom.us/"]).is_none());
         assert!(is_safe_url("https://example.com/a") && !is_safe_url("file:///c:/x") && !is_safe_url("javascript:alert(1)") && !is_safe_url("https://a b"));
     }
+
+    #[test]
+    fn badly_written_time_makes_an_all_day_task() {
+        let day = d(2026, 12, 3);
+        for bad in ["9", "9:5", "123:00", ":30", "9:300"] {
+            let s = snap(vec![(day, note("a", "Задача", Some(bad), None))]);
+            let it = &items_for_day(&s, true, false, day)[0];
+            assert!(it.all_day && it.start.is_none(), "время «{bad}» не разобрано — задача на весь день");
+        }
+        let s = snap(vec![(day, note("a", "Задача", Some("9:05"), None))]);
+        assert_eq!(items_for_day(&s, true, false, day)[0].start, Some(at(day, 9, 5)), "час одной цифрой подходит");
+    }
+
+    #[test]
+    fn next_event_skips_done_and_all_day() {
+        let day = d(2026, 12, 3);
+        let mut done = note("a", "Сделано", Some("10:00"), None);
+        done.done = true;
+        let s = snap(vec![(day, done), (day, note("b", "Весь день", None, None)), (day, note("c", "Встреча", Some("11:00"), None))]);
+        assert_eq!(next_event(&s, true, at(day, 9, 0)).map(|i| i.title), Some("Встреча".to_string()));
+        assert!(next_event(&s, true, at(day, 12, 0)).is_none(), "прошедшее и через неделю ничего");
+    }
+
+    #[test]
+    fn time_range_without_proper_end_shows_only_start() {
+        let day = d(2026, 12, 3);
+        let mut it = items_for_day(&snap(vec![(day, note("a", "З", Some("10:00"), Some("11:30")))]), true, false, day).remove(0);
+        assert_eq!(time_range(&it, false, false), "10:00–11:30");
+        assert_eq!(time_range(&it, true, true), "10:00 AM–11:30 AM");
+        it.end = it.start;
+        assert_eq!(time_range(&it, false, false), "10:00", "конец не позже начала — только начало");
+        it.end = None;
+        assert_eq!(time_range(&it, false, false), "10:00");
+        it.all_day = true;
+        assert_eq!(time_range(&it, false, true), "All day");
+        assert_eq!(format_hm(at(day, 0, 5), true), "12:05 AM");
+        assert_eq!(format_hm(at(day, 12, 0), true), "12:00 PM");
+    }
+
+    #[test]
+    fn countdown_far_ahead_shows_the_date() {
+        let day = d(2026, 12, 3);
+        let mut it = items_for_day(&snap(vec![(day, note("a", "З", Some("10:00"), None))]), true, false, day).remove(0);
+        let now = at(day - Duration::days(3), 9, 0);
+        assert_eq!(countdown(&it, now, false, false), format!("{}, 10:00", crate::calendar::short_date(day, false)));
+        assert_eq!(countdown(&it, at(day - Duration::days(1), 9, 0), false, true), "tomorrow at 10:00");
+        it.start = None;
+        assert_eq!(countdown(&it, now, false, false), "", "у задачи без времени отсчёта нет");
+    }
 }
