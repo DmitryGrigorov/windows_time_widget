@@ -191,7 +191,7 @@ pub fn wav(samples: &[i16]) -> Vec<u8> {
 /// Буфер играющего сигнала: `PlaySound` читает его, пока звучит, поэтому он живёт до следующего сигнала.
 static CHIME: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Сигнал конца этапа. `system` — системный звук Windows, `none` — тишина.
+/// Сигнал конца этапа. `system` — системный звук Windows, `none` и незнакомое название — тишина.
 pub fn play_chime(kind: &str, volume: f32) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     match kind {
@@ -202,7 +202,7 @@ pub fn play_chime(kind: &str, volume: f32) {
             if samples.is_empty() {
                 return;
             }
-            let mut buf = CHIME.lock().unwrap();
+            let mut buf = CHIME.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 // остановить прежний сигнал, прежде чем менять его буфер
                 PlaySoundW(std::ptr::null(), std::ptr::null_mut(), 0);
@@ -225,7 +225,35 @@ struct Ambient {
 // дескриптор устройства и буфер используются только под замком
 unsafe impl Send for Ambient {}
 
-static AMBIENT: Mutex<Option<Ambient>> = Mutex::new(None);
+/// Что играет и чем закончилась последняя неудачная попытка включить фон (вид и громкость, когда).
+struct AmbientState {
+    playing: Option<Ambient>,
+    failed: Option<((String, u32), std::time::Instant)>,
+}
+
+static AMBIENT: Mutex<AmbientState> = Mutex::new(AmbientState { playing: None, failed: None });
+
+/// Повтор после неудачи (нет устройства вывода звука) — не чаще раза в 30 секунд: `set_ambient` зовётся
+/// каждый кадр, и без паузы программа каждый кадр заново синтезировала бы 4 секунды шума.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Ничего не менять
+    Keep,
+    /// Остановить то, что играет, (если играет) и включить шум с этим ключом, если он не тишина
+    Switch((String, u32)),
+}
+
+/// Решение для фона: `playing` — ключ того, что играет; `failed` — ключ неудачной попытки и сколько прошло.
+fn plan(playing: Option<&(String, u32)>, failed: Option<(&(String, u32), std::time::Duration)>, kind: &str, volume: f32) -> Plan {
+    let key = (kind.to_string(), (volume.clamp(0.0, 1.0) * 100.0).round() as u32);
+    let silent = kind == "off" || key.1 == 0;
+    if playing == Some(&key) || (playing.is_none() && silent) || failed.is_some_and(|(k, ago)| *k == key && ago < RETRY) {
+        return Plan::Keep;
+    }
+    Plan::Switch(key)
+}
 
 fn stop(a: Ambient) {
     use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutReset, waveOutUnprepareHeader, WAVEHDR};
@@ -239,25 +267,34 @@ fn stop(a: Ambient) {
 
 /// Фоновый шум: `off` или вид шума, громкость 0..1. Повторный вызов с тем же видом и громкостью ничего не делает.
 pub fn set_ambient(kind: &str, volume: f32) {
-    use windows_sys::Win32::Media::Audio::{waveOutOpen, waveOutPrepareHeader, waveOutWrite, CALLBACK_NULL, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_BEGINLOOP, WHDR_ENDLOOP};
-    let vol = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let key = (kind.to_string(), vol);
-    let mut cur = AMBIENT.lock().unwrap();
-    if cur.as_ref().map(|a| &a.key) == Some(&key) || (cur.is_none() && (kind == "off" || vol == 0)) {
-        return;
-    }
-    if let Some(old) = cur.take() {
+    let mut st = AMBIENT.lock().unwrap_or_else(|e| e.into_inner());
+    let failed = st.failed.as_ref().map(|(k, at)| (k, at.elapsed()));
+    let Plan::Switch(key) = plan(st.playing.as_ref().map(|a| &a.key), failed, kind, volume) else { return };
+    if let Some(old) = st.playing.take() {
         stop(old);
     }
     let data = ambient_samples(kind, volume);
     if data.is_empty() {
+        st.failed = None;
         return;
     }
+    match start(data) {
+        Some((device, header, data)) => {
+            st.playing = Some(Ambient { key, device, header, _data: data });
+            st.failed = None;
+        }
+        None => st.failed = Some((key, std::time::Instant::now())),
+    }
+}
+
+/// Включить петлю на устройстве вывода по умолчанию. None — устройства нет или оно не приняло звук.
+fn start(data: Vec<i16>) -> Option<(windows_sys::Win32::Media::Audio::HWAVEOUT, Box<windows_sys::Win32::Media::Audio::WAVEHDR>, Vec<i16>)> {
+    use windows_sys::Win32::Media::Audio::{waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutWrite, CALLBACK_NULL, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_BEGINLOOP, WHDR_ENDLOOP};
     let fmt = WAVEFORMATEX { wFormatTag: 1, nChannels: 1, nSamplesPerSec: RATE, nAvgBytesPerSec: RATE * 2, nBlockAlign: 2, wBitsPerSample: 16, cbSize: 0 };
     let mut device = std::ptr::null_mut();
     unsafe {
         if waveOutOpen(&mut device, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL) != 0 {
-            return;
+            return None;
         }
         let mut header: Box<WAVEHDR> = Box::new(std::mem::zeroed());
         header.lpData = data.as_ptr() as *mut u8;
@@ -266,10 +303,10 @@ pub fn set_ambient(kind: &str, volume: f32) {
         header.dwLoops = u32::MAX;
         let size = std::mem::size_of::<WAVEHDR>() as u32;
         if waveOutPrepareHeader(device, &mut *header, size) != 0 || waveOutWrite(device, &mut *header, size) != 0 {
-            windows_sys::Win32::Media::Audio::waveOutClose(device);
-            return;
+            waveOutClose(device);
+            return None;
         }
-        *cur = Some(Ambient { key, device, header, _data: data });
+        Some((device, header, data))
     }
 }
 
@@ -304,6 +341,35 @@ mod tests {
         }
         assert!(ambient_samples("off", 1.0).is_empty());
         assert!(ambient_samples("pink", 0.0).is_empty());
+    }
+
+    #[test]
+    fn ambient_plan() {
+        use std::time::Duration;
+        let k = |kind: &str, v: u32| (kind.to_string(), v);
+        assert_eq!(plan(None, None, "off", 0.5), Plan::Keep, "тишина и так");
+        assert_eq!(plan(None, None, "rain", 0.0), Plan::Keep, "громкость 0 — тишина");
+        assert_eq!(plan(None, None, "rain", 0.5), Plan::Switch(k("rain", 50)));
+        assert_eq!(plan(Some(&k("rain", 50)), None, "rain", 0.501), Plan::Keep, "то же самое не перезапускается");
+        assert_eq!(plan(Some(&k("rain", 50)), None, "rain", 0.6), Plan::Switch(k("rain", 60)));
+        assert_eq!(plan(Some(&k("rain", 50)), None, "off", 0.6), Plan::Switch(k("off", 60)), "выключить играющее");
+        assert_eq!(plan(None, None, "pink", 7.0), Plan::Switch(k("pink", 100)));
+        // нет устройства вывода: та же попытка — не раньше чем через 30 секунд, другая — сразу
+        let failed = k("rain", 50);
+        assert_eq!(plan(None, Some((&failed, Duration::from_secs(5))), "rain", 0.5), Plan::Keep);
+        assert_eq!(plan(None, Some((&failed, Duration::from_secs(31))), "rain", 0.5), Plan::Switch(k("rain", 50)));
+        assert_eq!(plan(None, Some((&failed, Duration::from_secs(5))), "pink", 0.5), Plan::Switch(k("pink", 50)));
+    }
+
+    /// Только то, что не звучит: тишина и незнакомые названия.
+    #[test]
+    fn silent_calls_do_nothing() {
+        play_chime("none", 1.0);
+        play_chime("незнакомый", 1.0);
+        set_ambient("off", 1.0);
+        set_ambient("незнакомый", 0.5);
+        let st = AMBIENT.lock().unwrap();
+        assert!(st.playing.is_none() && st.failed.is_none());
     }
 
     #[test]

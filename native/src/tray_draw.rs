@@ -191,9 +191,9 @@ mod tests {
         assert_eq!(ico.len(), 38 + 5);
     }
 
-    /// Перерисовать `assets/icon.png` и `assets/icon.ico`: `cargo test write_app_icon -- --ignored`.
+    /// Иконка приложения рисуется целиком (PNG и ICO всех размеров) — во временную папку.
+    /// Перерисовать `assets/icon.png` и `assets/icon.ico`: `WCW_WRITE_ICON=1 cargo test write_app_icon`.
     #[test]
-    #[ignore]
     fn write_app_icon() {
         let png = |size: u32| {
             // «7» по центру белой части листка, крупно; рисует Windows (GDI)
@@ -204,9 +204,15 @@ mod tests {
             image::RgbaImage::from_raw(size, size, app_icon(size, &digit)).unwrap().write_to(&mut buf, image::ImageFormat::Png).unwrap();
             buf.into_inner()
         };
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let dir = if std::env::var_os("WCW_WRITE_ICON").is_some() { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets") } else { crate::config::test_dir("app-icon") };
         std::fs::write(dir.join("icon.png"), png(256)).unwrap();
         let sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256];
         std::fs::write(dir.join("icon.ico"), ico(&sizes.map(|s| (s, png(s))))).unwrap();
+        let img = image::open(dir.join("icon.png")).unwrap().into_rgba8();
+        assert_eq!(img.dimensions(), (256, 256));
+        // «7» нарисована: в белой части листка есть тёмные точки
+        assert!(img.pixels().filter(|p| p.0 == [0x1B, 0x1B, 0x1F, 255]).count() > 500);
+        let ico_bytes = std::fs::read(dir.join("icon.ico")).unwrap();
+        assert_eq!(u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]), sizes.len() as u16);
     }
 }

@@ -40,15 +40,18 @@ pub fn parse_release(json: &str) -> Result<(String, String), String> {
     Ok((tag.trim_start_matches(['v', 'V']).to_string(), url.to_string()))
 }
 
-fn check(state: &Arc<Mutex<State>>, ctx: &egui::Context) {
+/// Загрузка страницы: в программе — `calsync::fetch`, в тестах — подстановка без сети.
+type Fetch = fn(&str) -> Result<String, String>;
+
+fn check(state: &Mutex<State>, ctx: &egui::Context, fetch: Fetch, current: &str) {
     state.lock().unwrap().checking = true;
     ctx.request_repaint();
-    let result = crate::calsync::fetch(API).and_then(|text| parse_release(&text));
+    let result = fetch(API).and_then(|text| parse_release(&text));
     let mut s = state.lock().unwrap();
     s.checking = false;
     match result {
         Ok((latest, url)) => {
-            s.newer = is_newer(&latest, env!("CARGO_PKG_VERSION"));
+            s.newer = is_newer(&latest, current);
             s.latest = latest;
             s.url = url;
             s.error.clear();
@@ -61,18 +64,34 @@ fn check(state: &Arc<Mutex<State>>, ctx: &egui::Context) {
 
 /// Фоновая проверка: через минуту после запуска и затем раз в шесть часов.
 pub fn spawn(ctx: egui::Context, state: Arc<Mutex<State>>) {
+    spawn_with(ctx, state, crate::calsync::fetch, Duration::from_secs(60), Duration::from_secs(6 * 3600));
+}
+
+/// Поток держит состояние слабой ссылкой: когда программа его отпускает, проверки прекращаются.
+fn spawn_with(ctx: egui::Context, state: Arc<Mutex<State>>, fetch: Fetch, first: Duration, every: Duration) -> std::thread::JoinHandle<()> {
+    let state = Arc::downgrade(&state);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(60));
-        loop {
-            check(&state, &ctx);
-            std::thread::sleep(Duration::from_secs(6 * 3600));
+        std::thread::sleep(first);
+        while let Some(s) = state.upgrade() {
+            check(&s, &ctx, fetch, env!("CARGO_PKG_VERSION"));
+            drop(s);
+            std::thread::sleep(every);
         }
-    });
+    })
 }
 
 /// Проверить сейчас (кнопка в настройках).
 pub fn check_now(ctx: egui::Context, state: Arc<Mutex<State>>) {
-    std::thread::spawn(move || check(&state, &ctx));
+    check_now_with(ctx, state, crate::calsync::fetch);
+}
+
+fn check_now_with(ctx: egui::Context, state: Arc<Mutex<State>>, fetch: Fetch) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        // повторное нажатие, пока идёт проверка, второй запрос не отправляет
+        if !state.lock().unwrap().checking {
+            check(&state, &ctx, fetch, env!("CARGO_PKG_VERSION"));
+        }
+    })
 }
 
 #[cfg(test)]
@@ -98,5 +117,63 @@ mod tests {
         assert_eq!(parse_release(r#"{"tag_name":"2.1.0","html_url":"https://evil.example/x"}"#).unwrap().1, RELEASES);
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
         assert!(parse_release("не json").is_err());
+    }
+
+    fn release(_: &str) -> Result<String, String> {
+        Ok(r#"{"tag_name":"v99.0.0","html_url":"https://github.com/DmitryGrigorov/windows_time_widget/releases/tag/v99.0.0"}"#.into())
+    }
+
+    fn offline(url: &str) -> Result<String, String> {
+        assert_eq!(url, API, "спрашивается только GitHub");
+        Err("нет сети".into())
+    }
+
+    #[test]
+    fn check_fills_the_state() {
+        let ctx = egui::Context::default();
+        let state = Mutex::new(State::default());
+        check(&state, &ctx, release, "0.0.7");
+        let s = state.lock().unwrap().clone();
+        assert!(s.newer && !s.checking && s.error.is_empty());
+        assert_eq!(s.latest, "99.0.0");
+        assert!(s.url.ends_with("/v99.0.0"));
+        // та же версия — не новее
+        check(&state, &ctx, release, "99.0.0");
+        assert!(!state.lock().unwrap().newer);
+        // ошибка сети: прежний результат остаётся, причина видна
+        check(&state, &ctx, offline, "0.0.7");
+        let s = state.lock().unwrap().clone();
+        assert_eq!(s.error, "нет сети");
+        assert_eq!(s.latest, "99.0.0");
+        assert!(!s.checking);
+        // удачная проверка стирает прошлую ошибку
+        check(&state, &ctx, release, "0.0.7");
+        assert!(state.lock().unwrap().error.is_empty());
+    }
+
+    #[test]
+    fn check_now_runs_in_background_once() {
+        let ctx = egui::Context::default();
+        let state = Arc::new(Mutex::new(State::default()));
+        check_now_with(ctx.clone(), state.clone(), release).join().unwrap();
+        assert_eq!(state.lock().unwrap().latest, "99.0.0");
+        // проверка уже идёт — повторное нажатие ничего не делает
+        let busy = Arc::new(Mutex::new(State { checking: true, ..Default::default() }));
+        check_now_with(ctx, busy.clone(), release).join().unwrap();
+        assert_eq!(busy.lock().unwrap().latest, "");
+    }
+
+    #[test]
+    fn background_checks_stop_when_the_program_lets_go() {
+        let ctx = egui::Context::default();
+        let state = Arc::new(Mutex::new(State::default()));
+        let handle = spawn_with(ctx, state.clone(), release, Duration::ZERO, Duration::from_millis(20));
+        let t = std::time::Instant::now();
+        while state.lock().unwrap().latest.is_empty() {
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(state);
+        handle.join().unwrap();
     }
 }

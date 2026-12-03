@@ -75,13 +75,17 @@ impl Hotkeys {
     pub fn spawn(ctx: egui::Context, list: Vec<String>) -> Self {
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
-        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, PeekMessageW, MSG, PM_NOREMOVE};
         let (tx, rx) = channel();
         let thread_id = Arc::new(Mutex::new(0u32));
         let shared = Arc::new(Mutex::new(list));
         let ok = Arc::new(Mutex::new(vec![]));
         let (tid, sh, okc) = (thread_id.clone(), shared.clone(), ok.clone());
         std::thread::spawn(move || unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            // очередь сообщений потока — до того, как о нём узнают: иначе `update` в первые мгновения (или при
+            // пустом списке) уходил в никуда, и новые сочетания не занимались до перезапуска
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
             *tid.lock().unwrap() = GetCurrentThreadId();
             let mut count = 0;
             loop {
@@ -93,10 +97,12 @@ impl Hotkeys {
                 let result: Vec<bool> = list.iter().enumerate().map(|(i, acc)| parse(acc).is_some_and(|(m, k)| RegisterHotKey(std::ptr::null_mut(), i as i32 + 1, m, k) != 0)).collect();
                 *okc.lock().unwrap() = result;
                 ctx.request_repaint();
-                let mut msg: MSG = std::mem::zeroed();
-                // до команды «список изменился» (WM_APP) обрабатываем нажатия
+                // до команды «список изменился» (WM_APP) обрабатываем нажатия; WM_QUIT — освободить сочетания и выйти
                 loop {
                     if GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) <= 0 {
+                        for id in 0..count {
+                            UnregisterHotKey(std::ptr::null_mut(), id as i32 + 1);
+                        }
                         return;
                     }
                     if msg.message == WM_HOTKEY {
@@ -113,14 +119,24 @@ impl Hotkeys {
 
     /// Сочетания в настройках изменились — занять заново.
     pub fn update(&self, list: Vec<String>) {
-        use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
         *self.list.lock().unwrap() = list;
+        self.post(WM_APP);
+    }
+
+    fn post(&self, message: u32) {
         let tid = *self.thread_id.lock().unwrap();
         if tid != 0 {
             unsafe {
-                PostThreadMessageW(tid, WM_APP, 0, 0);
+                windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW(tid, message, 0, 0);
             }
         }
+    }
+}
+
+impl Drop for Hotkeys {
+    /// Поток освобождает сочетания и завершается.
+    fn drop(&mut self) {
+        self.post(windows_sys::Win32::UI::WindowsAndMessaging::WM_QUIT);
     }
 }
 
@@ -147,5 +163,82 @@ mod tests {
         assert_eq!(parse("Ctrl+F25"), None);
         assert_eq!(parse("Ctrl+Ю"), None);
         assert_eq!(parse("Ctrl++"), None);
+        assert_eq!(parse("Ctrl+F0"), None);
+        assert_eq!(parse("Ctrl+Fx"), None);
+    }
+
+    #[test]
+    fn named_keys() {
+        for (name, vk) in [
+            ("Space", 0x20),
+            ("Enter", 0x0D),
+            ("Return", 0x0D),
+            ("Tab", 0x09),
+            ("Esc", 0x1B),
+            ("Escape", 0x1B),
+            ("Up", 0x26),
+            ("Down", 0x28),
+            ("Left", 0x25),
+            ("Right", 0x27),
+            ("Home", 0x24),
+            ("End", 0x23),
+            ("PageUp", 0x21),
+            ("PageDown", 0x22),
+            ("Insert", 0x2D),
+            ("Delete", 0x2E),
+            ("F1", 0x70),
+        ] {
+            assert_eq!(parse(&format!("Ctrl+{name}")).map(|x| x.1), Some(vk), "{name}");
+        }
+        assert_eq!(parse("Control+Option+Shift+Win+Meta+A").map(|x| x.0), Some(MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN | MOD_NOREPEAT));
+        assert_eq!(parse("CmdOrCtrl+B").map(|x| x.0), Some(MOD_CONTROL | MOD_NOREPEAT));
+    }
+
+    /// Поток сочетаний по-настоящему: занимает редкое сочетание (Ctrl+Alt+Shift+F23 — его нет на обычной
+    /// клавиатуре), сообщает занятое и неверное, передаёт нажатия и освобождает всё при закрытии.
+    #[test]
+    fn thread_registers_reports_and_releases() {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+        const RARE: &str = "Ctrl+Alt+Shift+F23";
+        let wait = |cond: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !cond() {
+                assert!(t.elapsed() < Duration::from_secs(5), "поток сочетаний не ответил");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let ctx = egui::Context::default();
+        let first = Hotkeys::spawn(ctx.clone(), vec![RARE.into(), "W".into()]);
+        wait(&|| first.ok.lock().unwrap().len() == 2);
+        assert_eq!(*first.ok.lock().unwrap(), [true, false], "занято; без модификатора — неверно");
+        // второй поток того же процесса занять то же сочетание не может — так видна «занятость другой программой»
+        let second = Hotkeys::spawn(ctx.clone(), vec![RARE.into()]);
+        wait(&|| second.ok.lock().unwrap().len() == 1);
+        assert_eq!(*second.ok.lock().unwrap(), [false]);
+        // нажатие (подделанное сообщение) приходит номером в списке
+        let tid = *first.thread_id.lock().unwrap();
+        unsafe { PostThreadMessageW(tid, WM_HOTKEY, 1, 0) };
+        assert_eq!(first.rx.recv_timeout(Duration::from_secs(5)), Ok(0));
+        // посторонние сообщения не мешают
+        unsafe { PostThreadMessageW(tid, WM_APP + 1, 0, 0) };
+        // новый список: прежнее сочетание освобождается
+        first.update(vec![]);
+        wait(&|| first.ok.lock().unwrap().is_empty());
+        second.update(vec![RARE.into()]);
+        wait(&|| *second.ok.lock().unwrap() == [true]);
+        drop(first);
+        drop(second);
+        // после закрытия сочетание свободно снова
+        let third = Hotkeys::spawn(ctx, vec![RARE.into()]);
+        wait(&|| {
+            let free = *third.ok.lock().unwrap() == [true];
+            if !free {
+                // закрытый поток мог ещё не успеть освободить — пробуем снова
+                third.update(vec![RARE.into()]);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            free
+        });
     }
 }
