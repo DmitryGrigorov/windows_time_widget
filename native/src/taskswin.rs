@@ -46,6 +46,14 @@ fn repeat_label(r: Option<Repeat>) -> String {
     t(REPEATS.iter().find(|(x, _)| *x == r).map(|(_, l)| *l).unwrap_or("Не повторять"))
 }
 
+/// Кнопка-значок. Имя для экранного диктора — подсказка («Удалить»), а не символ шрифта значков.
+fn icon_button(ui: &mut Ui, g: char, tip: &str) -> bool {
+    let tip = t(tip);
+    let resp = ui.add(Button::new(RichText::new(g.to_string()).family(fonts::icons())).frame(false));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+    resp.on_hover_text(tip).clicked()
+}
+
 /// «ЧЧ:ММ» из поля ввода или None, если пусто / не время.
 fn clean_time(s: &str) -> Option<String> {
     let (h, m) = s.trim().split_once(':')?;
@@ -81,7 +89,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
         });
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(22))).show(ui, |ui| {
             if app.notes_save_failed {
-                let p = crate::tasks::path().display().to_string();
+                let p = app.data_dir().join("notes.json").display().to_string();
                 ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Задачи не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
                 ui.add_space(8.0);
             }
@@ -123,6 +131,8 @@ fn grid(ui: &mut Ui, app: &mut App, m: &M3) {
         for (i, (day, inside)) in row.iter().enumerate() {
             let r = egui::Rect::from_min_size(pos2(rect.left() + cell * i as f32, rect.top()), vec2(cell, cell));
             let resp = ui.interact(r, ui.scope_id().with(("day", *day)), Sense::click());
+            // имя для экранного диктора (и для проверок): полная дата дня
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, *day == app.selected, cal::long_date(*day, en)));
             let center = pos2(r.center().x, r.center().y - 3.0);
             let rad = cell * 0.36;
             let is_today = *day == today;
@@ -171,14 +181,15 @@ fn checklist(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     ScrollArea::vertical().id_salt("checklist").auto_shrink([false, true]).show(ui, |ui| {
         for (i, it) in app.cfg.checklist.items.iter_mut().enumerate() {
             ui.horizontal(|ui| {
-                ui.checkbox(&mut it.done, "");
+                let text = it.text.clone();
+                ui.checkbox(&mut it.done, "").widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, it.done, &text));
                 let mut text = RichText::new(&it.text).color(alpha(m.on_surface, if it.done { 0.55 } else { 1.0 }));
                 if it.done {
                     text = text.strikethrough();
                 }
                 ui.label(text);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(Button::new(RichText::new('\u{E74D}'.to_string()).family(fonts::icons())).frame(false)).on_hover_text(t("Удалить")).clicked() {
+                    if icon_button(ui, '\u{E74D}', "Удалить") {
                         remove = Some(i);
                     }
                 });
@@ -271,7 +282,9 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
         ui.horizontal(|ui| {
             if let Some((id, base)) = &key {
                 let mut done = it.done;
-                if ui.checkbox(&mut done, "").changed() {
+                let resp = ui.checkbox(&mut done, "");
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, done, &it.title));
+                if resp.changed() {
                     tasks::toggle_done(&mut app.notes, *base, id, it.date);
                     app.notes_changed();
                 }
@@ -302,7 +315,7 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let icon = |ui: &mut Ui, g: char, tip: &str| ui.add(Button::new(RichText::new(g.to_string()).family(fonts::icons())).frame(false)).on_hover_text(t(tip)).clicked();
+                let icon = icon_button;
                 if let Some((id, base)) = &key {
                     if icon(ui, '\u{E74D}', "Удалить") {
                         tasks::remove(&mut app.notes, *base, id);
@@ -318,7 +331,7 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                 }
                 if let Some((url, service)) = &it.join {
                     if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary_container)).fill(m.primary_container)).clicked() && agenda::is_safe_url(url) {
-                        platform::open_url(url);
+                        app.os.open_url(url);
                     }
                 }
             });
@@ -362,7 +375,8 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     ui.add(TextEdit::multiline(&mut d.description).hint_text(t("Описание, ссылка на встречу")).desired_width(f32::INFINITY).desired_rows(2));
     let mut close = false;
     ui.horizontal(|ui| {
-        if ui.add(Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() && !d.text.trim().is_empty() {
+        // без названия сохранять нечего — кнопка недоступна (раньше нажатие молча ничего не делало)
+        if ui.add_enabled(!d.text.trim().is_empty(), Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() {
             if let Some(n) = tasks::find_mut(&mut app.notes, *base, id) {
                 n.text = d.text.trim().to_string();
                 n.time = clean_time(&d.time);
@@ -399,5 +413,280 @@ mod tests {
         assert_eq!(clean_time(""), None);
         assert_eq!(clean_time("25:00"), None);
         assert_eq!(clean_time("полдень"), None);
+    }
+}
+
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::app::testkit;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{by, NodeT, Queryable};
+    use egui_kittest::Harness;
+
+    fn harness(app: App) -> Harness<'static, App> {
+        testkit::harness(app, [1000.0, 800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+            app.tasks_open_flag_for_test(open);
+        })
+    }
+
+    /// Поле ввода по подсказке.
+    fn input<'a>(h: &'a Harness<'static, App>, hint: &str) -> egui_kittest::Node<'a> {
+        let hint = hint.to_string();
+        h.get(by().role(Role::TextInput).predicate(move |n| n.placeholder() == Some(hint.as_str())))
+    }
+
+    fn type_into(h: &mut Harness<'static, App>, hint: &str, text: &str) {
+        input(h, hint).focus();
+        h.run();
+        input(h, hint).type_text(text);
+        h.run();
+    }
+
+    fn today() -> NaiveDate {
+        chrono::Local::now().date_naive()
+    }
+
+    fn note(text: &str) -> Note {
+        Note { id: tasks::new_id(), text: text.into(), ..Default::default() }
+    }
+
+    fn notes(h: &Harness<'static, App>, day: NaiveDate) -> Vec<Note> {
+        h.state().notes.get(&tasks::date_key(day)).cloned().unwrap_or_default()
+    }
+
+    const QUICK: &str = "Новая задача: «завтра 15:00 Созвон !! #работа»";
+
+    #[test]
+    fn quick_add_parses_the_phrase_and_shows_the_day() {
+        let (mut app, _k) = testkit::app("tasks-quick");
+        app.open_tasks(today());
+        let mut h = harness(app);
+        type_into(&mut h, QUICK, "завтра 15:00-16:00 Созвон !! #работа каждую неделю");
+        assert!(h.query_by_label_contains("Распознано:").is_some(), "подсказка, что распознано");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let tomorrow = today().succ_opt().unwrap();
+        let list = notes(&h, tomorrow);
+        assert_eq!(list.len(), 1);
+        let n = &list[0];
+        assert_eq!((n.text.as_str(), n.time.as_deref(), n.end_time.as_deref(), n.priority), ("Созвон", Some("15:00"), Some("16:00"), Some(2)));
+        assert_eq!(n.tags.as_deref(), Some(&["работа".to_string()][..]));
+        assert_eq!(n.repeat, Some(Repeat::Weekly));
+        assert_eq!(h.state().selected, tomorrow, "показан день новой задачи");
+        // поле очищено и снова в фокусе — можно вводить следующую
+        assert_eq!(input(&h, QUICK).value().as_deref(), Some(""));
+        assert!(input(&h, QUICK).is_focused());
+        // время без конца — в подсказке одно время
+        type_into(&mut h, QUICK, "10:00 Обед");
+        assert!(h.query_by_label_contains("10:00").is_some());
+        h.key_press(egui::Key::Enter);
+        h.run();
+        // фраза без названия задачу не создаёт
+        type_into(&mut h, QUICK, "завтра");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(notes(&h, tomorrow).len(), 2, "только «Обед» добавлен к «Созвону»");
+    }
+
+    #[test]
+    fn month_arrows_today_and_day_click() {
+        let (mut app, _k) = testkit::app("tasks-grid");
+        let t = today();
+        app.open_tasks(t);
+        let mut h = harness(app);
+        h.get_by_label("\u{E76C}").click();
+        h.run();
+        assert_eq!(h.state().month, cal::add_months(t.year(), t.month(), 1));
+        h.get_by_label("\u{E76B}").click();
+        h.get_by_label("\u{E76B}").click();
+        h.run();
+        assert_eq!(h.state().month, cal::add_months(t.year(), t.month(), -1));
+        // день прошлого месяца выбирается; день из соседнего месяца в сетке переключает месяц
+        let first = NaiveDate::from_ymd_opt(h.state().month.0, h.state().month.1, 1).unwrap();
+        h.get_by_label(&cal::long_date(first, false)).click();
+        h.run();
+        assert_eq!(h.state().selected, first);
+        let outside = cal::month_matrix(first.year(), first.month()).into_iter().flatten().find(|(_, inside)| !inside).unwrap().0;
+        h.get_by_label(&cal::long_date(outside, false)).click();
+        h.run();
+        assert_eq!(h.state().selected, outside);
+        assert_eq!(h.state().month, (outside.year(), outside.month()));
+        h.get_by_label("Сегодня").click();
+        h.run();
+        assert_eq!((h.state().selected, h.state().month), (t, (t.year(), t.month())));
+    }
+
+    #[test]
+    fn checklist_add_toggle_and_clean_up() {
+        let (app, _k) = testkit::app("tasks-checklist");
+        let mut h = harness(app);
+        type_into(&mut h, "Новый пункт — Enter", "Купить хлеб");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        type_into(&mut h, "Новый пункт — Enter", "Позвонить");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        // пустой пункт не добавляется
+        type_into(&mut h, "Новый пункт — Enter", "   ");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        let items: Vec<String> = h.state().cfg.checklist.items.iter().map(|x| x.text.clone()).collect();
+        assert_eq!(items, ["Купить хлеб", "Позвонить"]);
+        h.get(by().role(Role::CheckBox).label("Купить хлеб")).click();
+        h.run();
+        assert!(h.state().cfg.checklist.items[0].done);
+        h.get_by_label("Удалить выполненные (1)").click();
+        h.run();
+        assert_eq!(h.state().cfg.checklist.items.len(), 1);
+        h.get_all_by_label("Удалить").next().unwrap().click();
+        h.run();
+        assert!(h.state().cfg.checklist.items.is_empty());
+    }
+
+    #[test]
+    fn task_row_done_edit_and_delete() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        let mut n = note("Отчёт");
+        n.description = Some("Старое описание".into());
+        tasks::add(&mut data, t + chrono::Duration::days(2), n);
+        let (mut app, _k) = testkit::app_with("tasks-row", Default::default(), data);
+        app.open_tasks(t + chrono::Duration::days(2));
+        let day = app.selected;
+        let mut h = harness(app);
+        assert!(h.query_by_label("Старое описание").is_some());
+        h.get(by().role(Role::CheckBox).label("Отчёт")).click();
+        h.run();
+        assert!(notes(&h, day)[0].done);
+        // правка: открыть, поменять поля, сохранить
+        h.get_by_label("Изменить").click();
+        h.run();
+        let name = h.get(by().role(Role::TextInput).value("Отчёт"));
+        assert_eq!(name.value().as_deref(), Some("Отчёт"));
+        name.focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get(by().role(Role::TextInput).value("Отчёт")).type_text("Годовой отчёт");
+        type_into(&mut h, "15:00", "9:5");
+        type_into(&mut h, "16:00", "10:30");
+        type_into(&mut h, "Теги через пробел", "#работа  срочно");
+        h.get_by_label("!!!").click();
+        h.run();
+        h.get(by().role(Role::ComboBox)).click();
+        h.run();
+        h.get_by_label("Каждый месяц").click();
+        h.run();
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let n = &notes(&h, day)[0];
+        assert_eq!(n.text, "Годовой отчёт");
+        assert_eq!((n.time.as_deref(), n.end_time.as_deref(), n.priority), (Some("09:05"), Some("10:30"), Some(3)));
+        assert_eq!(n.tags.clone().unwrap(), ["работа", "срочно"]);
+        assert_eq!(n.repeat, Some(Repeat::Monthly));
+        assert_eq!(n.description.as_deref(), Some("Старое описание"));
+        assert!(h.query_by_label("Сохранить").is_none(), "редактор закрыт");
+        // правка без повтора сбрасывает отметки выполнения экземпляров; «Отмена» ничего не меняет
+        h.get_by_label("Изменить").click();
+        h.run();
+        h.get(by().role(Role::ComboBox)).click();
+        h.run();
+        h.get_by_label("Не повторять").click();
+        h.run();
+        h.get(by().role(Role::TextInput).value("09:05")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        h.get_by_label("—").click();
+        h.run();
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let n = &notes(&h, day)[0];
+        assert_eq!((n.repeat, n.done_on.clone(), n.priority), (None, None, None));
+        h.get_by_label("Изменить").click();
+        h.run();
+        h.get_by_label("Отмена").click();
+        h.run();
+        assert!(h.query_by_label("Отмена").is_none());
+        // повторное «Изменить» закрывает редактор
+        h.get_by_label("Изменить").click();
+        h.run();
+        h.get_by_label("Изменить").click();
+        h.run();
+        assert!(h.query_by_label("Сохранить").is_none());
+        h.get_by_label("Удалить").click();
+        h.run();
+        assert!(notes(&h, day).is_empty());
+        assert!(h.query_by_label("Заметок на этот день нет").is_some());
+    }
+
+    #[test]
+    fn save_is_unavailable_without_a_name() {
+        let t = today() + chrono::Duration::days(3);
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t, note("Задача"));
+        let (mut app, _k) = testkit::app_with("tasks-empty-name", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        h.get_by_label("Изменить").click();
+        h.run();
+        h.get(by().role(Role::TextInput).value("Задача")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        assert!(h.get_by_label("Сохранить").accesskit_node().is_disabled());
+        h.get_by_label("Сохранить").click();
+        h.run();
+        assert_eq!(notes(&h, t)[0].text, "Задача");
+        assert!(h.query_by_label("Отмена").is_some(), "редактор остался открытым");
+    }
+
+    #[test]
+    fn overdue_moves_to_today_and_meeting_link_opens() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        let mut late = note("Просроченная");
+        late.priority = Some(3);
+        late.tags = Some(vec!["дом".into()]);
+        late.repeat = None;
+        tasks::add(&mut data, t - chrono::Duration::days(2), late);
+        let mut call = note("Созвон https://zoom.us/j/42");
+        call.time = Some("00:00".into());
+        tasks::add(&mut data, t, call);
+        let (mut app, k) = testkit::app_with("tasks-overdue", Default::default(), data);
+        app.external.push(crate::agenda::ExtEvent { id: "e1".into(), source_id: "s".into(), title: "Внешнее событие".into(), start: t.and_hms_opt(23, 58, 0).unwrap(), end: t.and_hms_opt(23, 59, 0).unwrap(), all_day: false, description: String::new(), location: String::new(), url: String::new() });
+        app.notes_save_failed = true;
+        app.open_tasks(t);
+        let mut h = harness(app);
+        assert!(h.query_by_label_contains("Задачи не сохраняются").is_some());
+        assert!(h.query_by_label("Внешнее событие").is_some());
+        assert!(h.query_by_label_contains("просрочено").is_some());
+        h.get_by_label("Подключиться · Zoom").click();
+        h.run();
+        assert!(k.os.called("url https://zoom.us/j/42"));
+        h.get_by_label("На сегодня").click();
+        h.run();
+        assert_eq!(notes(&h, t).len(), 2);
+    }
+
+    #[test]
+    fn closing_the_window() {
+        let (app, _k) = testkit::app("tasks-close");
+        let mut h = harness(app);
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        h.step();
+        assert!(!h.state().tasks_open_for_test());
+    }
+
+    #[test]
+    fn repeat_labels() {
+        assert_eq!(repeat_label(Some(Repeat::Yearly)), "Каждый год");
+        assert_eq!(repeat_label(None), "Не повторять");
     }
 }

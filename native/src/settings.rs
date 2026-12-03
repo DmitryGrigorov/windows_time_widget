@@ -2,7 +2,7 @@
 //! «Главное / Функции / Внешность», справа — секции выбранной вкладки. Изменения применяются сразу.
 use crate::app::App;
 use crate::cities::city_name;
-use crate::config::{config_path, AppConfig, ClockEntry};
+use crate::config::{AppConfig, ClockEntry};
 use crate::fonts::{self, weight_family, WEIGHTS};
 use crate::i18n::{t, tv};
 use crate::platform;
@@ -33,6 +33,21 @@ pub struct SettingsUi {
 impl SettingsUi {
     pub fn with_tab(tab: usize) -> Self {
         Self { tab: tab.min(TABS.len() - 1), ..Default::default() }
+    }
+
+    /// Настройки сброшены не из окна настроек (меню правой кнопки): поле шрифта показывает новое значение.
+    /// Тестам: поставить (Some) или прочитать (None) черновик поля шрифта.
+    #[cfg(test)]
+    pub fn font_query_for_test(&mut self, set: Option<String>) -> Option<String> {
+        if set.is_some() {
+            self.font_query = set;
+        }
+        self.font_query.clone()
+    }
+
+    pub fn forget_edits(&mut self) {
+        self.font_query = None;
+        self.confirm_reset = false;
     }
 
     fn notify(&mut self, m: impl Into<String>) {
@@ -111,14 +126,15 @@ fn row(ui: &mut Ui, m: &M3, label: &str, hint: Option<&str>, control: impl FnOnc
     });
 }
 
-/// Переключатель M3.
-fn switch(ui: &mut Ui, m: &M3, on: &mut bool) -> egui::Response {
+/// Переключатель M3. `label` — имя для экранного диктора (подпись строки рядом с ним).
+fn switch(ui: &mut Ui, m: &M3, on: &mut bool, label: &str) -> egui::Response {
     let size = vec2(48.0, 28.0);
     let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
     let k = ui.ctx().animate_bool(resp.id, *on);
     let p = ui.painter();
     let track = if *on { m.primary } else { m.surface_container_highest };
@@ -131,7 +147,7 @@ fn switch(ui: &mut Ui, m: &M3, on: &mut bool) -> egui::Response {
 
 fn switch_row(ui: &mut Ui, m: &M3, label: &str, hint: Option<&str>, on: &mut bool) {
     row(ui, m, label, hint, |ui| {
-        switch(ui, m, on);
+        switch(ui, m, on, &t(label));
     });
 }
 
@@ -176,7 +192,9 @@ fn slider_row(ui: &mut Ui, m: &M3, label: &str, hint: Option<&str>, v: &mut f32,
             ui.label(RichText::new(t(h)).size(12.0).color(m.on_surface_variant));
         }
         ui.spacing_mut().slider_width = ui.available_width();
-        ui.add(Slider::new(v, range).step_by(step).show_value(false));
+        let name = t(label);
+        // имя ползунка для экранного диктора — подпись над ним
+        ui.add(Slider::new(v, range).step_by(step).show_value(false)).widget_info(|| egui::WidgetInfo::slider(true, *v as f64, &name));
     });
 }
 
@@ -186,7 +204,11 @@ fn caption(ui: &mut Ui, m: &M3, text: impl Into<String>) {
 
 fn icon_button(ui: &mut Ui, glyph: char, tip: &str, enabled: bool) -> bool {
     let b = Button::new(RichText::new(glyph.to_string()).family(fonts::icons())).frame(false);
-    ui.add_enabled(enabled, b).on_hover_text(t(tip)).clicked()
+    let tip = t(tip);
+    let resp = ui.add_enabled(enabled, b);
+    // имя для экранного диктора — подсказка («Удалить»), а не символ шрифта значков
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &tip));
+    resp.on_hover_text(tip).clicked()
 }
 
 /* ───────────────────────────── окно ───────────────────────────── */
@@ -210,7 +232,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
     let builder = ViewportBuilder::default()
         .with_title(t("Мировое время — Настройки"))
         // высоту можно задать для проверки снимком (WCW_SETTINGS_HEIGHT), чтобы видеть вкладку целиком
-        .with_inner_size([1040.0, std::env::var("WCW_SETTINGS_HEIGHT").ok().and_then(|h| h.parse().ok()).unwrap_or(740.0)])
+        .with_inner_size([1040.0, app.hooks.settings_height.unwrap_or(740.0)])
         .with_min_inner_size([860.0, 520.0])
         .with_icon(egui::IconData { rgba, width: w, height: h });
     let mut st = app.take_settings();
@@ -231,7 +253,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface)).show(ui, |ui| {
             let mut area = ScrollArea::vertical().auto_shrink([false, false]);
             // WCW_SETTINGS_SCROLL=<px> — открыть вкладку прокрученной (снимки для README: низ длинной вкладки)
-            if let Some(off) = std::env::var("WCW_SETTINGS_SCROLL").ok().and_then(|v| v.parse::<f32>().ok()) {
+            if let Some(off) = app.hooks.settings_scroll {
                 area = area.vertical_scroll_offset(off);
             }
             area.show(ui, |ui| {
@@ -248,7 +270,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                         ui.label(RichText::new(t(TABS[st.tab].2)).size(24.0));
                         ui.add_space(12.0);
                         if app.save_failed {
-                            let p = crate::config::config_path().display().to_string();
+                            let p = app.config_path().display().to_string();
                             ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Настройки не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
                             ui.add_space(8.0);
                         }
@@ -285,6 +307,7 @@ fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             let (glyph, label, _) = TABS[i];
             let sel = st.tab == i;
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, t(label)));
             let col = if sel { m.on_secondary_container } else { m.on_surface_variant };
             if sel {
                 ui.painter().rect_filled(r, CornerRadius::same(21), m.secondary_container);
@@ -309,7 +332,7 @@ fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         ui.allocate_ui_with_layout(vec2(96.0, 34.0), Layout::left_to_right(Align::Center), |ui| {
             if seg(ui, m, &mut lang, &[("ru".into(), "RU".into()), ("en".into(), "EN".into())]) {
                 app.cfg.language = lang.clone();
-                crate::i18n::set_lang(&lang);
+                app.os.set_lang(&lang);
             }
         });
     });
@@ -443,7 +466,7 @@ fn home_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 chip(ui, "Секунды", &mut b.clocks.seconds);
                 chip(ui, "Вертикальный", &mut b.clocks.vertical);
             }
-            switch(ui, m, &mut b.clocks.on);
+            switch(ui, m, &mut b.clocks.on, &format!("{}: {}", t("Бейджи"), t("Часы")));
         });
         row(ui, m, "Календарь", None, |ui| {
             if b.calendar.on {
@@ -452,19 +475,19 @@ fn home_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 chip(ui, "День недели", &mut b.calendar.weekday);
                 chip(ui, "Вертикальный", &mut b.calendar.vertical);
             }
-            switch(ui, m, &mut b.calendar.on);
+            switch(ui, m, &mut b.calendar.on, &format!("{}: {}", t("Бейджи"), t("Календарь")));
         });
         row(ui, m, "Pomodoro", None, |ui| {
             if b.pomodoro.on {
                 chip(ui, "Вертикальный", &mut b.pomodoro.vertical);
             }
-            switch(ui, m, &mut b.pomodoro.on);
+            switch(ui, m, &mut b.pomodoro.on, &format!("{}: {}", t("Бейджи"), t("Pomodoro")));
         });
         row(ui, m, "Чек-лист", None, |ui| {
             if b.checklist.on {
                 chip(ui, "Вертикальный", &mut b.checklist.vertical);
             }
-            switch(ui, m, &mut b.checklist.on);
+            switch(ui, m, &mut b.checklist.on, &format!("{}: {}", t("Бейджи"), t("Чек-лист")));
         });
     });
     section(ui, m, ic::CLOCK, "Pomodoro", None, |ui| {
@@ -687,7 +710,8 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                         if icon_button(ui, ic::DELETE, "Удалить", true) {
                             remove = Some(i);
                         }
-                        switch(ui, m, &mut src.enabled);
+                        let name = src.name.clone();
+                        switch(ui, m, &mut src.enabled, &name);
                     });
                 });
             });
@@ -740,7 +764,7 @@ fn state_looks(ui: &mut Ui, app: &mut App, m: &M3) {
             }
             let mut own = !l.seed_color.is_empty();
             row(ui, m, "Свой цвет", Some("Выключено — цвет из темы"), |ui| {
-                if switch(ui, m, &mut own).changed() {
+                if switch(ui, m, &mut own, &t("Свой цвет")).changed() {
                     l.seed_color = if own { theme_seed.clone() } else { String::new() };
                 }
                 if own {
@@ -753,7 +777,7 @@ fn state_looks(ui: &mut Ui, app: &mut App, m: &M3) {
             });
             let mut own_bg = l.bg_opacity >= 0.0;
             row(ui, m, "Своя непрозрачность фона карточек", Some("Выключено — как в теме"), |ui| {
-                if switch(ui, m, &mut own_bg).changed() {
+                if switch(ui, m, &mut own_bg, &t("Своя непрозрачность фона карточек")).changed() {
                     l.bg_opacity = if own_bg { theme_bg } else { -1.0 };
                 }
             });
@@ -799,7 +823,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             seg(ui, m, &mut p.sound, &str_items(&[("gong", "Гонг"), ("bell", "Колокольчик"), ("system", "Системный"), ("none", "Без звука")]));
             ui.add_space(8.0);
             if ui.add_enabled(p.sound != "none", Button::new(t("Проверить"))).clicked() {
-                crate::sound::play_chime(&p.sound, p.sound_volume / 100.0);
+                app.os.play_chime(&p.sound, p.sound_volume / 100.0);
             }
         });
         if matches!(p.sound.as_str(), "gong" | "bell") {
@@ -896,7 +920,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             }
         });
     });
-    if clear && platform::confirm(0, &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
+    if clear && app.os.confirm(0, &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
         app.clear_pomo_history();
     }
 }
@@ -944,6 +968,7 @@ fn theme_tab(ui: &mut Ui, app: &mut App, m: &M3) {
                 let c = parse_hex(hex).unwrap_or(Color32::GRAY);
                 let sel = app.cfg.theme.seed_color.eq_ignore_ascii_case(hex);
                 let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, *name));
                 ui.painter().rect_filled(r.shrink(2.0), CornerRadius::same(if sel { 8 } else { 15 }), c);
                 if sel {
                     ui.painter().rect_stroke(r, CornerRadius::same(10), Stroke::new(2.5, m.on_surface), egui::StrokeKind::Inside);
@@ -1082,9 +1107,14 @@ fn fonts_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         if l.mode == "grid" {
             if in_grid >= 2 {
                 let max = in_grid.min(6) as f32;
-                let mut cols = (l.grid_columns as f32).min(max);
+                let shown = (l.grid_columns as f32).min(max);
+                let mut cols = shown;
                 slider_row(ui, m, "Колонок в сетке", None, &mut cols, 1.0..=max, 1.0, "");
-                l.grid_columns = cols.round() as u32;
+                // записываем, только если ползунок сдвинули: иначе один взгляд на вкладку молча урезал
+                // сохранённое число колонок под текущее число часов
+                if cols != shown {
+                    l.grid_columns = cols.round() as u32;
+                }
             } else {
                 ui.label(RichText::new(t("Сетка заметна, когда кроме главных часов есть ещё хотя бы двое: главные занимают всю ширину, остальные идут по колонкам")).size(12.0).color(m.on_surface_variant));
             }
@@ -1101,13 +1131,13 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     // «Где показывать виджет» — сюда из бывшей вкладки «Вид» (просьба пользователя 01.12)
     where_section(ui, app, m);
     section(ui, m, ic::POWER, "Запуск", None, |ui| {
-        let mut on = platform::autostart_enabled();
+        let mut on = app.os.autostart_enabled();
         row(ui, m, "Автозапуск с Windows", None, |ui| {
-            if switch(ui, m, &mut on).changed() {
-                if let Err(e) = platform::set_autostart(on) {
+            if switch(ui, m, &mut on, &t("Автозапуск с Windows")).changed() {
+                if let Err(e) = app.os.set_autostart(on) {
                     st.notify(e);
                 }
-                app.tray_set_autostart(platform::autostart_enabled());
+                app.tray_set_autostart(app.os.autostart_enabled());
             }
         });
     });
@@ -1135,23 +1165,23 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             tv("Версия {v}", &[("v", env!("CARGO_PKG_VERSION"))])
         };
         row(ui, m, "Проверять новую версию", Some("Только уведомление: программа ничего не скачивает и не устанавливает сама"), |ui| {
-            switch(ui, m, &mut app.cfg.check_updates);
+            switch(ui, m, &mut app.cfg.check_updates, &t("Проверять новую версию"));
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new(line).color(if state.newer { m.primary } else { m.on_surface_variant }));
             if ui.button(t("Проверить сейчас")).clicked() {
-                crate::update::check_now(ui.ctx().clone(), app.update.clone());
+                app.os.check_update(ui.ctx(), app.update.clone());
             }
             if ui.button(t("Открыть страницу выпусков")).clicked() {
-                platform::open_url(if state.url.is_empty() { crate::update::RELEASES } else { &state.url });
+                app.os.open_url(if state.url.is_empty() { crate::update::RELEASES } else { &state.url });
             }
         });
     });
     section(ui, m, ic::SAVE, "Настройки", None, |ui| {
-        caption(ui, m, config_path().display().to_string());
+        caption(ui, m, app.config_path().display().to_string());
         ui.horizontal(|ui| {
             if ui.button(t("Открыть папку с настройками")).clicked() {
-                platform::open_folder(&crate::config::data_dir());
+                app.os.open_folder(app.data_dir());
             }
             if ui.button(t("Вернуть виджет на экран")).clicked() {
                 app.request_rescue();
@@ -1192,5 +1222,648 @@ mod tests {
         assert!(search_zones("Europe/", 500).len() > 30);
         assert_eq!(search_zones("Europe/", 7).len(), 7);
         assert!(search_zones("нетакогогорода", 5).is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use crate::app::testkit::{self, Kit};
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{by, NodeT, Queryable};
+    use egui_kittest::Harness;
+
+    type H = Harness<'static, App>;
+
+    /// Окно настроек на вкладке `tab`; окно высокое, чтобы вкладка помещалась без прокрутки.
+    fn open(name: &str, cfg: AppConfig, tab: usize) -> (H, Kit) {
+        let (mut app, kit) = testkit::app_with(name, cfg, Default::default());
+        app.hooks.settings_height = Some(3600.0);
+        app.put_settings(SettingsUi::with_tab(tab));
+        let h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+            app.settings_open_flag_for_test(open);
+        });
+        (h, kit)
+    }
+
+    fn click(h: &mut H, label: &str) {
+        h.get_by_label(label).click();
+        h.run();
+    }
+
+    fn click_role(h: &mut H, role: Role, label: &str) {
+        h.get(by().role(role).label(label)).click();
+        h.run();
+    }
+
+    fn switch(h: &mut H, label: &str) {
+        click_role(h, Role::Switch, label);
+    }
+
+    fn has(h: &H, label: &str) -> bool {
+        h.query_all_by_label_contains(label).next().is_some()
+    }
+
+    fn type_into(h: &mut H, hint: &str, text: &str) {
+        let hint_s = hint.to_string();
+        h.get_all(by().role(Role::TextInput).predicate(move |n| n.placeholder() == Some(hint_s.as_str()))).next().unwrap().focus();
+        h.run();
+        focused(h).type_text(text);
+        h.run();
+    }
+
+    fn focused(h: &H) -> egui_kittest::Node<'_> {
+        h.get_all(by().role(Role::TextInput).predicate(|n| n.is_focused())).next().unwrap()
+    }
+
+    /// Поле по его тексту: выделить всё и напечатать новое.
+    fn retype(h: &mut H, value: &str, text: &str) {
+        h.get_all(by().role(Role::TextInput).value(value)).next().unwrap().focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        focused(h).type_text(text);
+        h.run();
+    }
+
+    fn set_slider(h: &mut H, label: &str, v: f64) {
+        h.get(by().role(Role::Slider).label(label)).set_value_accesskit(v);
+        h.run();
+    }
+
+    fn cfg(h: &H) -> &AppConfig {
+        &h.state().cfg
+    }
+
+    #[test]
+    fn rail_switches_tabs_and_language() {
+        let (mut h, k) = open("set-rail", AppConfig::default(), 0);
+        for i in GROUPS.iter().flat_map(|g| g.1.iter().copied()) {
+            let (_, label, title) = TABS[i];
+            click_role(&mut h, Role::Tab, label);
+            assert!(has(&h, title), "вкладка {i}: {title}");
+        }
+        click(&mut h, "EN");
+        assert_eq!(cfg(&h).language, "en");
+        assert!(k.os.called("lang en"));
+        // выбранный язык повторно не применяется
+        click(&mut h, "EN");
+        assert_eq!(k.os.count("lang"), 1);
+        assert_eq!(SettingsUi::with_tab(99).tab, TABS.len() - 1);
+    }
+
+    #[test]
+    fn home_tab_layout_and_mode_specific_rows() {
+        let mut c = AppConfig::default();
+        c.view.mode = "month".into();
+        c.clocks.push(ClockEntry { id: "x".into(), time_zone: "Asia/Tokyo".into(), label: String::new() });
+        let (mut h, _k) = open("set-home", c, 0);
+        click(&mut h, "Мини-бейдж");
+        assert_eq!(cfg(&h).view.mode, "pill");
+        assert!(!has(&h, "Бейджи: Часы"), "у мини-бейджа нет секций бейджей");
+        click(&mut h, "Столбиком");
+        assert!(cfg(&h).compact.vertical);
+        click(&mut h, "Часы + повестка");
+        click(&mut h, "Справа от часов");
+        assert_eq!(cfg(&h).view.blocks, "side");
+        click(&mut h, "Неделю");
+        assert_eq!(cfg(&h).view.agenda_horizon, "week");
+        switch(&mut h, "Перетаскивать только за ручку");
+        assert_eq!(cfg(&h).window.drag_handle, !AppConfig::default().window.drag_handle);
+        click(&mut h, "Часы + сетка месяца");
+        click(&mut h, "Сетка");
+        assert_eq!(cfg(&h).layout.mode, "grid");
+        switch(&mut h, "Выделять главные часы");
+        switch(&mut h, "Список дел под календарём");
+        switch(&mut h, "Номера недель");
+        switch(&mut h, "Дни соседних месяцев");
+        let d = AppConfig::default();
+        assert_ne!(cfg(&h).calendar.show_day_list, d.calendar.show_day_list);
+        assert_ne!(cfg(&h).calendar.show_week_numbers, d.calendar.show_week_numbers);
+        assert_ne!(cfg(&h).calendar.show_adjacent, d.calendar.show_adjacent);
+        assert_ne!(cfg(&h).layout.emphasize_main, d.layout.emphasize_main);
+        // «Отдельные карточки»: собрать в ряд, карточки поверх окон, чек-лист
+        h.state_mut().cfg.card_windows.insert("clocks".into(), crate::config::CardPos { x: Some(5.0), y: Some(5.0) });
+        click(&mut h, "Отдельные карточки");
+        click(&mut h, "Собрать в ряд");
+        assert!(cfg(&h).card_windows.is_empty());
+        switch(&mut h, "Чек-лист");
+        assert_ne!(cfg(&h).view.show_checklist, d.view.show_checklist);
+        let all = cfg(&h).all_cards_on_top();
+        h.get_all(by().role(Role::Button).label("Поверх всех окон")).next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).all_cards_on_top(), !all);
+        let on = cfg(&h).card_on_top("pomodoro");
+        click_role(&mut h, Role::CheckBox, "Pomodoro");
+        assert_eq!(cfg(&h).card_on_top("pomodoro"), !on);
+        // выключенные часы и календарь убирают свои строки
+        switch(&mut h, "Часы");
+        switch(&mut h, "Календарь и дела");
+        assert!(!has(&h, "Номера недель"));
+        assert!(!has(&h, "Выделять главные часы"));
+    }
+
+    #[test]
+    fn home_tab_badges_pomodoro_reminders_dnd_and_rescue() {
+        let (mut h, _k) = open("set-home2", AppConfig::default(), 0);
+        let b0 = cfg(&h).badges.clone();
+        for key in ["Часы", "Календарь", "Pomodoro", "Чек-лист"] {
+            let name = format!("Бейджи: {key}");
+            let on = h.get(by().role(Role::Switch).label(&name)).accesskit_node().is_selected() == Some(true);
+            if !on {
+                switch(&mut h, &name);
+            }
+        }
+        let b = cfg(&h).badges.clone();
+        assert!(b.clocks.on && b.calendar.on && b.pomodoro.on && b.checklist.on);
+        // чипы внутри включённых бейджей
+        for chip in ["Месяц", "День недели", "Дата", "Город", "Секунды", "Год"] {
+            h.get_all_by_label(chip).next().unwrap().click();
+            h.run();
+        }
+        for _ in 0..4 {
+            // «Вертикальный» есть у каждого бейджа
+            let n = h.get_all_by_label("Вертикальный").count();
+            assert_eq!(n, 4);
+            break;
+        }
+        for i in 0..4 {
+            h.get_all_by_label("Вертикальный").nth(i).unwrap().click();
+            h.run();
+        }
+        let b = cfg(&h).badges.clone();
+        assert_ne!(b.clocks.month, b0.clocks.month);
+        assert_ne!(b.clocks.seconds, b0.clocks.seconds);
+        assert_ne!(b.calendar.year, b0.calendar.year);
+        assert_ne!(b.pomodoro.vertical, b0.pomodoro.vertical);
+        assert_ne!(b.checklist.vertical, b0.checklist.vertical);
+        switch(&mut h, "Таймер Pomodoro в виджете");
+        assert_ne!(cfg(&h).pomodoro.enabled, AppConfig::default().pomodoro.enabled);
+        // напоминания: при включении появляются «заранее», «в момент начала», «звук»
+        h.state_mut().cfg.notifications.enabled = false;
+        h.run();
+        switch(&mut h, "Напоминать о событиях");
+        set_slider(&mut h, "Заранее, минут", 30.0);
+        assert_eq!(cfg(&h).notifications.lead_minutes, 30);
+        let n0 = cfg(&h).notifications.clone();
+        switch(&mut h, "В момент начала");
+        switch(&mut h, "Звук");
+        assert_ne!(cfg(&h).notifications.at_start, n0.at_start);
+        assert_ne!(cfg(&h).notifications.sound, n0.sound);
+        // «Не беспокоить»
+        click(&mut h, "На 1 час");
+        assert!(h.state().dnd_on());
+        assert!(has(&h, "Включено до"));
+        click(&mut h, "Выключить");
+        assert!(!h.state().dnd_on());
+        click(&mut h, "До конца дня");
+        assert!(h.state().dnd_on());
+        h.get_all_by_label("Обычное окно").next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).window.level, "normal");
+        click(&mut h, "Вернуть виджет на экран");
+        assert!(has(&h, "Виджет возвращён на экран"), "сообщение внизу окна");
+    }
+
+    #[test]
+    fn clocks_tab_main_zone_cities_and_format() {
+        let (mut h, _k) = open("set-clocks", AppConfig::default(), 2);
+        switch(&mut h, "Показывать основные часы");
+        assert_ne!(cfg(&h).local.show, AppConfig::default().local.show);
+        type_into(&mut h, "Своё имя", "Дом");
+        assert_eq!(cfg(&h).local.label, "Дом");
+        type_into(&mut h, "Найти город или пояс…", "tokyo");
+        h.get_all_by_label_contains("Asia/Tokyo").next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).local.time_zone, "Asia/Tokyo");
+        click(&mut h, "Как в системе");
+        assert!(cfg(&h).local.time_zone.is_empty());
+        // города: добавить, уже добавленный недоступен, переставить, удалить
+        let before = cfg(&h).clocks.len();
+        for q in ["berlin", "london"] {
+            type_into(&mut h, "Добавить город: начните вводить название…", q);
+            h.get(by().role(Role::Button).label_contains(if q == "berlin" { "Europe/Berlin" } else { "Europe/London" })).click();
+            h.run();
+        }
+        assert_eq!(cfg(&h).clocks.len(), before + 2);
+        type_into(&mut h, "Добавить город: начните вводить название…", "berlin");
+        let n = h.get(by().role(Role::Button).label_contains("Europe/Berlin"));
+        assert_eq!(n.accesskit_node().is_disabled(), true, "уже есть в списке");
+        let last = cfg(&h).clocks.len() - 1;
+        h.get_all_by_label("Вверх").nth(last).unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).clocks[last - 1].time_zone, "Europe/London");
+        h.get_all_by_label("Вниз").nth(last - 1).unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).clocks[last].time_zone, "Europe/London");
+        while !cfg(&h).clocks.is_empty() {
+            h.get_all_by_label("Удалить").next().unwrap().click();
+            h.run();
+        }
+        assert!(has(&h, "Нет часов"));
+        let f0 = cfg(&h).format.clone();
+        for s in ["12-часовой формат", "Секунды", "Показывать дату", "Разница во времени", "Индикатор дня и ночи", "Название города"] {
+            switch(&mut h, s);
+        }
+        let f = &cfg(&h).format;
+        assert!(f.hour12 != f0.hour12 && f.show_seconds != f0.show_seconds && f.show_date != f0.show_date);
+        assert!(f.show_diff != f0.show_diff && f.show_day_night != f0.show_day_night && f.show_city != f0.show_city);
+    }
+
+    #[test]
+    fn calendar_tab_sources_production_and_sync() {
+        let mut c = AppConfig::default();
+        c.calendar.production.enabled = false;
+        for (id, on) in [("a", true), ("b", true), ("c", true), ("d", true), ("e", false)] {
+            c.calendar.sources.push(crate::config::CalendarSource { id: id.into(), name: format!("Кал {id}"), url: "https://x.test/a.ics".into(), enabled: on });
+        }
+        let (mut app, k) = testkit::app_with("set-cal", c, Default::default());
+        {
+            let mut s = app.cal.lock().unwrap();
+            s.status.insert("a".into(), crate::calsync::SourceStatus { loading: true, ..Default::default() });
+            s.status.insert("b".into(), crate::calsync::SourceStatus { error: "404".into(), ..Default::default() });
+            s.status.insert("c".into(), crate::calsync::SourceStatus { count: 3, synced: Some(chrono::Local::now().naive_local()), ..Default::default() });
+        }
+        app.prod.lock().unwrap().error = "нет сети".into();
+        app.hooks.settings_height = Some(3600.0);
+        app.put_settings(SettingsUi::with_tab(5));
+        let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+        });
+        assert!(has(&h, "Загрузка…") && has(&h, "Ошибка: 404") && has(&h, "Событий: 3") && has(&h, "Ещё не загружался") && has(&h, "Выключен"));
+        let c0 = cfg(&h).calendar.clone();
+        switch(&mut h, "Задачи и события в виджете");
+        switch(&mut h, "Номера недель");
+        switch(&mut h, "Дни соседних месяцев");
+        assert_ne!(cfg(&h).calendar.local_enabled, c0.local_enabled);
+        switch(&mut h, "Показывать праздники и переносы");
+        assert!(cfg(&h).calendar.production.enabled);
+        assert!(has(&h, "нет сети"));
+        click(&mut h, "Казахстан");
+        assert_eq!(cfg(&h).calendar.production.country, "kz");
+        switch(&mut h, "Сокращённые дни");
+        assert_ne!(cfg(&h).calendar.production.show_shortened, c0.production.show_shortened);
+        // источник: выключить, удалить
+        switch(&mut h, "Кал a");
+        assert!(!cfg(&h).calendar.sources[0].enabled);
+        while !cfg(&h).calendar.sources.is_empty() {
+            h.get_all_by_label("Удалить").next().unwrap().click();
+            h.run();
+        }
+        assert!(has(&h, "Календарей пока нет"));
+        // ссылка не https — подсказка и кнопка недоступна
+        type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "ftp://x");
+        assert!(has(&h, "Нужна ссылка"));
+        assert!(h.get_by_label("Добавить календарь").accesskit_node().is_disabled());
+        h.get(by().role(Role::TextInput).value("ftp://x")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.key_press(egui::Key::Backspace);
+        h.run();
+        type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "webcal://cal.test/team.ics");
+        click(&mut h, "Добавить календарь");
+        let s = &cfg(&h).calendar.sources;
+        assert_eq!((s.len(), s[0].url.as_str(), s[0].name.as_str()), (1, "https://cal.test/team.ics", "Календарь"));
+        type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "https://cal.test/2.ics");
+        h.get_all(by().role(Role::TextInput).predicate(|n| n.placeholder() == Some("Название"))).last().unwrap().focus();
+        h.run();
+        focused(&h).type_text("Работа");
+        h.run();
+        click(&mut h, "Добавить календарь");
+        assert_eq!(cfg(&h).calendar.sources[1].name, "Работа");
+        click(&mut h, "Синхронизировать сейчас");
+        assert!(k.cal_rx.try_iter().any(|c| matches!(c, crate::calsync::Cmd::Refresh)));
+        set_slider(&mut h, "Обновлять каждые, минут", 60.0);
+        assert_eq!(cfg(&h).calendar.sync_minutes, 60);
+    }
+
+    #[test]
+    fn theme_tab_colors_glass_window_and_ghost() {
+        let (mut h, _k) = open("set-theme", AppConfig::default(), 3);
+        click(&mut h, "Светлая");
+        assert_eq!(cfg(&h).theme.mode, "light");
+        // свой цвет — в палитре: красный канал 255
+        h.get_all(by().role(Role::ColorWell)).next().unwrap().click();
+        h.run();
+        h.get_all(by().role(Role::SpinButton)).next().unwrap().set_value_accesskit(255.0);
+        h.run();
+        assert!(cfg(&h).theme.seed_color.to_uppercase().starts_with("#FF"), "{}", cfg(&h).theme.seed_color);
+        h.key_press(egui::Key::Escape);
+        h.run();
+        click_role(&mut h, Role::Button, "Teal");
+        assert_eq!(cfg(&h).theme.seed_color, "#009688");
+        click(&mut h, "Плотное стекло");
+        assert_eq!(cfg(&h).theme.bg_opacity, 65.0);
+        click(&mut h, "Прозрачная");
+        assert!(!cfg(&h).theme.panel_glass);
+        click(&mut h, "Прямые");
+        assert_eq!(cfg(&h).theme.panel_corners, "square");
+        set_slider(&mut h, "Непрозрачность текста", 50.0);
+        assert_eq!(cfg(&h).theme.text_opacity, 50.0);
+        h.get_all_by_label("Поверх всех окон").next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).window.level, "top");
+        switch(&mut h, "Закрепить позицию");
+        assert_ne!(cfg(&h).window.locked, AppConfig::default().window.locked);
+        click(&mut h, "Под курсором");
+        assert!(cfg(&h).window.ghost && cfg(&h).window.ghost_when == "hover");
+        set_slider(&mut h, "Непрозрачность в тусклом состоянии", 40.0);
+        assert_eq!(cfg(&h).window.ghost_opacity, 40.0);
+        click(&mut h, "Выключен");
+        assert!(!cfg(&h).window.ghost);
+        switch(&mut h, "Клики сквозь виджет");
+        assert!(cfg(&h).window.click_through);
+        assert!(h.query(by().role(Role::Slider).label("Непрозрачность в тусклом состоянии")).is_some(), "при «кликах сквозь» тусклость настраивается");
+        // вид по состояниям: свой цвет и своя подложка для текущего состояния
+        let st = h.state().state();
+        let i = if st == crate::contexts::State::Desktop { 0 } else { 1 };
+        h.get_all(by().role(Role::Switch).label("Свой цвет")).nth(i).unwrap().click();
+        h.run();
+        assert_eq!(crate::contexts::look(cfg(&h), st).seed_color, "#009688");
+        // свой цвет состояния выбирается в палитре рядом с переключателем
+        h.get_all(by().role(Role::ColorWell)).last().unwrap().click();
+        h.run();
+        h.get_all(by().role(Role::SpinButton)).next().unwrap().set_value_accesskit(255.0);
+        h.run();
+        assert!(crate::contexts::look(cfg(&h), st).seed_color.to_uppercase().starts_with("#FF"));
+        h.key_press(egui::Key::Escape);
+        h.run();
+        h.get_all(by().role(Role::Switch).label("Свой цвет")).nth(i).unwrap().click();
+        h.run();
+        assert!(crate::contexts::look(cfg(&h), st).seed_color.is_empty());
+        h.get_all(by().role(Role::Switch).label("Своя непрозрачность фона карточек")).nth(i).unwrap().click();
+        h.run();
+        assert_eq!(crate::contexts::look(cfg(&h), st).bg_opacity, 65.0);
+        h.get_all(by().role(Role::Switch).label("Своя непрозрачность фона карточек")).nth(i).unwrap().click();
+        h.run();
+        assert!(crate::contexts::look(cfg(&h), st).bg_opacity < 0.0);
+        h.get_all(by().role(Role::Slider).label("Масштаб")).nth(i).unwrap().set_value_accesskit(150.0);
+        h.run();
+        assert_eq!(crate::contexts::look(cfg(&h), st).scale, 150.0);
+        // состояние, в котором виджет скрыт, настраивать нечего
+        h.state_mut().cfg.contexts.app.enabled = false;
+        h.state_mut().cfg.contexts.desktop.enabled = false;
+        h.run();
+        assert!(has(&h, "В этом состоянии виджет скрыт"));
+    }
+
+    #[test]
+    fn fonts_tab_family_weights_and_grid() {
+        let mut c = AppConfig::default();
+        for z in ["Asia/Tokyo", "Europe/Paris", "America/New_York"] {
+            c.clocks.push(ClockEntry { id: z.into(), time_zone: z.into(), label: String::new() });
+        }
+        c.layout.mode = "grid".into();
+        let (mut h, _k) = open("set-fonts", c, 4);
+        // семейство вводом: принимается, только если такой шрифт есть
+        let family = cfg(&h).fonts.family.clone();
+        retype(&mut h, &family, "Arial");
+        assert_eq!(cfg(&h).fonts.family == "Arial", fonts::has_family("Arial"));
+        focused(&h).type_text("Нетакого");
+        h.run();
+        assert_ne!(cfg(&h).fonts.family, "ArialНетакого");
+        // список семейств по фильтру; ничего не нашлось — так и написано
+        h.get_all(by().role(Role::ComboBox)).next().unwrap().click();
+        h.run();
+        // в списке остаётся только текущее семейство (если оно установлено) или «Нет совпадений»
+        assert!(has(&h, "Нет совпадений") || fonts::has_family(&cfg(&h).fonts.family));
+        h.key_press(egui::Key::Escape);
+        h.run();
+        let typed = h.get_all(by().role(Role::TextInput).predicate(|n| n.value().is_some_and(|v| v.contains("Нетакого")))).next().unwrap().value().unwrap();
+        retype(&mut h, &typed, "Segoe UI");
+        h.get_all(by().role(Role::ComboBox)).next().unwrap().click();
+        h.run();
+        h.get(by().role(Role::Button).label("Segoe UI")).click();
+        h.run();
+        assert_eq!(cfg(&h).fonts.family, "Segoe UI");
+        // толщина главных часов
+        h.get_all(by().role(Role::ComboBox)).nth(1).unwrap().click();
+        h.run();
+        let w = if cfg(&h).fonts.main.weight == 800 { ("300 · Light", 300) } else { ("800 · ExtraBold", 800) };
+        click(&mut h, w.0);
+        assert_eq!(cfg(&h).fonts.main.weight, w.1);
+        h.get_all(by().role(Role::Slider).label("Размер")).next().unwrap().set_value_accesskit(100.0);
+        h.run();
+        assert_eq!(cfg(&h).fonts.main.size, 100.0);
+        let cols = if cfg(&h).layout.grid_columns == 1 { 2.0 } else { 1.0 };
+        set_slider(&mut h, "Колонок в сетке", cols);
+        assert_eq!(cfg(&h).layout.grid_columns, cols as u32);
+        set_slider(&mut h, "Внутренние отступы (padding)", 20.0);
+        set_slider(&mut h, "Расстояние между карточками (gap)", 8.0);
+        set_slider(&mut h, "Скругление углов (border-radius)", 12.0);
+        let l = &cfg(&h).layout;
+        assert_eq!((l.padding, l.gap, l.radius), (20.0, 8.0, 12.0));
+        click(&mut h, "Колонка");
+        assert_eq!(cfg(&h).layout.mode, "column");
+    }
+
+    #[test]
+    fn font_list_says_when_nothing_matches() {
+        let mut c = AppConfig::default();
+        c.fonts.family = "Шрифт, которого нет".into();
+        let (mut h, _k) = open("set-nofont", c, 4);
+        assert!(has(&h, "не установлен"), "предупреждение о шрифте");
+        retype(&mut h, "Шрифт, которого нет", "zzzz-нет");
+        h.get_all(by().role(Role::ComboBox)).next().unwrap().click();
+        h.run();
+        assert!(has(&h, "Нет совпадений"));
+    }
+
+    #[test]
+    fn single_clock_has_no_arrangement_row_and_hidden_tab_opens_by_number() {
+        let mut c = AppConfig::default();
+        c.view.mode = "month".into();
+        c.clocks.clear();
+        c.local.show = true;
+        let (h, _k) = open("set-single", c, 0);
+        assert!(!has(&h, "Расположение часов"));
+        assert!(has(&h, "Выделять главные часы"));
+        // вкладка 6 (`--settings 6`) — «Где показывать виджет»
+        let (h, _k) = open("set-tab6", AppConfig::default(), 6);
+        assert!(has(&h, "Где показывать виджет"));
+    }
+
+    #[test]
+    fn looking_at_fonts_tab_keeps_saved_grid_columns() {
+        // раньше вкладка сама урезала число колонок под текущее число часов и сохраняла это
+        let mut c = AppConfig::default();
+        c.layout.mode = "grid".into();
+        c.layout.grid_columns = 4;
+        c.layout.emphasize_main = false;
+        for z in ["Asia/Tokyo", "Europe/Paris"] {
+            c.clocks.push(ClockEntry { id: z.into(), time_zone: z.into(), label: String::new() });
+        }
+        let (h, _k) = open("set-grid", c, 4);
+        assert_eq!(cfg(&h).layout.grid_columns, 4);
+        // часов мало для сетки — объяснение вместо ползунка
+        let mut c = AppConfig::default();
+        c.layout.mode = "grid".into();
+        c.clocks.clear();
+        let (h, _k) = open("set-grid2", c, 4);
+        assert!(has(&h, "Сетка заметна"));
+    }
+
+    #[test]
+    fn system_tab_where_autostart_hotkeys_updates_and_reset() {
+        let mut c = AppConfig::default();
+        c.view.auto_switch = false;
+        c.window.level = "desktop".into();
+        c.hotkeys.cycle_mode = "Ctrl+Alt+W".into();
+        let (mut app, k) = testkit::app_with("set-system", c, Default::default());
+        *k.os.ok.borrow_mut() = vec![false, true, true];
+        app.update.lock().unwrap().error = "нет сети".into();
+        app.hooks.settings_height = Some(3600.0);
+        app.save_failed = true;
+        app.put_settings(SettingsUi::with_tab(1));
+        let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+        });
+        assert!(has(&h, "Настройки не сохраняются"));
+        assert!(has(&h, "Сочетание занято другой программой"));
+        assert!(has(&h, "Не удалось проверить: нет сети"));
+        // где показывать
+        click(&mut h, "Поверх приложений");
+        assert_eq!(cfg(&h).window.level, "top");
+        h.get_all_by_label("На рабочем столе").next().unwrap().click();
+        h.run();
+        assert_eq!(cfg(&h).window.level, "desktop");
+        click(&mut h, "Авто");
+        assert!(cfg(&h).view.auto_switch);
+        h.get(by().role(Role::ComboBox)).click();
+        h.run();
+        click(&mut h, "Split View");
+        assert_eq!(cfg(&h).view.app_mode, "split");
+        switch(&mut h, "Показывать на рабочем столе");
+        switch(&mut h, "Показывать поверх приложений");
+        assert!(!cfg(&h).contexts.desktop.enabled && !cfg(&h).contexts.app.enabled);
+        // автозапуск: включается, при ошибке — сообщение
+        switch(&mut h, "Автозапуск с Windows");
+        assert!(k.os.autostart.get());
+        assert!(k.os.trays.borrow().contains(&crate::app::TrayCmd::Autostart(true)));
+        *k.os.autostart_err.borrow_mut() = Some("нет доступа к реестру".into());
+        switch(&mut h, "Автозапуск с Windows");
+        assert!(has(&h, "нет доступа к реестру"));
+        // горячая клавиша
+        retype(&mut h, "Ctrl+Alt+N", "Ctrl+Alt+Q");
+        assert_eq!(cfg(&h).hotkeys.quick_add, "Ctrl+Alt+Q");
+        // обновления
+        switch(&mut h, "Проверять новую версию");
+        assert_ne!(cfg(&h).check_updates, AppConfig::default().check_updates);
+        click(&mut h, "Проверить сейчас");
+        assert!(k.os.called("update"));
+        click(&mut h, "Открыть страницу выпусков");
+        assert!(k.os.called(&format!("url {}", crate::update::RELEASES)));
+        for (st, text) in [
+            (crate::update::State { checking: true, ..Default::default() }, "Проверка…"),
+            (crate::update::State { newer: true, latest: "9.9.9".into(), url: "https://x.test/r".into(), ..Default::default() }, "Доступна версия 9.9.9"),
+            (crate::update::State { latest: "0.0.1".into(), ..Default::default() }, "У вас последняя версия"),
+            (crate::update::State::default(), "Версия "),
+        ] {
+            let url = st.url.clone();
+            *h.state().update.lock().unwrap() = st;
+            h.run();
+            assert!(has(&h, text), "{text}");
+            if !url.is_empty() {
+                click(&mut h, "Открыть страницу выпусков");
+                assert!(k.os.called(&format!("url {url}")));
+            }
+        }
+        // папка и сброс
+        click(&mut h, "Открыть папку с настройками");
+        assert!(k.os.called(&format!("folder {}", k.dir.display())));
+        h.get_all_by_label("Вернуть виджет на экран").next().unwrap().click();
+        h.run();
+        click(&mut h, "Сбросить все настройки…");
+        assert!(has(&h, "Города, календари"));
+        click(&mut h, "Отмена");
+        assert!(h.query_by_label("Да, сбросить").is_none());
+        h.state_mut().cfg.clocks.push(ClockEntry { id: "k".into(), time_zone: "Asia/Tokyo".into(), label: String::new() });
+        click(&mut h, "Сбросить все настройки…");
+        click(&mut h, "Да, сбросить");
+        assert!(has(&h, "Настройки сброшены"));
+        assert!(!cfg(&h).view.auto_switch, "вид вернулся к исходному");
+        assert_eq!(cfg(&h).clocks.last().unwrap().time_zone, "Asia/Tokyo", "города остались");
+    }
+
+    #[test]
+    fn pomodoro_tab_settings_sounds_and_stats() {
+        let mut c = AppConfig::default();
+        c.pomodoro.enabled = false;
+        let (mut app, k) = testkit::app_with("set-pomo", c, Default::default());
+        let now = chrono::Utc::now().timestamp_millis();
+        let hist = app.pomo_history_for_test();
+        hist.push(crate::pomodoro::Session { start: now - 3_000_000, end: now - 1_000_000, ms: 25 * 60_000, title: "Отчёт #работа".into() });
+        hist.push(crate::pomodoro::Session { start: now - 9_000_000, end: now - 4_000_000, ms: 70 * 60_000, title: String::new() });
+        app.hooks.settings_height = Some(3600.0);
+        app.put_settings(SettingsUi::with_tab(7));
+        let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+        });
+        assert!(!has(&h, "Звуки"), "выключенный таймер — только переключатель");
+        switch(&mut h, "Таймер Pomodoro в виджете");
+        assert!(cfg(&h).pomodoro.enabled);
+        assert!(has(&h, "1 ч 35 мин"), "фокус за сегодня");
+        h.get(by().role(Role::ComboBox)).click();
+        h.run();
+        click(&mut h, "Глубокая работа 50/10");
+        assert_eq!(cfg(&h).pomodoro.profile_id, "deep50");
+        click(&mut h, "Отдельное окно");
+        assert_eq!(cfg(&h).pomodoro.display, "detached");
+        let p0 = cfg(&h).pomodoro.clone();
+        for s in ["Автостарт перерывов", "Автостарт работы", "Показывать таймер, когда он не запущен"] {
+            switch(&mut h, s);
+        }
+        let p = &cfg(&h).pomodoro;
+        assert!(p.auto_start_breaks != p0.auto_start_breaks && p.auto_start_work != p0.auto_start_work && p.show_when_idle != p0.show_when_idle);
+        click(&mut h, "Колокольчик");
+        set_slider(&mut h, "Громкость сигнала", 40.0);
+        assert_eq!(cfg(&h).pomodoro.sound_volume, 40.0);
+        click(&mut h, "Проверить");
+        assert!(k.os.called("chime bell"));
+        click(&mut h, "Без звука");
+        assert!(h.get_by_label("Проверить").accesskit_node().is_disabled());
+        click(&mut h, "Дождь");
+        set_slider(&mut h, "Громкость фона", 30.0);
+        switch(&mut h, "Только во время фокуса");
+        assert_eq!((cfg(&h).pomodoro.ambient.as_str(), cfg(&h).pomodoro.ambient_volume), ("rain", 30.0));
+        // очистка истории — только после подтверждения
+        click(&mut h, "Очистить историю");
+        assert!(k.os.called("confirm"));
+        assert_eq!(h.state_mut().pomo_history_for_test().len(), 2);
+        k.os.confirm.set(true);
+        click(&mut h, "Очистить историю");
+        assert!(h.state_mut().pomo_history_for_test().is_empty());
+        assert!(has(&h, "Пока нет данных"));
+    }
+
+    #[test]
+    fn snackbar_goes_away_and_window_closes() {
+        let (mut h, _k) = open("set-snack", AppConfig::default(), 0);
+        click(&mut h, "Вернуть виджет на экран");
+        assert!(has(&h, "Виджет возвращён на экран"));
+        std::thread::sleep(std::time::Duration::from_millis(2700));
+        h.step();
+        h.step();
+        assert!(!has(&h, "Виджет возвращён на экран"));
+        h.state_mut().hooks.settings_scroll = Some(100.0);
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        h.step();
+        assert!(!h.state().settings_open_for_test());
+    }
+
+    #[test]
+    fn weight_names() {
+        assert_eq!(weight_label(800), "800 · ExtraBold");
+        assert_eq!(weight_label(900), "800 · ExtraBold");
+        assert_eq!(weight_label(500), "500 · Medium");
+        assert_eq!(weight_label(600), "600 · SemiBold");
+        assert_eq!(weight_label(700), "700 · Bold");
+        assert_eq!(weight_label(400), "400 · Regular");
     }
 }

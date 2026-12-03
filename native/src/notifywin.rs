@@ -4,7 +4,6 @@ use crate::agenda;
 use crate::app::App;
 use crate::fonts;
 use crate::i18n::{t, tv};
-use crate::platform;
 use egui::{vec2, Button, CornerRadius, Frame, Margin, RichText, Stroke, ViewportBuilder, ViewportId};
 
 const WIDTH: f32 = 470.0;
@@ -54,7 +53,7 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
                     ui.horizontal(|ui| {
                         if let Some((url, service)) = &c.join {
                             if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary)).fill(m.primary)).clicked() && agenda::is_safe_url(url) {
-                                platform::open_url(url);
+                                app.os.open_url(url);
                                 dismiss.push(c.key.clone());
                             }
                         }
@@ -75,5 +74,66 @@ pub fn show(ctx: &egui::Context, app: &mut App) {
     }
     for key in snooze {
         app.reminders.snooze(&key, now, 5);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use crate::app::testkit;
+    use crate::reminders::Card;
+    use egui_kittest::kittest::Queryable;
+
+    fn card(key: &str, lead: i64, start_in_min: i64, join: Option<(&str, &'static str)>) -> Card {
+        let start = chrono::Local::now().naive_local() + chrono::Duration::minutes(start_in_min);
+        Card { key: key.into(), title: format!("Событие {key}"), start, end: Some(start + chrono::Duration::minutes(30)), lead, join: join.map(|(u, s)| (u.to_string(), s)) }
+    }
+
+    fn window(app: crate::app::App) -> egui_kittest::Harness<'static, crate::app::App> {
+        testkit::harness(app, [1400.0, 900.0], |ui, app| super::show(ui.ctx(), app))
+    }
+
+    #[test]
+    fn no_cards_no_window() {
+        let (app, _k) = testkit::app("notify-empty");
+        let h = window(app);
+        assert!(h.query_by_label("Закрыть").is_none());
+    }
+
+    #[test]
+    fn buttons_join_snooze_and_close() {
+        let (mut app, k) = testkit::app("notify-buttons");
+        app.reminders.cards = vec![card("a", 10, 10, Some(("https://zoom.us/j/1", "Zoom"))), card("b", 0, 0, None), card("c", -1, -5, None)];
+        let mut h = window(app);
+        // подписи: «через N мин», «началось», просто «напоминание»
+        assert!(h.query_by_label_contains("ЧЕРЕЗ").is_some());
+        assert!(h.query_by_label("НАЧАЛОСЬ").is_some());
+        assert!(h.query_by_label("НАПОМИНАНИЕ").is_some());
+        // «Подключиться» открывает встречу и убирает карточку
+        h.get_by_label("Подключиться · Zoom").click();
+        h.run();
+        assert!(k.os.called("url https://zoom.us/j/1"));
+        assert!(h.state().reminders.cards.iter().all(|c| c.key != "a"));
+        // «Отложить» убирает карточку до срока, «Закрыть» — совсем
+        h.get_all_by_label("Отложить на 5 мин").next().unwrap().click();
+        h.run();
+        assert_eq!(h.state().reminders.cards.len(), 1);
+        h.get_by_label("Закрыть").click();
+        h.run();
+        assert!(h.state().reminders.cards.is_empty());
+    }
+
+    #[test]
+    fn unsafe_link_is_not_opened() {
+        let (mut app, k) = testkit::app("notify-unsafe");
+        let mut c = card("x", 5, 5, Some(("javascript:alert(1)", "Zoom")));
+        c.end = None;
+        app.reminders.cards = vec![c];
+        let mut h = window(app);
+        if let Some(b) = h.query_by_label("Подключиться · Zoom") {
+            b.click();
+            h.run();
+        }
+        assert!(!k.os.called("url"), "небезопасная ссылка не открывается");
     }
 }

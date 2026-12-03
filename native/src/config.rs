@@ -860,12 +860,13 @@ pub fn keep_bad(path: &Path) {
 
 /// Атомарная запись: во временный файл, затем переименование.
 /// Записать настройки. `false` — записать не удалось (нет прав на папку и т.п.): программа об этом говорит,
-/// а не теряет изменения молча.
+/// а не теряет изменения молча. (Программа пишет через `save_to` в папку данных `App`.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save(cfg: &AppConfig) -> bool {
     save_to(&config_path(), cfg)
 }
 
-fn save_to(path: &Path, cfg: &AppConfig) -> bool {
+pub(crate) fn save_to(path: &Path, cfg: &AppConfig) -> bool {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, cfg.to_json()).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }

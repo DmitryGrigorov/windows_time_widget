@@ -54,6 +54,208 @@ struct Applied {
     locked: Option<bool>,
 }
 
+/// Команда значку в трее.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrayCmd {
+    Locked(bool),
+    ClickThrough(bool),
+    Autostart(bool),
+    Lang(bool),
+    CalendarIcon(u32, bool),
+}
+
+/// Всё, что приложение делает с системой: курсор и окна Windows, трей, звук, горячие клавиши, автозапуск,
+/// язык, выход. В программе — `RealOs`, в тестах — запись вызовов вместо настоящих действий.
+pub trait Os {
+    fn cursor_in(&self, hwnd: isize) -> Option<(f32, f32)>;
+    fn cursor_over(&self, hwnd: isize) -> bool;
+    fn ctrl_down(&self) -> bool;
+    fn left_button_down(&self) -> bool;
+    fn foreground(&self) -> (String, bool);
+    fn work_area(&self, hwnd: isize) -> Option<[f32; 4]>;
+    fn find_window(&self, title: &str) -> isize;
+    fn set_glass(&self, hwnd: isize, on: bool, corners: &str);
+    fn show_context_menu(&self, hwnd: isize, entries: &[MenuEntry]);
+    fn confirm(&self, hwnd: isize, title: &str, text: &str) -> bool;
+    fn open_url(&self, url: &str);
+    fn open_folder(&self, path: &std::path::Path);
+    fn beep(&self);
+    fn light_taskbar(&self) -> bool;
+    fn autostart_enabled(&self) -> bool;
+    fn set_autostart(&self, on: bool) -> Result<(), String>;
+    fn play_chime(&self, kind: &str, volume: f32);
+    fn set_ambient(&self, kind: &str, volume: f32);
+    fn check_update(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>);
+    /// Фоновая проверка новой версии; поток держит `state` слабой ссылкой и останавливается, когда его отпускают.
+    fn spawn_update_checker(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>);
+    fn set_lang(&self, lang: &str);
+    fn tray_actions(&self) -> Vec<TrayAction>;
+    fn tray(&self, cmd: TrayCmd);
+    fn hotkeys_update(&self, keys: Vec<String>);
+    fn hotkeys_pressed(&self) -> Vec<usize>;
+    fn hotkeys_ok(&self) -> Vec<bool>;
+    fn exit(&self);
+}
+
+/// Настоящая система: WinAPI, трей, звук, горячие клавиши.
+struct RealOs {
+    tray: std::cell::RefCell<Option<Tray>>,
+    hotkeys: Option<crate::hotkeys::Hotkeys>,
+}
+
+impl Os for RealOs {
+    fn cursor_in(&self, hwnd: isize) -> Option<(f32, f32)> {
+        platform::cursor_in(hwnd)
+    }
+    fn cursor_over(&self, hwnd: isize) -> bool {
+        platform::cursor_over(hwnd)
+    }
+    fn ctrl_down(&self) -> bool {
+        platform::ctrl_down()
+    }
+    fn left_button_down(&self) -> bool {
+        platform::left_button_down()
+    }
+    fn foreground(&self) -> (String, bool) {
+        platform::foreground()
+    }
+    fn work_area(&self, hwnd: isize) -> Option<[f32; 4]> {
+        platform::work_area(hwnd)
+    }
+    fn find_window(&self, title: &str) -> isize {
+        platform::find_window(title)
+    }
+    fn set_glass(&self, hwnd: isize, on: bool, corners: &str) {
+        platform::set_glass(hwnd, on, corners)
+    }
+    fn show_context_menu(&self, hwnd: isize, entries: &[MenuEntry]) {
+        platform::show_context_menu(hwnd, entries)
+    }
+    fn confirm(&self, hwnd: isize, title: &str, text: &str) -> bool {
+        platform::confirm(hwnd, title, text)
+    }
+    fn open_url(&self, url: &str) {
+        platform::open_url(url)
+    }
+    fn open_folder(&self, path: &std::path::Path) {
+        platform::open_folder(path)
+    }
+    fn beep(&self) {
+        platform::beep()
+    }
+    fn light_taskbar(&self) -> bool {
+        platform::light_taskbar()
+    }
+    fn autostart_enabled(&self) -> bool {
+        platform::autostart_enabled()
+    }
+    fn set_autostart(&self, on: bool) -> Result<(), String> {
+        platform::set_autostart(on)
+    }
+    fn play_chime(&self, kind: &str, volume: f32) {
+        crate::sound::play_chime(kind, volume)
+    }
+    fn set_ambient(&self, kind: &str, volume: f32) {
+        crate::sound::set_ambient(kind, volume)
+    }
+    fn check_update(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>) {
+        crate::update::check_now(ctx.clone(), state)
+    }
+    fn spawn_update_checker(&self, ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>) {
+        crate::update::spawn(ctx.clone(), state)
+    }
+    fn set_lang(&self, lang: &str) {
+        i18n::set_lang(lang)
+    }
+    fn tray_actions(&self) -> Vec<TrayAction> {
+        self.tray.borrow().as_ref().map(|t| t.rx.try_iter().collect()).unwrap_or_default()
+    }
+    fn tray(&self, cmd: TrayCmd) {
+        let Some(tr) = &mut *self.tray.borrow_mut() else { return };
+        match cmd {
+            TrayCmd::Locked(v) => tr.set_locked(v),
+            TrayCmd::ClickThrough(v) => tr.set_click_through(v),
+            TrayCmd::Autostart(v) => tr.set_autostart(v),
+            TrayCmd::Lang(en) => tr.set_lang(en),
+            TrayCmd::CalendarIcon(day, light) => tr.set_calendar_icon(day, light),
+        }
+    }
+    fn hotkeys_update(&self, keys: Vec<String>) {
+        if let Some(h) = &self.hotkeys {
+            h.update(keys);
+        }
+    }
+    fn hotkeys_pressed(&self) -> Vec<usize> {
+        self.hotkeys.as_ref().map(|h| h.rx.try_iter().collect()).unwrap_or_default()
+    }
+    fn hotkeys_ok(&self) -> Vec<bool> {
+        self.hotkeys.as_ref().map(|h| h.ok.lock().unwrap().clone()).unwrap_or_default()
+    }
+    fn exit(&self) {
+        std::process::exit(0)
+    }
+}
+
+/// Переменные окружения для проверок без мыши и снимков (читаются один раз при запуске).
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct Hooks {
+    /// WCW_TEST_STATE=<файл> — живой тест: состояние виджета и его кнопки в экранных пикселях
+    pub state_file: Option<String>,
+    /// WCW_TEST_ARRANGE=<сек> — «Собрать в ряд» через столько секунд после запуска
+    pub arrange_after: Option<f32>,
+    /// WCW_TEST_MENU_AFTER=<сек> — открыть меню правой кнопки
+    pub menu_after: Option<f32>,
+    /// WCW_TEST_PANIC_AFTER=<сек> — паника в главном потоке (только debug)
+    pub panic_after: Option<f32>,
+    /// WCW_DEBUG_REPAINT — печатать, что будит перерисовку
+    pub debug_repaint: bool,
+    /// WCW_TRAY_DAY — число на значке трея вместо сегодняшнего
+    pub tray_day: Option<u32>,
+    /// WCW_TEST_EXPAND=clocks,calendar — раскрыть бейджи при старте
+    pub expand: Option<String>,
+    /// WCW_SETTINGS_HEIGHT — высота окна настроек; WCW_SETTINGS_SCROLL — прокрутка вкладки (снимки для README)
+    pub settings_height: Option<f32>,
+    pub settings_scroll: Option<f32>,
+}
+
+impl Hooks {
+    pub fn from_env() -> Self {
+        let num = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<f32>().ok());
+        Self {
+            state_file: std::env::var("WCW_TEST_STATE").ok(),
+            arrange_after: num("WCW_TEST_ARRANGE"),
+            menu_after: num("WCW_TEST_MENU_AFTER"),
+            panic_after: num("WCW_TEST_PANIC_AFTER"),
+            debug_repaint: std::env::var_os("WCW_DEBUG_REPAINT").is_some(),
+            tray_day: std::env::var("WCW_TRAY_DAY").ok().and_then(|d| d.parse().ok()),
+            expand: std::env::var("WCW_TEST_EXPAND").ok(),
+            settings_height: num("WCW_SETTINGS_HEIGHT"),
+            settings_scroll: num("WCW_SETTINGS_SCROLL"),
+        }
+    }
+}
+
+/// Из чего собирается приложение: в программе — настоящие файлы, потоки и система, в тестах — свои.
+pub(crate) struct Parts {
+    pub cfg: AppConfig,
+    pub notes: NotesData,
+    pub pomo: (crate::pomodoro::State, Vec<crate::pomodoro::Session>),
+    /// Папка данных (config.json, notes.json, pomodoro.json)
+    pub data: std::path::PathBuf,
+    pub os: Box<dyn Os>,
+    pub hooks: Hooks,
+    pub hwnd: isize,
+    pub show_signal: Arc<AtomicBool>,
+    pub cal: Arc<std::sync::Mutex<crate::calsync::Shared>>,
+    pub cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
+    pub prod: Arc<std::sync::Mutex<crate::production::Shared>>,
+    pub prod_tx: std::sync::mpsc::Sender<String>,
+    pub update: Arc<std::sync::Mutex<crate::update::State>>,
+    pub start_hidden: bool,
+    pub settings_tab: Option<usize>,
+    pub tasks_open: bool,
+}
+
 pub struct App {
     pub cfg: AppConfig,
     saved: AppConfig,
@@ -72,7 +274,11 @@ pub struct App {
     auto_state: crate::contexts::State,
     auto_checked: Instant,
     fonts_family: String,
-    tray: Option<Tray>,
+    /// Система (WinAPI, трей, звук, горячие клавиши); в тестах — подделка
+    pub(crate) os: Box<dyn Os>,
+    /// Папка данных: config.json, notes.json, pomodoro.json
+    data: std::path::PathBuf,
+    pub(crate) hooks: Hooks,
     show_signal: Arc<AtomicBool>,
     widget_visible: bool,
     /// Корневое окно сжато в прозрачную точку: виджет скрыт или режим «Отдельные карточки»
@@ -115,7 +321,6 @@ pub struct App {
     last_inside: Instant,
     /// Уменьшение виджета, чтобы он помещался на экране (1 — не нужно)
     fit: f32,
-    hotkeys: crate::hotkeys::Hotkeys,
     hotkeys_saved: Vec<String>,
     pub update: std::sync::Arc<std::sync::Mutex<crate::update::State>>,
     /// Окна отдельных карточек: HWND и применённое к нему стекло
@@ -126,11 +331,13 @@ pub struct App {
     badge_press: Option<(crate::view_cards::Card, egui::Pos2, Instant)>,
     test_arranged: bool,
     test_menu: bool,
+    /// Идёт ли фоновая проверка новой версии (включается и выключается вместе с настройкой)
+    updates_running: bool,
     /// Внешние календари: общий с фоновым потоком список событий и канал команд
     pub cal: std::sync::Arc<std::sync::Mutex<crate::calsync::Shared>>,
     cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
     cal_saved: (Vec<config::CalendarSource>, u64),
-    external: Vec<crate::agenda::ExtEvent>,
+    pub(crate) external: Vec<crate::agenda::ExtEvent>,
     /// Производственный календарь: ответы сервиса, канал фонового потока и готовая карта особых дней
     pub prod: Arc<std::sync::Mutex<crate::production::Shared>>,
     prod_tx: std::sync::mpsc::Sender<String>,
@@ -148,27 +355,45 @@ impl App {
         let cfg = config::load();
         i18n::set_lang(&cfg.language);
         cc.egui_ctx.set_fonts(fonts::build(&cfg.fonts.family));
+        let ctx = cc.egui_ctx.clone();
         let show_signal = Arc::new(AtomicBool::new(false));
-        {
-            let flag = show_signal.clone();
-            let ctx = cc.egui_ctx.clone();
-            platform::listen_second_instance(move || {
-                flag.store(true, Ordering::Relaxed);
-                ctx.request_repaint();
-            });
-        }
-        let tray = Tray::new(cc.egui_ctx.clone(), cfg.window.locked, cfg.window.click_through);
-        let today = chrono::Local::now().date_naive();
-        let pomo = load_pomodoro();
-        let update = std::sync::Arc::new(std::sync::Mutex::new(crate::update::State::default()));
-        if cfg.check_updates {
-            crate::update::spawn(cc.egui_ctx.clone(), update.clone());
-        }
-        let cal = std::sync::Arc::new(std::sync::Mutex::new(crate::calsync::Shared::default()));
-        let (cfg_sources, cfg_minutes) = (cfg.calendar.sources.clone(), cfg.calendar.sync_minutes);
-        let keys = cfg.hotkeys.list();
+        let (flag, c) = (show_signal.clone(), ctx.clone());
+        platform::listen_second_instance(move || {
+            flag.store(true, Ordering::Relaxed);
+            c.request_repaint();
+        });
+        let update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
+        let cal = Arc::new(std::sync::Mutex::new(crate::calsync::Shared::default()));
         let prod = Arc::new(std::sync::Mutex::new(crate::production::Shared::default()));
         let prod_country = if cfg.calendar.production.enabled { cfg.calendar.production.country.clone() } else { String::new() };
+        let os = RealOs { tray: std::cell::RefCell::new(Tray::new(ctx.clone(), cfg.window.locked, cfg.window.click_through)), hotkeys: Some(crate::hotkeys::Hotkeys::spawn(ctx.clone(), cfg.hotkeys.list())) };
+        let data = config::data_dir();
+        Self::from_parts(Parts {
+            cal_tx: crate::calsync::spawn(ctx.clone(), cal.clone(), cfg.calendar.sources.clone(), cfg.calendar.sync_minutes),
+            prod_tx: crate::production::spawn(ctx, prod.clone(), prod_country),
+            notes: tasks::load(),
+            pomo: load_pomodoro(&data),
+            cfg,
+            data,
+            os: Box::new(os),
+            hooks: Hooks::from_env(),
+            hwnd: platform::hwnd_of(cc),
+            show_signal,
+            cal,
+            prod,
+            update,
+            start_hidden,
+            settings_tab,
+            tasks_open: std::env::args().any(|a| a == "--tasks"),
+        })
+    }
+
+    /// Сборка приложения из готовых частей (в программе их даёт `new`, в тестах — свои).
+    pub(crate) fn from_parts(p: Parts) -> Self {
+        let cfg = p.cfg;
+        let today = chrono::Local::now().date_naive();
+        let keys = cfg.hotkeys.list();
+        let expanded = p.hooks.expand.as_ref().map(|v| crate::card_menu::CARDS.into_iter().filter(|k| v.split(',').any(|x| x == k.key())).collect()).unwrap_or_default();
         Self {
             m3: M3::build(&cfg.theme.seed_color, true),
             m3_key: String::new(),
@@ -181,55 +406,56 @@ impl App {
             auto_checked: Instant::now(),
             fonts_family: cfg.fonts.family.clone(),
             saved: cfg.clone(),
+            cal_saved: (cfg.calendar.sources.clone(), cfg.calendar.sync_minutes),
             cfg,
             save_at: None,
-            tray,
-            show_signal,
-            widget_visible: !start_hidden,
+            os: p.os,
+            data: p.data,
+            hooks: p.hooks,
+            show_signal: p.show_signal,
+            widget_visible: !p.start_hidden,
             root_tiny: false,
             restore_btn: None,
             test_state_at: None,
             root_parked: false,
             size_fix_at: None,
             card_size_fix: Default::default(),
-            hwnd: platform::hwnd_of(cc),
+            hwnd: p.hwnd,
             applied: Applied::default(),
             card_glass: Default::default(),
             card_place: Default::default(),
             badge_press: None,
             test_arranged: false,
             test_menu: false,
-            hotkeys: crate::hotkeys::Hotkeys::spawn(cc.egui_ctx.clone(), keys.clone()),
+            updates_running: false,
             hotkeys_saved: keys,
-            update,
+            update: p.update,
             last_pos: None,
             positioned: false,
             last_size: egui::Vec2::ZERO,
             started: Instant::now(),
             pending_rescue: false,
-            settings: SettingsUi::with_tab(settings_tab.unwrap_or(0)),
-            settings_open: settings_tab.is_some(),
-            notes: tasks::load(),
+            settings: SettingsUi::with_tab(p.settings_tab.unwrap_or(0)),
+            settings_open: p.settings_tab.is_some(),
+            notes: p.notes,
             notes_save_at: None,
             selected: today,
             month: (today.year(), today.month()),
             today,
             tasks_ui: TasksUi::default(),
-            tasks_open: std::env::args().any(|a| a == "--tasks"),
-            pomo: pomo.0.clone(),
-            pomo_saved: pomo.0,
-            pomo_history: pomo.1,
+            tasks_open: p.tasks_open,
+            pomo: p.pomo.0.clone(),
+            pomo_saved: p.pomo.0,
+            pomo_history: p.pomo.1,
             reminders: Default::default(),
-            // WCW_TEST_EXPAND=clocks,calendar — раскрыть бейджи при старте (проверка снимком без мыши)
-            expanded: std::env::var("WCW_TEST_EXPAND").map(|v| crate::card_menu::CARDS.into_iter().filter(|k| v.split(',').any(|x| x == k.key())).collect()).unwrap_or_default(),
+            expanded,
             last_inside: Instant::now(),
             fit: 1.0,
-            cal_tx: crate::calsync::spawn(cc.egui_ctx.clone(), cal.clone(), cfg_sources.clone(), cfg_minutes),
-            cal,
-            cal_saved: (cfg_sources, cfg_minutes),
+            cal_tx: p.cal_tx,
+            cal: p.cal,
             external: vec![],
-            prod_tx: crate::production::spawn(cc.egui_ctx.clone(), prod.clone(), prod_country.clone()),
-            prod,
+            prod_tx: p.prod_tx,
+            prod: p.prod,
             special: Default::default(),
             special_key: String::from("-"),
             external_version: 0,
@@ -239,6 +465,35 @@ impl App {
         }
     }
 
+    /// «Проверять новую версию»: проверка запускается и останавливается сразу, а не после перезапуска программы.
+    /// Поток проверки держит состояние слабой ссылкой — новое состояние останавливает старый поток.
+    fn sync_updates(&mut self, ctx: &egui::Context) {
+        if self.updates_running != self.cfg.check_updates {
+            self.updates_running = self.cfg.check_updates;
+            self.update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
+            if self.updates_running {
+                self.os.spawn_update_checker(ctx, self.update.clone());
+            }
+        }
+    }
+
+    /// Где лежит config.json (показывается в настройках).
+    pub fn config_path(&self) -> std::path::PathBuf {
+        self.data.join("config.json")
+    }
+
+    /// Папка данных программы.
+    pub fn data_dir(&self) -> &std::path::Path {
+        &self.data
+    }
+
+    /// Записать настройки и задачи сейчас (выход из программы).
+    fn save_now(&mut self) {
+        self.save_failed = !config::save_to(&self.config_path(), &self.cfg);
+        self.notes_save_failed = !tasks::save_to(&self.data.join("notes.json"), &self.notes);
+        self.save_at = None;
+        self.notes_save_at = None;
+    }
     /// Пересчёт темы при смене внешнего вида или системной темы.
     fn update_theme(&mut self, ctx: &egui::Context) {
         let system_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true);
@@ -267,22 +522,21 @@ impl App {
     /// Изменения настроек: запись на диск с задержкой.
     fn sync_config(&mut self) {
         if self.cfg != self.saved {
-            i18n::set_lang(&self.cfg.language);
+            self.os.set_lang(&self.cfg.language);
             self.saved = self.cfg.clone();
             self.save_at = Some(Instant::now() + Duration::from_millis(400));
         }
         if self.save_at.is_some_and(|t| Instant::now() >= t) {
-            self.save_failed = !config::save(&self.cfg);
+            self.save_failed = !config::save_to(&self.config_path(), &self.cfg);
             self.save_at = None;
         }
         // Горячие клавиши: смена сочетаний в настройках и сработавшие нажатия
         let keys = self.cfg.hotkeys.list();
         if keys != self.hotkeys_saved {
-            self.hotkeys.update(keys.clone());
+            self.os.hotkeys_update(keys.clone());
             self.hotkeys_saved = keys;
         }
-        let pressed: Vec<usize> = self.hotkeys.rx.try_iter().collect();
-        for i in pressed {
+        for i in self.os.hotkeys_pressed() {
             match i {
                 0 => self.cycle_mode(),
                 1 => {
@@ -327,7 +581,7 @@ impl App {
             self.external_version = version;
         }
         if self.notes_save_at.is_some_and(|t| Instant::now() >= t) {
-            self.notes_save_failed = !tasks::save(&self.notes);
+            self.notes_save_failed = !tasks::save_to(&self.data.join("notes.json"), &self.notes);
             self.notes_save_at = None;
         }
     }
@@ -336,10 +590,10 @@ impl App {
     fn ghost_dimmed(&self) -> bool {
         let Some(when) = self.cfg.window.ghost_mode() else { return false };
         // зажатый Ctrl при «кликах сквозь» возвращает виджет (как в Material HUD)
-        if when == "always" && platform::ctrl_down() {
+        if when == "always" && self.os.ctrl_down() {
             return false;
         }
-        let over = platform::cursor_over(self.hwnd);
+        let over = self.os.cursor_over(self.hwnd);
         match when {
             "always" => true,
             "away" => !over,
@@ -353,7 +607,7 @@ impl App {
         // окно-точка мышь не ловит
         // при «кликах сквозь» окно ловит мышь только над кнопкой «Вернуть клики» (курсор проверяем сами:
         // сквозное окно событий мыши не получает)
-        let over_btn = w.click_through && (platform::ctrl_down() || self.restore_btn.is_some_and(|r| cursor_over_rect(ctx, self.hwnd, r)));
+        let over_btn = w.click_through && (self.os.ctrl_down() || self.restore_btn.is_some_and(|r| cursor_over_rect(&*self.os, ctx, self.hwnd, r)));
         if w.click_through {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -363,15 +617,11 @@ impl App {
             self.applied.passthrough = Some(pass);
         }
         if self.applied.click_through != Some(w.click_through) {
-            if let Some(tr) = &self.tray {
-                tr.set_click_through(w.click_through);
-            }
+            self.os.tray(TrayCmd::ClickThrough(w.click_through));
             self.applied.click_through = Some(w.click_through);
         }
         if self.applied.locked != Some(w.locked) {
-            if let Some(tr) = &self.tray {
-                tr.set_locked(w.locked);
-            }
+            self.os.tray(TrayCmd::Locked(w.locked));
             self.applied.locked = Some(w.locked);
         }
         if self.applied.level != self.eff.window.level {
@@ -385,13 +635,11 @@ impl App {
         // Стекло включено всегда; прозрачным виджет становится только в тусклом состоянии «Призрака»
         let glass = (self.cfg.theme.backdrop && self.cfg.theme.panel_glass && !dimmed && !self.root_tiny, self.cfg.theme.panel_corners.clone());
         if self.applied.glass.as_ref() != Some(&glass) {
-            platform::set_glass(self.hwnd, glass.0, &glass.1);
+            self.os.set_glass(self.hwnd, glass.0, &glass.1);
             self.applied.glass = Some(glass);
         }
         if self.applied.lang != self.cfg.language {
-            if let Some(tr) = &mut self.tray {
-                tr.set_lang(self.cfg.language == "en");
-            }
+            self.os.tray(TrayCmd::Lang(self.cfg.language == "en"));
             self.applied.lang = self.cfg.language.clone();
         }
     }
@@ -435,30 +683,29 @@ impl App {
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
-        let actions: Vec<TrayAction> = match &self.tray {
-            Some(t) => t.rx.try_iter().collect(),
-            None => vec![],
-        };
-        for a in actions {
+        for a in self.os.tray_actions() {
             match a {
                 TrayAction::Show => self.set_visible(ctx, true),
                 TrayAction::Settings => self.settings_open = true,
                 TrayAction::Menu(id) => self.menu_action(&id),
                 TrayAction::Calendar => self.open_tasks(self.today),
-                TrayAction::Toggle => self.set_visible(ctx, !self.widget_visible),
+                // скрытый в текущем состоянии («Показывать на рабочем столе» выключено) виджет — тоже скрытый:
+                // раньше первое нажатие «прятало» и без того невидимый виджет и ничего не меняло на экране
+                TrayAction::Toggle => {
+                    let shown = self.widget_visible && self.look().enabled;
+                    self.set_visible(ctx, !shown);
+                }
                 TrayAction::Lock => self.cfg.window.locked = !self.cfg.window.locked,
                 TrayAction::ClickThrough => self.cfg.window.click_through = !self.cfg.window.click_through,
                 TrayAction::Rescue => self.pending_rescue = true,
                 TrayAction::Autostart => {
-                    let _ = platform::set_autostart(!platform::autostart_enabled());
-                    if let Some(tr) = &self.tray {
-                        tr.set_autostart(platform::autostart_enabled());
-                    }
+                    let _ = self.os.set_autostart(!self.os.autostart_enabled());
+                    self.os.tray(TrayCmd::Autostart(self.os.autostart_enabled()));
                 }
                 TrayAction::Quit => {
-                    let _ = config::save(&self.cfg);
-                    let _ = tasks::save(&self.notes);
-                    std::process::exit(0);
+                    self.save_now();
+                    self.os.exit();
+                    return;
                 }
             }
         }
@@ -510,7 +757,7 @@ impl App {
             }
         }
         if self.pomo != self.pomo_saved {
-            save_pomodoro(&self.pomo, &self.pomo_history);
+            save_pomodoro(&self.data, &self.pomo, &self.pomo_history);
             self.pomo_saved = self.pomo.clone();
         }
         if self.root_tiny {
@@ -556,14 +803,14 @@ impl App {
             view::badge_center(scene.size, inset, radius)
         };
         let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
-        let hover = cursor_over_rect(ctx, self.hwnd, r);
+        let hover = cursor_over_rect(&*self.os, ctx, self.hwnd, r);
         let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
         view::add_toggle_hits(&mut scene.hits, center, through);
         self.restore_btn = Some(r);
         // Размер окна — по содержимому. Если окно оказалось другого размера (перенесли на монитор с другим масштабом:
         // точек в окне стало больше или меньше), поправляем — не чаще двух раз в секунду и не во время перетаскивания.
         let actual = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-        let off = actual.is_some_and(|a| (a - scene.size).length() > 1.5) && !platform::left_button_down() && self.size_fix_at.is_none_or(|t| t.elapsed() > Duration::from_millis(500));
+        let off = actual.is_some_and(|a| (a - scene.size).length() > 1.5) && !self.os.left_button_down() && self.size_fix_at.is_none_or(|t| t.elapsed() > Duration::from_millis(500));
         if (scene.size - self.last_size).length() > 0.5 || off {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(scene.size));
             self.last_size = scene.size;
@@ -594,14 +841,14 @@ impl App {
         let handle = (handle_only && !self.cfg.window.locked).then(|| view::widget_handle(scene.size));
         if let Some(h) = handle {
             let col = if self.wm3.dark { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 217) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 153) };
-            let inside = platform::cursor_over(self.hwnd);
+            let inside = self.os.cursor_over(self.hwnd);
             // капсула отдельно от карточек: в нижнем поле, в 4 px под ними (поле — 10 px, MARGIN в view.rs)
             let bar = egui::Rect::from_min_size(pos2(h.center().x - 18.0, scene.size.y - 6.0), vec2(36.0, 5.0));
             painter.rect_filled(bar, 3, crate::theme::alpha(col, if inside { 1.0 } else { 0.4 }));
         }
         // Раскрытые бейджи сами сворачиваются, когда курсор ушёл с виджета на шесть секунд
         if !self.expanded.is_empty() {
-            if platform::cursor_over(self.hwnd) {
+            if self.os.cursor_over(self.hwnd) {
                 self.last_inside = Instant::now();
             } else if self.last_inside.elapsed() > Duration::from_secs(6) {
                 self.expanded.clear();
@@ -611,12 +858,12 @@ impl App {
 
         // Живой функциональный тест (scripts/live-test.ps1): WCW_TEST_STATE=<файл> — состояние виджета и его
         // кнопки в экранных пикселях, чтобы скрипт кликал настоящей мышью в нужное место
-        if let Ok(path) = std::env::var("WCW_TEST_STATE") {
+        if let Some(path) = self.hooks.state_file.clone() {
             if self.test_state_at.is_none_or(|t| t.elapsed() > Duration::from_millis(200)) {
                 self.test_state_at = Some(Instant::now());
                 let ppp = ctx.pixels_per_point();
                 let origin = ctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(egui::Pos2::ZERO);
-                let mut out = format!("ghost\t{:?}\tover={}\tmode={}\n", self.cfg.window.ghost_mode(), platform::cursor_over(self.hwnd), self.eff.view.mode) + &format!("dimmed\t{dimmed}\nclick_through\t{}\nexpanded\t{:?}\nsize\t{}\t{}\n", self.cfg.window.click_through, self.expanded.iter().map(|k| k.key()).collect::<Vec<_>>(), scene.size.x * ppp, scene.size.y * ppp);
+                let mut out = format!("ghost\t{:?}\tover={}\tmode={}\n", self.cfg.window.ghost_mode(), self.os.cursor_over(self.hwnd), self.eff.view.mode) + &format!("dimmed\t{dimmed}\nclick_through\t{}\nexpanded\t{:?}\nsize\t{}\t{}\n", self.cfg.window.click_through, self.expanded.iter().map(|k| k.key()).collect::<Vec<_>>(), scene.size.x * ppp, scene.size.y * ppp);
                 for (r, a) in &scene.hits {
                     let (a0, a1) = ((origin + r.min.to_vec2()) * ppp, (origin + r.max.to_vec2()) * ppp);
                     out += &format!("hit\t{a:?}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\n", a0.x, a0.y, a1.x, a1.y);
@@ -631,13 +878,13 @@ impl App {
         let hit = pointer.and_then(|p| scene.hits.iter().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone()));
         let over_handle = handle.is_some_and(|h| pointer.is_some_and(|p| h.contains(p)));
         if over_handle {
-            ctx.set_cursor_icon(if platform::left_button_down() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+            ctx.set_cursor_icon(if self.os.left_button_down() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
         } else if hit.is_some() {
             ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         // Правая кнопка — меню быстрых настроек
         if ctx.input(|i| i.pointer.secondary_pressed()) && pointer.is_some_and(|p| area.contains(p)) {
-            platform::show_context_menu(self.hwnd, &self.context_menu(None));
+            self.os.show_context_menu(self.hwnd, &self.context_menu(None));
         }
         if ctx.input(|i| i.pointer.primary_pressed()) {
             match (hit, pointer) {
@@ -668,7 +915,7 @@ impl App {
         let mut menu_for: Option<(isize, Card)> = None;
         let mut any_inside = false;
         // живой тест (WCW_TEST_STATE): карточки и их кнопки в экранных пикселях — в файл `<…>.cards`
-        let test_path = std::env::var("WCW_TEST_STATE").ok();
+        let test_path = self.hooks.state_file.clone();
         let mut test_lines: Vec<String> = vec![];
         for (i, kind) in kinds.iter().copied().enumerate() {
             let mut scene = view::build_card(ctx, &Input { cfg: &self.eff, m3: &self.wm3, now, local_now, en, snap, selected: self.selected, month: self.month, pomo: &self.pomo, now_ms, expanded: &self.expanded }, kind);
@@ -692,11 +939,11 @@ impl App {
                 view::badge_center(scene.size, 0.0, view::window_corner(&self.cfg))
             };
             let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
-            let hover = cursor_over_rect(ctx, card_hwnd0, r);
+            let hover = cursor_over_rect(&*self.os, ctx, card_hwnd0, r);
             let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);
             view::add_toggle_hits(&mut scene.hits, center, through);
             // при «кликах сквозь» мышь ловят только значок и зажатый Ctrl
-            let card_pass = through && !hover && !platform::ctrl_down();
+            let card_pass = through && !hover && !self.os.ctrl_down();
             if through {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
@@ -726,7 +973,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !platform::ctrl_down() } else { platform::cursor_over(card_hwnd) != (when == "away") });
+            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !self.os.ctrl_down() } else { self.os.cursor_over(card_hwnd) != (when == "away") });
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт
@@ -772,7 +1019,7 @@ impl App {
                 }
                 let over_handle = handle.is_some_and(|h| pointer.is_some_and(|p| h.contains(p)));
                 let hit = pointer.and_then(|p| scene.hits.iter().find(|(r, _)| r.contains(p)).map(|(_, a)| a.clone()));
-                let grab = if platform::left_button_down() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+                let grab = if self.os.left_button_down() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
                 if over_handle || (collapsed && !locked && !handle_only && hit.is_some()) {
                     vctx.set_cursor_icon(grab);
                 } else if hit.is_some() {
@@ -782,20 +1029,20 @@ impl App {
                     vctx.set_cursor_icon(grab);
                 }
                 if vctx.input(|i| i.pointer.secondary_pressed()) && pointer.is_some_and(|p| area.contains(p)) {
-                    menu_for = Some((platform::find_window(&title), kind));
+                    menu_for = Some((self.os.find_window(&title), kind));
                 }
                 let at = vctx.input(|i| i.viewport().outer_rect.map(|r| r.min));
                 if test_path.is_some() {
                     let ppp = vctx.pixels_per_point();
                     let origin = vctx.input(|i| i.viewport().inner_rect.map(|r| r.min)).unwrap_or(egui::Pos2::ZERO);
-                    test_lines.push(format!("card	{}	dimmed={dimmed}	collapsed={collapsed}	size={}x{}	hwnd={card_hwnd}	found={}	over={}	at={:?}", kind.key(), size.x * ppp, size.y * ppp, platform::find_window(&title), platform::cursor_over(card_hwnd), origin * ppp));
+                    test_lines.push(format!("card	{}	dimmed={dimmed}	collapsed={collapsed}	size={}x{}	hwnd={card_hwnd}	found={}	over={}	at={:?}", kind.key(), size.x * ppp, size.y * ppp, self.os.find_window(&title), self.os.cursor_over(card_hwnd), origin * ppp));
                     for (r, a) in &scene.hits {
                         let (a0, a1) = ((origin + r.min.to_vec2()) * ppp, (origin + r.max.to_vec2()) * ppp);
                         test_lines.push(format!("hit	{}	{a:?}	{:.0}	{:.0}	{:.0}	{:.0}", kind.key(), a0.x, a0.y, a1.x, a1.y));
                     }
                 }
                 // окно карточки не того размера (другой масштаб монитора) — поправим после кадра
-                wrong_size = vctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).is_some_and(|a| (a - size).length() > 1.5) && !platform::left_button_down();
+                wrong_size = vctx.input(|i| i.viewport().inner_rect.map(|r| r.size())).is_some_and(|a| (a - size).length() > 1.5) && !self.os.left_button_down();
                 if vctx.input(|i| i.pointer.primary_pressed()) {
                     match (hit, pointer) {
                         _ if over_handle => vctx.send_viewport_cmd(ViewportCommand::StartDrag),
@@ -812,7 +1059,7 @@ impl App {
                     }
                 }
                 if let (Some((_, start, t)), Some(now_at)) = (press, at) {
-                    if !platform::left_button_down() && t.elapsed() > Duration::from_millis(40) {
+                    if !self.os.left_button_down() && t.elapsed() > Duration::from_millis(40) {
                         if (now_at - start).length() <= 3.0 {
                             actions.push(Action::ExpandBadge(kind));
                         }
@@ -845,9 +1092,9 @@ impl App {
             // стекло у окна карточки: HWND находим по заголовку, применяем один раз и при смене настроек
             let entry = self.card_glass.get(&kind).cloned();
             if entry.as_ref().is_none_or(|(h, on, corners)| *h == 0 || (*on, corners) != (glass_want.0, &glass_want.1)) {
-                let hwnd = platform::find_window(&title);
+                let hwnd = self.os.find_window(&title);
                 if hwnd != 0 {
-                    platform::set_glass(hwnd, glass_want.0, &glass_want.1);
+                    self.os.set_glass(hwnd, glass_want.0, &glass_want.1);
                     self.card_glass.insert(kind, (hwnd, glass_want.0, glass_want.1.clone()));
                 }
             }
@@ -866,7 +1113,7 @@ impl App {
             let _ = std::fs::write(format!("{path}.cards"), test_lines.join("\n"));
         }
         if let Some((hwnd, card)) = menu_for {
-            platform::show_context_menu(hwnd, &self.context_menu(Some(card)));
+            self.os.show_context_menu(hwnd, &self.context_menu(Some(card)));
         }
         if !self.expanded.is_empty() {
             if any_inside {
@@ -906,7 +1153,7 @@ impl App {
         let dragging = ctx.input(|i| i.pointer.any_down());
         // Виджет вырос (другой режим, раскрытый бейдж) или его бросили у края — возвращаем целиком на экран
         if !dragging && !self.free_mode() {
-            if let Some(work) = platform::work_area(self.hwnd) {
+            if let Some(work) = self.os.work_area(self.hwnd) {
                 let k = ctx.pixels_per_point();
                 let to = platform::keep_on_screen([p.x, p.y], [rect.width(), rect.height()], work.map(|v| v / k));
                 if (to[0] - p.x).abs() > 1.0 || (to[1] - p.y).abs() > 1.0 {
@@ -923,39 +1170,42 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    /// Логика кадра до рисования (`eframe::App::logic`).
+    pub(crate) fn frame_logic(&mut self, ctx: &egui::Context) {
         // Авто-переключение: что сейчас активно — рабочий стол или приложение
         if self.cfg.view.auto_switch && self.auto_checked.elapsed() >= Duration::from_millis(250) {
             self.auto_checked = Instant::now();
-            let (class, own) = platform::foreground();
+            let (class, own) = self.os.foreground();
             if let Some(s) = crate::contexts::classify(&class, own) {
                 self.auto_state = s;
             }
         }
+        let after = |t: Option<f32>| t.is_some_and(|t| self.started.elapsed().as_secs_f32() > t);
         // Проверка «Собрать в ряд» без мыши: WCW_TEST_ARRANGE=<секунд после запуска>
-        if !self.test_arranged && std::env::var("WCW_TEST_ARRANGE").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
+        if !self.test_arranged && after(self.hooks.arrange_after) {
             self.test_arranged = true;
             self.cfg.card_windows.clear();
         }
         self.eff = crate::contexts::effective(&self.cfg, self.state());
         // Debug: WCW_TEST_PANIC_AFTER=<сек> — паника в главном потоке (проверка crash.log и перезапуска)
         #[cfg(debug_assertions)]
-        if std::env::var("WCW_TEST_PANIC_AFTER").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
+        if after(self.hooks.panic_after) {
             panic!("test panic (WCW_TEST_PANIC_AFTER)");
         }
         // Проверка меню правого клика без мыши: WCW_TEST_MENU_AFTER=<секунд> — открыть то же меню тем же вызовом,
         // что и правая кнопка (у отдельных карточек — меню карточки часов); пункт выбирают клавиатурой
-        if !self.test_menu && std::env::var("WCW_TEST_MENU_AFTER").ok().and_then(|v| v.parse::<f32>().ok()).is_some_and(|t| self.started.elapsed().as_secs_f32() > t) {
+        if !self.test_menu && after(self.hooks.menu_after) {
             self.test_menu = true;
             if self.free_mode() {
-                let h = platform::find_window("World Clock Widget · clocks");
-                platform::show_context_menu(h, &self.context_menu(Some(crate::view_cards::Card::Clocks)));
+                let h = self.os.find_window("World Clock Widget · clocks");
+                self.os.show_context_menu(h, &self.context_menu(Some(crate::view_cards::Card::Clocks)));
             } else {
-                platform::show_context_menu(self.hwnd, &self.context_menu(None));
+                self.os.show_context_menu(self.hwnd, &self.context_menu(None));
             }
         }
         self.handle_tray(ctx);
+        self.sync_updates(ctx);
         // пока виджет скрыт, ui() не вызывается — а окно настроек живёт внутри него
         self.sync_root_visibility(ctx);
         self.sync_config();
@@ -964,10 +1214,11 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Кадр: виджет, окна настроек, задач и напоминаний (`eframe::App::ui`).
+    pub(crate) fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         // WCW_DEBUG_REPAINT=1 — печатать, что будит перерисовку (поиск лишней нагрузки на процессор)
-        if std::env::var_os("WCW_DEBUG_REPAINT").is_some() {
+        if self.hooks.debug_repaint {
             eprintln!("{:>8.3} {:?}", self.started.elapsed().as_secs_f64(), ctx.repaint_causes());
         }
         // закрытие корневого окна (Alt+F4) прячет виджет, приложение остаётся в трее
@@ -979,21 +1230,18 @@ impl eframe::App for App {
         // Значок трея — листок календаря с сегодняшним числом; число и тему панели задач проверяем раз в 30 секунд
         if self.tray_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)) {
             self.tray_checked = Some(Instant::now());
-            use chrono::Datelike;
             // WCW_TRAY_DAY — подменить число для проверки снимком (двузначные числа)
-            let day = std::env::var("WCW_TRAY_DAY").ok().and_then(|d| d.parse().ok()).unwrap_or_else(|| chrono::Local::now().day());
-            let want = (day, platform::light_taskbar());
+            let day = self.hooks.tray_day.unwrap_or_else(|| chrono::Local::now().day());
+            let want = (day, self.os.light_taskbar());
             if self.tray_icon != Some(want) {
-                if let Some(tr) = &self.tray {
-                    tr.set_calendar_icon(want.0, want.1);
-                }
+                self.os.tray(TrayCmd::CalendarIcon(want.0, want.1));
                 self.tray_icon = Some(want);
             }
         }
         // Фоновый шум Pomodoro: пока таймер идёт (по настройке — только во время фокуса)
         let p = &self.cfg.pomodoro;
         let ambient = p.enabled && p.ambient != "off" && self.pomo.running && (!p.ambient_only_focus || self.pomo.phase.is_focus());
-        crate::sound::set_ambient(if ambient { &p.ambient } else { "off" }, p.ambient_volume / 100.0);
+        self.os.set_ambient(if ambient { &p.ambient } else { "off" }, p.ambient_volume / 100.0);
         let dimmed = self.ghost_dimmed();
         self.apply_window(&ctx, dimmed);
         if std::mem::take(&mut self.pending_rescue) {
@@ -1019,30 +1267,42 @@ impl eframe::App for App {
             let quiet = crate::reminders::is_dnd(n.dnd_until, chrono::Utc::now().timestamp_millis());
             let added = self.reminders.check(&snap, self.cfg.calendar.local_enabled, chrono::Local::now().naive_local(), n.lead_minutes, n.at_start, quiet);
             if added > 0 && n.sound {
-                platform::beep();
+                self.os.beep();
             }
         }
         if !self.cfg.notifications.enabled {
             self.reminders.dismiss_all();
         }
         crate::notifywin::show(&ctx, self);
+        ctx.request_repaint_after(Duration::from_millis(next_frame_ms(&self.cfg, chrono::Utc::now())));
+    }
+}
 
-        // Часы: следующий кадр — к началу следующей секунды (или минуты, если секунды скрыты).
-        // «Призрак» дополнительно опрашивает курсор: окно с «кликами сквозь» мышь не получает.
-        let now = chrono::Utc::now();
-        let ms = now.timestamp_subsec_millis() as u64;
-        let mut wait = 1000 - ms.min(999);
-        if !self.cfg.format.show_seconds {
-            use chrono::Timelike;
-            wait += (59 - now.second() as u64) * 1000;
-        }
-        if self.cfg.window.ghost_mode().is_some() {
-            wait = wait.min(150);
-        }
-        if self.cfg.view.auto_switch {
-            wait = wait.min(250);
-        }
-        ctx.request_repaint_after(Duration::from_millis(wait + 5));
+/// Через сколько мс следующий кадр: к началу следующей секунды (или минуты, если секунды скрыты).
+/// «Призрак» дополнительно опрашивает курсор: окно с «кликами сквозь» мышь не получает.
+fn next_frame_ms(cfg: &AppConfig, now: chrono::DateTime<chrono::Utc>) -> u64 {
+    use chrono::Timelike;
+    let ms = now.timestamp_subsec_millis() as u64;
+    let mut wait = 1000 - ms.min(999);
+    if !cfg.format.show_seconds {
+        wait += (59 - now.second().min(59) as u64) * 1000;
+    }
+    if cfg.window.ghost_mode().is_some() {
+        wait = wait.min(150);
+    }
+    if cfg.view.auto_switch {
+        wait = wait.min(250);
+    }
+    wait + 5
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.frame_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_ui(ui);
     }
 
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
@@ -1050,8 +1310,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = config::save(&self.cfg);
-        let _ = tasks::save(&self.notes);
+        self.save_now();
     }
 }
 
@@ -1066,9 +1325,15 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// Дочернее окно (настройки, задачи, напоминание, карточка). Если окно не создалось, оно пропускает кадр
 /// и пробует снова через секунду, а программа продолжает работать.
 pub fn show_child<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, add: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T) -> Option<T> {
+    // WCW_TEST_SKIP_VIEWPORT=<n> — первые n кадров каждого дочернего окна «не создаются», как при сбое OpenGL
+    let skip = std::env::var("WCW_TEST_SKIP_VIEWPORT").ok().and_then(|v| v.parse::<u32>().ok());
+    show_child_in(ctx, id, builder, skip, &crate::crash_log_limited, add)
+}
+
+/// `show_child` с явными «сколько кадров пропустить» и записью в журнал.
+fn show_child_in<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::ViewportBuilder, skip: Option<u32>, log: &dyn Fn(&str), add: impl FnMut(&mut egui::Ui, egui::ViewportClass) -> T) -> Option<T> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        // WCW_TEST_SKIP_VIEWPORT=<n> — первые n кадров каждого дочернего окна «не создаются», как при сбое OpenGL
-        if let Some(n) = std::env::var("WCW_TEST_SKIP_VIEWPORT").ok().and_then(|v| v.parse::<u32>().ok()) {
+        if let Some(n) = skip {
             static SKIPS: std::sync::Mutex<Vec<(egui::ViewportId, u32)>> = std::sync::Mutex::new(Vec::new());
             let mut skips = SKIPS.lock().unwrap_or_else(|e| e.into_inner());
             let i = skips.iter().position(|s| s.0 == id).unwrap_or_else(|| {
@@ -1085,7 +1350,7 @@ pub fn show_child<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::V
     })) {
         Ok(v) => Some(v),
         Err(e) if panic_message(&*e).contains(SKIPPED_VIEWPORT) => {
-            crate::crash_log_limited(&format!("window {id:?} was not created, frame skipped"));
+            log(&format!("window {id:?} was not created, frame skipped"));
             ctx.request_repaint_after(Duration::from_secs(1));
             None
         }
@@ -1094,9 +1359,9 @@ pub fn show_child<T>(ctx: &egui::Context, id: egui::ViewportId, builder: egui::V
 }
 
 /// Курсор над областью `r` (точки окна `hwnd`).
-fn cursor_over_rect(ctx: &egui::Context, hwnd: isize, r: egui::Rect) -> bool {
+fn cursor_over_rect(os: &dyn Os, ctx: &egui::Context, hwnd: isize, r: egui::Rect) -> bool {
     let ppp = ctx.pixels_per_point();
-    platform::cursor_in(hwnd).is_some_and(|(x, y)| r.contains(pos2(x / ppp, y / ppp)))
+    os.cursor_in(hwnd).is_some_and(|(x, y)| r.contains(pos2(x / ppp, y / ppp)))
 }
 
 impl App {
@@ -1108,9 +1373,7 @@ impl App {
         self.pending_rescue = true;
     }
     pub fn tray_set_autostart(&self, on: bool) {
-        if let Some(tr) = &self.tray {
-            tr.set_autostart(on);
-        }
+        self.os.tray(TrayCmd::Autostart(on));
     }
     /// Задачи и внешние события для повестки.
     pub fn snapshot(&self) -> Snapshot {
@@ -1150,13 +1413,15 @@ impl App {
                 Effect::OpenSettings => self.settings_open = true,
                 Effect::OpenUpdate => {
                     let url = self.update.lock().unwrap().url.clone();
-                    platform::open_url(if url.is_empty() { crate::update::RELEASES } else { &url });
+                    self.os.open_url(if url.is_empty() { crate::update::RELEASES } else { &url });
                 }
                 Effect::Dnd(kind) => self.set_dnd(kind),
                 Effect::ConfirmResetAll => {
                     use crate::i18n::t;
-                    if platform::confirm(self.hwnd, &t("Сбросить все настройки?"), &t("Вид и поведение виджета вернутся к исходным. Города, календари, задачи, чек-лист и язык останутся.")) {
+                    if self.os.confirm(self.hwnd, &t("Сбросить все настройки?"), &t("Вид и поведение виджета вернутся к исходным. Города, календари, задачи, чек-лист и язык останутся.")) {
                         self.cfg = self.cfg.reset_keeping_data();
+                        // поле шрифта в открытом окне настроек иначе показывало бы старое семейство
+                        self.settings.forget_edits();
                         self.expanded.clear();
                         self.pending_rescue = true;
                     }
@@ -1173,7 +1438,7 @@ impl App {
     /// Фаза Pomodoro закончилась: звуковой сигнал (если не выключен).
     fn pomo_phase_ended(&mut self, _ev: crate::pomodoro::PhaseEnded) {
         let p = &self.cfg.pomodoro;
-        crate::sound::play_chime(&p.sound, p.sound_volume / 100.0);
+        self.os.play_chime(&p.sound, p.sound_volume / 100.0);
     }
 
     /// Статистика фокуса за неделю (вкладка «Pomodoro»).
@@ -1185,7 +1450,7 @@ impl App {
 
     pub fn clear_pomo_history(&mut self) {
         self.pomo_history.clear();
-        save_pomodoro(&self.pomo, &self.pomo_history);
+        save_pomodoro(&self.data, &self.pomo, &self.pomo_history);
     }
 
     /// Отдельное окно таймера (`pomodoro.display = detached`) вне режима «Отдельные карточки».
@@ -1230,7 +1495,7 @@ impl App {
 
     /// Какие горячие клавиши удалось занять (по порядку: режим, быстрый ввод, Pomodoro).
     pub fn hotkeys_ok(&self) -> Vec<bool> {
-        self.hotkeys.ok.lock().unwrap().clone()
+        self.os.hotkeys_ok()
     }
 
     /// Действие по клику в виджете.
@@ -1298,21 +1563,21 @@ struct PomodoroFile {
     history: Vec<crate::pomodoro::Session>,
 }
 
-fn pomodoro_path() -> std::path::PathBuf {
-    config::data_dir().join("pomodoro.json")
+fn pomodoro_path(data: &std::path::Path) -> std::path::PathBuf {
+    data.join("pomodoro.json")
 }
 
 /// Состояние таймера и история переживают перезапуск: остаток считается по отметкам времени.
-fn load_pomodoro() -> (crate::pomodoro::State, Vec<crate::pomodoro::Session>) {
-    let f: PomodoroFile = std::fs::read_to_string(pomodoro_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+fn load_pomodoro(data: &std::path::Path) -> (crate::pomodoro::State, Vec<crate::pomodoro::Session>) {
+    let f: PomodoroFile = std::fs::read_to_string(pomodoro_path(data)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     (f.state, f.history)
 }
 
-fn save_pomodoro(state: &crate::pomodoro::State, history: &[crate::pomodoro::Session]) {
+fn save_pomodoro(data: &std::path::Path, state: &crate::pomodoro::State, history: &[crate::pomodoro::Session]) {
     // в файле — последние 2000 сессий: этого хватает на годы, а файл не растёт бесконечно
     let from = history.len().saturating_sub(2000);
     let file = PomodoroFile { state: state.clone(), history: history[from..].to_vec() };
-    let path = pomodoro_path();
+    let path = pomodoro_path(data);
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, serde_json::to_string(&file).unwrap_or_default()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
@@ -1336,5 +1601,1127 @@ mod card_tests {
         assert_eq!(card_moved(row, row, false, None), CardMove::Wait);
         assert_eq!(card_moved(row, pos2(900.0, 300.0), true, None), CardMove::Wait);
         assert_eq!(card_moved(row, pos2(900.0, 300.0), false, None), CardMove::Dragged);
+    }
+}
+
+/// Сборка `App` для тестов: настройки и задачи — в памяти, файлы — во временной папке, система — подделка,
+/// которая записывает вызовы (никаких окон, трея, звука, реестра, горячих клавиш и сети).
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::mpsc::{channel, Receiver};
+
+    #[derive(Default)]
+    pub struct FakeOs {
+        /// Курсор в точках окна (для всех окон одинаково)
+        pub cursor: Cell<Option<(f32, f32)>>,
+        pub over: Cell<bool>,
+        pub ctrl: Cell<bool>,
+        pub left: Cell<bool>,
+        pub fg: RefCell<(String, bool)>,
+        pub work: Cell<Option<[f32; 4]>>,
+        pub window: Cell<isize>,
+        pub confirm: Cell<bool>,
+        pub autostart: Cell<bool>,
+        pub autostart_err: RefCell<Option<String>>,
+        pub light: Cell<bool>,
+        pub tray_queue: RefCell<Vec<TrayAction>>,
+        pub pressed: RefCell<Vec<usize>>,
+        pub ok: RefCell<Vec<bool>>,
+        pub calls: RefCell<Vec<String>>,
+        pub trays: RefCell<Vec<TrayCmd>>,
+        /// Открытые меню правой кнопки: окно и идентификаторы пунктов
+        pub menus: RefCell<Vec<(isize, Vec<String>)>>,
+        /// Состояния, которые держат запущенные фоновые проверки версии (живы, пока их держит приложение)
+        pub checkers: RefCell<Vec<std::sync::Weak<std::sync::Mutex<crate::update::State>>>>,
+    }
+
+    impl FakeOs {
+        fn log(&self, s: String) {
+            self.calls.borrow_mut().push(s);
+        }
+        /// Был ли вызов, начинающийся с `prefix`.
+        pub fn called(&self, prefix: &str) -> bool {
+            self.calls.borrow().iter().any(|c| c.starts_with(prefix))
+        }
+        pub fn count(&self, prefix: &str) -> usize {
+            self.calls.borrow().iter().filter(|c| c.starts_with(prefix)).count()
+        }
+    }
+
+    pub struct Shared(pub Rc<FakeOs>);
+
+    impl Os for Shared {
+        fn cursor_in(&self, _hwnd: isize) -> Option<(f32, f32)> {
+            self.0.cursor.get()
+        }
+        fn cursor_over(&self, _hwnd: isize) -> bool {
+            self.0.over.get()
+        }
+        fn ctrl_down(&self) -> bool {
+            self.0.ctrl.get()
+        }
+        fn left_button_down(&self) -> bool {
+            self.0.left.get()
+        }
+        fn foreground(&self) -> (String, bool) {
+            self.0.fg.borrow().clone()
+        }
+        fn work_area(&self, _hwnd: isize) -> Option<[f32; 4]> {
+            self.0.work.get()
+        }
+        fn find_window(&self, _title: &str) -> isize {
+            self.0.window.get()
+        }
+        fn set_glass(&self, hwnd: isize, on: bool, corners: &str) {
+            self.0.log(format!("glass {hwnd} {on} {corners}"));
+        }
+        fn show_context_menu(&self, hwnd: isize, entries: &[MenuEntry]) {
+            fn ids(e: &[MenuEntry], out: &mut Vec<String>) {
+                for x in e {
+                    match x {
+                        MenuEntry::Item(id, _) | MenuEntry::Check(id, _, _) => out.push(id.clone()),
+                        MenuEntry::Sub(_, sub) => ids(sub, out),
+                        MenuEntry::Sep | MenuEntry::Label(_) => {}
+                    }
+                }
+            }
+            let mut out = vec![];
+            ids(entries, &mut out);
+            self.0.menus.borrow_mut().push((hwnd, out));
+        }
+        fn confirm(&self, _hwnd: isize, title: &str, _text: &str) -> bool {
+            self.0.log(format!("confirm {title}"));
+            self.0.confirm.get()
+        }
+        fn open_url(&self, url: &str) {
+            self.0.log(format!("url {url}"));
+        }
+        fn open_folder(&self, path: &std::path::Path) {
+            self.0.log(format!("folder {}", path.display()));
+        }
+        fn beep(&self) {
+            self.0.log("beep".into());
+        }
+        fn light_taskbar(&self) -> bool {
+            self.0.light.get()
+        }
+        fn autostart_enabled(&self) -> bool {
+            self.0.autostart.get()
+        }
+        fn set_autostart(&self, on: bool) -> Result<(), String> {
+            self.0.log(format!("autostart {on}"));
+            match self.0.autostart_err.borrow().clone() {
+                Some(e) => Err(e),
+                None => {
+                    self.0.autostart.set(on);
+                    Ok(())
+                }
+            }
+        }
+        fn play_chime(&self, kind: &str, _volume: f32) {
+            self.0.log(format!("chime {kind}"));
+        }
+        fn set_ambient(&self, kind: &str, _volume: f32) {
+            self.0.log(format!("ambient {kind}"));
+        }
+        fn check_update(&self, _ctx: &egui::Context, _state: Arc<std::sync::Mutex<crate::update::State>>) {
+            self.0.log("update".into());
+        }
+        fn spawn_update_checker(&self, _ctx: &egui::Context, state: Arc<std::sync::Mutex<crate::update::State>>) {
+            self.0.log("update-thread".into());
+            self.0.checkers.borrow_mut().push(Arc::downgrade(&state));
+        }
+        fn set_lang(&self, lang: &str) {
+            self.0.log(format!("lang {lang}"));
+        }
+        fn tray_actions(&self) -> Vec<TrayAction> {
+            std::mem::take(&mut *self.0.tray_queue.borrow_mut())
+        }
+        fn tray(&self, cmd: TrayCmd) {
+            self.0.trays.borrow_mut().push(cmd);
+        }
+        fn hotkeys_update(&self, keys: Vec<String>) {
+            self.0.log(format!("hotkeys {}", keys.join(",")));
+        }
+        fn hotkeys_pressed(&self) -> Vec<usize> {
+            std::mem::take(&mut *self.0.pressed.borrow_mut())
+        }
+        fn hotkeys_ok(&self) -> Vec<bool> {
+            self.0.ok.borrow().clone()
+        }
+        fn exit(&self) {
+            self.0.log("exit".into());
+        }
+    }
+
+    /// Всё, что тест видит снаружи приложения.
+    pub struct Kit {
+        pub os: Rc<FakeOs>,
+        pub cal_rx: Receiver<crate::calsync::Cmd>,
+        pub prod_rx: Receiver<String>,
+        pub dir: std::path::PathBuf,
+        pub signal: Arc<AtomicBool>,
+    }
+
+    pub fn app(name: &str) -> (App, Kit) {
+        app_with(name, AppConfig::default(), NotesData::default())
+    }
+
+    pub fn app_with(name: &str, cfg: AppConfig, notes: NotesData) -> (App, Kit) {
+        let os = Rc::new(FakeOs::default());
+        let (cal_tx, cal_rx) = channel();
+        let (prod_tx, prod_rx) = channel();
+        let dir = config::test_dir(name);
+        let signal = Arc::new(AtomicBool::new(false));
+        let app = App::from_parts(Parts {
+            cfg,
+            notes,
+            pomo: Default::default(),
+            data: dir.clone(),
+            os: Box::new(Shared(os.clone())),
+            hooks: Hooks::default(),
+            hwnd: 7,
+            show_signal: signal.clone(),
+            cal: Default::default(),
+            cal_tx,
+            prod: Default::default(),
+            prod_tx,
+            update: Default::default(),
+            start_hidden: false,
+            settings_tab: None,
+            tasks_open: false,
+        });
+        (app, Kit { os, cal_rx, prod_rx, dir, signal })
+    }
+
+    /// Шрифты программы (значки, полужирный) — без них egui не знает семейств, которыми рисуют окна.
+    pub fn fonts() -> egui::FontDefinitions {
+        static F: std::sync::OnceLock<egui::FontDefinitions> = std::sync::OnceLock::new();
+        F.get_or_init(|| fonts::build("Segoe UI")).clone()
+    }
+
+    /// Окно для проверок мышью и клавиатурой (egui_kittest) без настоящего окна.
+    pub fn harness<'a, S: 'a>(state: S, size: [f32; 2], f: impl FnMut(&mut egui::Ui, &mut S) + 'a) -> egui_kittest::Harness<'a, S> {
+        egui_kittest::Harness::builder()
+            .with_size(size)
+            .with_accessibility_check(false)
+            .allow_missing_glyphs()
+            .with_max_steps(64)
+            .with_context_setup(|ctx| ctx.set_fonts(fonts()))
+            .build_ui_state(f, state)
+    }
+
+    impl App {
+        pub fn tasks_open_for_test(&self) -> bool {
+            self.tasks_open
+        }
+        pub fn tasks_open_flag_for_test(&mut self, open: bool) {
+            self.tasks_open = open;
+        }
+        pub fn pomo_history_for_test(&mut self) -> &mut Vec<crate::pomodoro::Session> {
+            &mut self.pomo_history
+        }
+        pub fn settings_open_for_test(&self) -> bool {
+            self.settings_open
+        }
+        pub fn settings_open_flag_for_test(&mut self, open: bool) {
+            self.settings_open = open;
+        }
+    }
+
+    /// Нажатие кнопки мыши в точке (в кадре `step`).
+    pub fn press_at(h: &egui_kittest::Harness<'_, impl Sized>, pos: egui::Pos2, button: egui::PointerButton) {
+        h.event(egui::Event::PointerMoved(pos));
+        h.event(egui::Event::PointerButton { pos, button, pressed: true, modifiers: Default::default() });
+        h.event(egui::Event::PointerButton { pos, button, pressed: false, modifiers: Default::default() });
+    }
+}
+
+
+#[cfg(test)]
+mod app_tests {
+    use super::testkit::{self, press_at, Kit};
+    use super::*;
+    use crate::view_cards::Card;
+    use egui::PointerButton;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    type H = Harness<'static, App>;
+
+    /// Кадр приложения так, как его зовёт eframe: `logic`, затем `ui`.
+    fn harness(app: App) -> H {
+        testkit::harness(app, [1600.0, 1000.0], |ui, app| {
+            let mut f = eframe::Frame::_new_kittest();
+            let ctx = ui.ctx().clone();
+            eframe::App::logic(app, &ctx, &mut f);
+            eframe::App::ui(app, ui, &mut f);
+        })
+    }
+
+    fn past() -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(60)).unwrap()
+    }
+
+    fn commands(h: &H) -> Vec<ViewportCommand> {
+        h.output().viewport_output.get(&egui::ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default()
+    }
+
+    fn with(name: &str, f: impl FnOnce(&mut AppConfig)) -> (App, Kit) {
+        let mut c = AppConfig::default();
+        f(&mut c);
+        testkit::app_with(name, c, Default::default())
+    }
+
+    #[test]
+    fn every_mode_draws_and_window_state_reaches_the_system() {
+        for mode in ["pill", "agenda", "month", "split", "cards", "free"] {
+            for vertical in [false, true] {
+                let (app, k) = with(&format!("app-mode-{mode}-{vertical}"), |c| {
+                    c.view.mode = mode.into();
+                    c.compact.vertical = vertical;
+                    c.theme.panel_opacity = 30.0;
+                    c.window.drag_handle = true;
+                });
+                let mut h = harness(app);
+                h.run_steps(3);
+                // трей и стекло получают состояние окна один раз, а не каждый кадр
+                let trays = k.os.trays.borrow().clone();
+                assert!(trays.contains(&TrayCmd::Locked(false)) && trays.contains(&TrayCmd::ClickThrough(false)) && trays.contains(&TrayCmd::Lang(false)));
+                assert!(trays.iter().any(|t| matches!(t, TrayCmd::CalendarIcon(..))));
+                assert_eq!(k.os.count("glass 7"), 1, "{mode}");
+                assert_eq!(h.state().root_tiny, mode == "free");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_are_saved_after_a_pause_and_language_follows() {
+        let (app, k) = testkit::app("app-save");
+        let mut h = harness(app);
+        h.state_mut().cfg.language = "en".into();
+        h.step();
+        assert!(k.os.called("lang en"));
+        assert!(!k.dir.join("config.json").exists(), "запись — с задержкой");
+        h.state_mut().save_at = Some(past());
+        h.step();
+        let saved = std::fs::read_to_string(k.dir.join("config.json")).unwrap();
+        assert_eq!(AppConfig::from_json(&saved).unwrap().language, "en");
+        assert!(!h.state().save_failed);
+        // задачи
+        h.state_mut().notes_changed();
+        h.state_mut().notes_save_at = Some(past());
+        h.step();
+        assert!(k.dir.join("notes.json").exists());
+        // папки нет — запись не удалась, окно настроек об этом скажет
+        h.state_mut().data = k.dir.join("нет").join("такой");
+        h.state_mut().cfg.language = "ru".into();
+        h.step();
+        h.state_mut().save_at = Some(past());
+        h.step();
+        assert!(h.state().save_failed);
+    }
+
+    #[test]
+    fn hotkeys_change_and_fire() {
+        let (app, k) = with("app-hotkeys", |c| c.pomodoro.enabled = true);
+        let mut h = harness(app);
+        h.state_mut().cfg.hotkeys.quick_add = "Ctrl+Alt+J".into();
+        h.step();
+        assert!(k.os.called("hotkeys Ctrl+Alt+W,Ctrl+Alt+J,Ctrl+Alt+P"));
+        let mode = h.state().eff.view.mode.clone();
+        *k.os.pressed.borrow_mut() = vec![0, 1, 2];
+        h.step();
+        assert_ne!(h.state().cfg.view.mode, mode, "следующий режим");
+        assert!(h.state().tasks_open);
+        assert!(h.state().pomo.running, "Pomodoro запущен");
+        // выключенный Pomodoro горячей клавишей не запускается
+        h.state_mut().cfg.pomodoro.enabled = false;
+        h.state_mut().pomo = Default::default();
+        *k.os.pressed.borrow_mut() = vec![2];
+        h.step();
+        assert!(!h.state().pomo.running);
+        *k.os.ok.borrow_mut() = vec![true, false];
+        assert_eq!(h.state().hotkeys_ok(), [true, false]);
+    }
+
+    #[test]
+    fn calendars_and_production_calendar_follow_settings() {
+        let (app, k) = with("app-cal", |c| c.calendar.production.enabled = false);
+        let mut h = harness(app);
+        let _ = k.prod_rx.try_iter().count();
+        h.state_mut().cfg.calendar.sources.push(crate::config::CalendarSource { id: "s".into(), name: "S".into(), url: "https://x.test/a.ics".into(), enabled: true });
+        h.step();
+        assert!(k.cal_rx.try_iter().any(|c| matches!(c, crate::calsync::Cmd::Config(list, _) if list.len() == 1)));
+        h.state().sync_calendars();
+        assert!(k.cal_rx.try_iter().any(|c| matches!(c, crate::calsync::Cmd::Refresh)));
+        // производственный календарь: страна уходит фоновому потоку, особые дни считаются
+        h.state_mut().cfg.calendar.production.enabled = true;
+        h.state_mut().cfg.calendar.production.country = "ru".into();
+        h.step();
+        assert_eq!(k.prod_rx.try_iter().last().as_deref(), Some("ru"));
+        assert!(!h.state().special.is_empty());
+        // только «сокращённые дни» — фоновому потоку писать незачем
+        h.state_mut().cfg.calendar.production.show_shortened = !h.state().cfg.calendar.production.show_shortened;
+        h.step();
+        assert_eq!(k.prod_rx.try_iter().count(), 0);
+        h.state_mut().cfg.calendar.production.enabled = false;
+        h.step();
+        assert_eq!(k.prod_rx.try_iter().last().as_deref(), Some(""));
+        assert!(h.state().special.is_empty());
+        // фоновый поток загрузил события
+        {
+            let app = h.state();
+            let mut s = app.cal.lock().unwrap();
+            let t = chrono::Local::now().naive_local();
+            s.events.insert("s".into(), vec![crate::agenda::ExtEvent { id: "e".into(), source_id: "s".into(), title: "E".into(), start: t, end: t, all_day: false, description: String::new(), location: String::new(), url: String::new() }]);
+            s.version += 1;
+        }
+        h.step();
+        assert_eq!(h.state().external.len(), 1);
+    }
+
+    #[test]
+    fn ghost_dims_by_cursor_and_ctrl_brings_it_back() {
+        let (mut app, k) = testkit::app("app-ghost");
+        assert!(!app.ghost_dimmed(), "без «Призрака» не тусклый");
+        app.cfg.window.ghost = true;
+        app.cfg.window.ghost_when = "away".into();
+        assert!(app.ghost_dimmed());
+        k.os.over.set(true);
+        assert!(!app.ghost_dimmed());
+        app.cfg.window.ghost_when = "hover".into();
+        assert!(app.ghost_dimmed());
+        app.cfg.window.click_through = true;
+        assert!(app.ghost_dimmed(), "клики сквозь — всегда тусклый");
+        k.os.ctrl.set(true);
+        assert!(!app.ghost_dimmed(), "Ctrl возвращает");
+    }
+
+    #[test]
+    fn click_through_lets_mouse_pass_except_over_the_button() {
+        let (app, k) = with("app-through", |c| {
+            c.window.click_through = true;
+            c.window.level = "normal".into();
+        });
+        let mut h = harness(app);
+        h.step();
+        let r = h.state().restore_btn.unwrap();
+        assert_eq!(h.state().applied.passthrough, Some(true));
+        // курсор над значком — окно ловит мышь, чтобы его можно было нажать
+        k.os.cursor.set(Some((r.center().x, r.center().y)));
+        h.step();
+        assert_eq!(h.state().applied.passthrough, Some(false));
+        k.os.cursor.set(None);
+        k.os.ctrl.set(true);
+        h.step();
+        assert_eq!(h.state().applied.passthrough, Some(false));
+        assert_eq!(h.state().applied.level, "normal");
+        // нажатие на значок выключает «клики сквозь»
+        press_at(&h, r.center(), PointerButton::Primary);
+        h.run_steps(3);
+        assert!(!h.state().cfg.window.click_through);
+        h.state_mut().cfg.window.level = "desktop".into();
+        h.state_mut().cfg.theme.backdrop = false;
+        h.step();
+        assert_eq!(h.state().applied.level, "desktop");
+        assert!(k.os.called("glass 7 false"));
+    }
+
+    #[test]
+    fn tray_menu_actions() {
+        let (app, k) = testkit::app("app-tray");
+        let mut h = harness(app);
+        h.step();
+        let send = |h: &mut H, a: TrayAction| {
+            k.os.tray_queue.borrow_mut().push(a);
+            h.step();
+        };
+        send(&mut h, TrayAction::Settings);
+        assert!(h.state().settings_open);
+        h.state_mut().settings_open = false;
+        send(&mut h, TrayAction::Calendar);
+        assert!(h.state().tasks_open);
+        h.state_mut().tasks_open = false;
+        send(&mut h, TrayAction::Lock);
+        assert!(h.state().cfg.window.locked);
+        send(&mut h, TrayAction::ClickThrough);
+        assert!(h.state().cfg.window.click_through);
+        send(&mut h, TrayAction::Rescue);
+        assert!(!h.state().cfg.window.locked && !h.state().cfg.window.click_through, "«Вернуть на экран» снимает закрепление и клики сквозь");
+        send(&mut h, TrayAction::Menu("m:handle".into()));
+        assert_ne!(h.state().cfg.window.drag_handle, AppConfig::default().window.drag_handle);
+        send(&mut h, TrayAction::Toggle);
+        assert!(!h.state().widget_visible);
+        send(&mut h, TrayAction::Show);
+        assert!(h.state().widget_visible);
+        send(&mut h, TrayAction::Autostart);
+        assert!(k.os.autostart.get());
+        assert!(k.os.trays.borrow().contains(&TrayCmd::Autostart(true)));
+        // второй запуск программы показывает виджет и открывает настройки
+        h.state_mut().widget_visible = false;
+        k.signal.store(true, Ordering::Relaxed);
+        h.step();
+        assert!(h.state().widget_visible && h.state().settings_open);
+        // «Выход» записывает всё и выходит
+        h.state_mut().cfg.language = "en".into();
+        send(&mut h, TrayAction::Quit);
+        assert!(k.os.called("exit"));
+        let saved = std::fs::read_to_string(k.dir.join("config.json")).unwrap();
+        assert_eq!(AppConfig::from_json(&saved).unwrap().language, "en");
+        assert!(k.dir.join("notes.json").exists());
+    }
+
+    #[test]
+    fn tray_toggle_shows_a_widget_hidden_in_this_state() {
+        // виджет выключен для текущего состояния («Показывать на рабочем столе» выключено): первое нажатие
+        // «Показать / скрыть» должно его показать, а не «спрятать» и без того невидимый
+        let (app, k) = with("app-toggle", |c| c.contexts.desktop.enabled = false);
+        let mut h = harness(app);
+        h.step();
+        assert!(h.state().root_tiny, "на экране ничего нет");
+        k.os.tray_queue.borrow_mut().push(TrayAction::Toggle);
+        h.step();
+        assert!(h.state().widget_visible && h.state().look().enabled);
+        assert!(!h.state().root_tiny, "виджет показан");
+        k.os.tray_queue.borrow_mut().push(TrayAction::Toggle);
+        h.step();
+        assert!(!h.state().widget_visible);
+    }
+
+    #[test]
+    fn window_position_is_restored_kept_on_screen_and_remembered() {
+        // сохранённое место
+        let (app, _k) = with("app-pos", |c| {
+            c.window.x = Some(300.0);
+            c.window.y = Some(200.0);
+        });
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().last_pos, Some(pos2(300.0, 200.0)));
+        // окно перетащили — новое место запоминается
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().outer_rect = Some(egui::Rect::from_min_size(pos2(410.4, 220.0), vec2(300.0, 200.0)));
+        h.step();
+        assert_eq!((h.state().cfg.window.x, h.state().cfg.window.y), (Some(410.0), Some(220.0)));
+        // окно у края рабочей области возвращается целиком на экран
+        _k.os.work.set(Some([0.0, 0.0, 500.0, 400.0]));
+        h.step();
+        assert!(commands(&h).iter().any(|c| matches!(c, ViewportCommand::OuterPosition(p) if p.x <= 200.0)));
+        // место за пределами экрана (сменились мониторы) — в правый верхний угол
+        let (app, _k) = with("app-pos2", |c| {
+            c.window.x = Some(99999.0);
+            c.window.y = Some(10.0);
+        });
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().last_pos.unwrap().y, 24.0);
+        let (app, _k) = testkit::app("app-pos3");
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().last_pos.unwrap().y, 24.0, "первый запуск — правый верхний угол");
+    }
+
+    #[test]
+    fn widget_clicks_drag_and_right_click_menu() {
+        let (app, k) = with("app-click", |c| {
+            c.window.drag_handle = false;
+            c.view.mode = "month".into();
+        });
+        let mut h = harness(app);
+        h.step();
+        let size = h.state().last_size;
+        // правая кнопка — меню быстрых настроек
+        press_at(&h, pos2(5.0, 5.0), PointerButton::Secondary);
+        h.run_steps(3);
+        assert_eq!(k.os.menus.borrow().last().map(|m| m.0), Some(7));
+        // свободное место — перенос окна
+        let empty = pos2(size.x - 3.0, 3.0);
+        h.event(egui::Event::PointerMoved(empty));
+        h.event(egui::Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        assert!(commands(&h).contains(&ViewportCommand::StartDrag));
+        h.event(egui::Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.step();
+        // закреплённый виджет не тянется
+        h.state_mut().cfg.window.locked = true;
+        h.step();
+        h.event(egui::Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        assert!(!commands(&h).contains(&ViewportCommand::StartDrag));
+        h.event(egui::Event::PointerButton { pos: empty, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.step();
+        // «только за ручку»: тянется за ручку внизу
+        h.state_mut().cfg.window.locked = false;
+        h.state_mut().cfg.window.drag_handle = true;
+        h.step();
+        let handle = view::widget_handle(h.state().last_size).center();
+        k.os.left.set(true);
+        h.event(egui::Event::PointerMoved(handle));
+        h.event(egui::Event::PointerButton { pos: handle, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        assert!(commands(&h).contains(&ViewportCommand::StartDrag));
+        k.os.left.set(false);
+        h.event(egui::Event::PointerButton { pos: handle, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.step();
+        // курсор над кнопкой — рука
+        let r = h.state().restore_btn.unwrap();
+        h.event(egui::Event::PointerMoved(r.center()));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::PointingHand);
+    }
+
+    #[test]
+    fn expanded_badges_collapse_when_the_cursor_is_away() {
+        let (app, k) = with("app-expand", |c| {
+            c.view.mode = "month".into();
+            c.badges.clocks.on = true;
+        });
+        let mut h = harness(app);
+        h.state_mut().act(Action::ExpandBadge(Card::Clocks));
+        h.step();
+        k.os.over.set(true);
+        h.step();
+        assert!(!h.state().expanded.is_empty());
+        k.os.over.set(false);
+        h.state_mut().last_inside = past();
+        h.step();
+        assert!(h.state().expanded.is_empty());
+        h.state_mut().act(Action::ExpandBadge(Card::Clocks));
+        h.state_mut().act(Action::CollapseBadge(Card::Clocks));
+        assert!(h.state().expanded.is_empty());
+    }
+
+    #[test]
+    fn free_cards_windows_drag_glass_menu_and_badges() {
+        let (app, k) = with("app-free", |c| {
+            c.view.mode = "free".into();
+            c.view.show_checklist = true;
+            c.badges.calendar.on = true;
+            c.window.drag_handle = false;
+            c.theme.panel_opacity = 20.0;
+            c.window.ghost = true;
+            c.card_windows.insert("clocks".into(), crate::config::CardPos { x: Some(100.0), y: Some(100.0) });
+        });
+        let state = k.dir.join("state.txt");
+        let mut app = app;
+        app.hooks.state_file = Some(state.display().to_string());
+        k.os.window.set(42);
+        let mut h = harness(app);
+        h.run_steps(3);
+        assert!(k.os.called("glass 42"), "стекло на окне карточки");
+        assert!(std::fs::read_to_string(format!("{}.cards", state.display())).unwrap().contains("card\tclocks"));
+        // правая кнопка по карточке — меню этой карточки
+        let clocks = h.get_by_label("World Clock Widget · clocks").rect();
+        press_at(&h, clocks.center() + vec2(0.0, 20.0), PointerButton::Secondary);
+        h.run_steps(3);
+        assert_eq!(k.os.menus.borrow().last().map(|m| m.0), Some(42));
+        // окно карточки перетащили: место сохраняется
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().outer_rect = Some(egui::Rect::from_min_size(pos2(640.0, 480.0), vec2(300.0, 200.0)));
+        for p in h.state_mut().card_place.values_mut() {
+            p.1 = None;
+        }
+        h.step();
+        let saved = h.state().cfg.card_windows.get("clocks").copied().unwrap();
+        assert_eq!((saved.x, saved.y), (Some(640.0), Some(480.0)));
+        // «Собрать в ряд» — окна едут на места по умолчанию; пока едут, старое место не сохраняется
+        h.state_mut().cfg.card_windows.clear();
+        h.step();
+        // (в тесте все окна карточек — одно окно, поэтому смотрим только на часы, которые программа переставила)
+        assert!(!h.state().cfg.card_windows.contains_key("clocks"));
+        // свёрнутый бейдж: нажатие начинает перенос, отпускание на месте — раскрывает
+        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        let at = h.state().card_place.get(&Card::Calendar).unwrap().0;
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().outer_rect = Some(egui::Rect::from_min_size(at, vec2(100.0, 100.0)));
+        k.os.left.set(true);
+        let p = cal.center() + vec2(0.0, 10.0);
+        h.event(egui::Event::PointerMoved(p));
+        h.event(egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.step();
+        k.os.left.set(false);
+        std::thread::sleep(Duration::from_millis(50));
+        h.event(egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+        h.step();
+        h.step();
+        assert!(h.state().expanded.contains(&Card::Calendar) || h.state().badge_press.is_none());
+        // курсор ушёл с карточек — раскрытые бейджи сворачиваются
+        h.state_mut().expanded.insert(Card::Calendar);
+        h.state_mut().last_inside = past();
+        h.event(egui::Event::PointerGone);
+        h.step();
+        h.step();
+        assert!(h.state().expanded.is_empty());
+        // карточки скрыли — стекло к новым окнам применится заново
+        h.state_mut().widget_visible = false;
+        h.step();
+        h.state_mut().cfg.view.mode = "month".into();
+        h.state_mut().widget_visible = true;
+        h.step();
+        assert!(h.state().card_glass.is_empty());
+    }
+
+    #[test]
+    fn detached_pomodoro_window_and_ambient_sound() {
+        let (app, k) = with("app-pomo", |c| {
+            c.view.mode = "month".into();
+            c.pomodoro.enabled = true;
+            c.pomodoro.display = "detached".into();
+            c.pomodoro.show_when_idle = true;
+            c.pomodoro.ambient = "rain".into();
+            c.contexts.desktop.scale = 150.0;
+            c.contexts.desktop.opacity = 80.0;
+        });
+        let mut h = harness(app);
+        h.step();
+        assert!(h.query_by_label("World Clock Widget · pomodoro").is_some());
+        h.state_mut().act(Action::Pomodoro(crate::pomodoro::Cmd::Toggle));
+        h.step();
+        assert!(k.os.called("ambient rain"));
+        assert!(k.dir.join("pomodoro.json").exists(), "таймер переживает перезапуск");
+        let (state, _) = load_pomodoro(&k.dir);
+        assert!(state.running);
+        // фаза закончилась — сигнал
+        h.state_mut().pomo.started_at -= 100 * 60_000;
+        h.step();
+        assert!(k.os.called("chime"));
+        h.state_mut().act(Action::FocusTask("Отчёт".into()));
+        assert!(h.state().pomo.is_task("Отчёт"));
+    }
+
+    #[test]
+    fn reminders_beep_and_go_away_when_turned_off() {
+        let t = chrono::Local::now().naive_local() + chrono::Duration::minutes(3);
+        let mut notes = NotesData::default();
+        let mut n = tasks::Note { id: "n1".into(), text: "Встреча".into(), ..Default::default() };
+        n.time = Some(t.format("%H:%M").to_string());
+        tasks::add(&mut notes, t.date(), n);
+        let mut c = AppConfig::default();
+        c.notifications.enabled = true;
+        c.notifications.sound = true;
+        c.notifications.lead_minutes = 10;
+        let (app, k) = testkit::app_with("app-remind", c, notes);
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().reminders.cards.len(), 1);
+        assert!(k.os.called("beep"));
+        h.state_mut().cfg.notifications.enabled = false;
+        h.step();
+        assert!(h.state().reminders.cards.is_empty());
+    }
+
+    #[test]
+    fn closing_the_root_window_hides_the_widget() {
+        let (app, _k) = testkit::app("app-close");
+        let mut h = harness(app);
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+        h.step();
+        assert!(!h.state().widget_visible);
+        assert!(commands(&h).contains(&ViewportCommand::CancelClose));
+    }
+
+    #[test]
+    fn clicks_in_the_widget_do_their_action() {
+        let (mut app, _k) = testkit::app("app-act");
+        let d = NaiveDate::from_ymd_opt(2026, 3, 15).unwrap();
+        app.act(Action::SelectDay(d));
+        assert_eq!((app.selected, app.month), (d, (2026, 3)));
+        app.act(Action::NextMonth);
+        assert_eq!(app.month, (2026, 4));
+        app.act(Action::PrevMonth);
+        app.act(Action::PrevMonth);
+        assert_eq!(app.month, (2026, 2));
+        app.act(Action::ThisMonth);
+        assert_eq!(app.selected, app.today);
+        tasks::add(&mut app.notes, d, tasks::Note { id: "t".into(), text: "T".into(), ..Default::default() });
+        app.act(Action::ToggleDone { base: d, id: "t".into(), day: d });
+        assert!(app.notes[&tasks::date_key(d)][0].done);
+        assert!(app.notes_save_at.is_some());
+        app.act(Action::OpenTasks(d));
+        assert!(app.tasks_open && app.selected == d);
+        app.cfg.checklist.items.push(crate::config::ChecklistItem { id: "c".into(), text: "C".into(), done: false });
+        app.act(Action::ToggleCheck("c".into()));
+        assert!(app.cfg.checklist.items[0].done);
+        app.act(Action::ToggleCheck("нет".into()));
+        app.act(Action::ToggleClicks);
+        assert!(app.cfg.window.click_through);
+    }
+
+    #[test]
+    fn right_click_menu_items() {
+        let (mut app, k) = testkit::app("app-menu");
+        app.expanded.insert(Card::Clocks);
+        app.menu_action("v:clocks:full:list");
+        assert!(app.expanded.is_empty());
+        app.menu_action("m:calendar");
+        assert!(app.tasks_open);
+        app.menu_action("m:settings");
+        assert!(app.settings_open);
+        app.menu_action("m:update");
+        assert!(k.os.called(&format!("url {}", crate::update::RELEASES)));
+        app.update.lock().unwrap().url = "https://github.com/x/releases/tag/v9".into();
+        app.menu_action("m:update");
+        assert!(k.os.called("url https://github.com/x/releases/tag/v9"));
+        app.menu_action("m:dnd:hour");
+        assert!(app.dnd_on());
+        assert!(app.dnd_label().contains(':'));
+        app.menu_action("m:dnd:off");
+        assert!(!app.dnd_on());
+        app.menu_action("нет такого");
+        // сброс — только после подтверждения; данные и поле шрифта в настройках
+        app.cfg.window.locked = true;
+        app.menu_action("r:all");
+        assert!(app.cfg.window.locked, "не подтвердили — ничего не сброшено");
+        k.os.confirm.set(true);
+        app.cfg.clocks.push(crate::config::ClockEntry { id: "k".into(), time_zone: "Asia/Tokyo".into(), label: String::new() });
+        app.settings.font_query_for_test(Some("Старый шрифт".into()));
+        app.menu_action("r:all");
+        assert!(!app.cfg.window.locked && app.pending_rescue);
+        assert_eq!(app.cfg.clocks.last().unwrap().time_zone, "Asia/Tokyo");
+        assert_eq!(app.settings.font_query_for_test(None), None, "поле шрифта забыло старое значение");
+        // меню содержит пункт обновления, когда есть новая версия
+        app.update.lock().unwrap().newer = true;
+        app.update.lock().unwrap().latest = "9.0.0".into();
+        assert!(!app.context_menu(Some(Card::Clocks)).is_empty());
+    }
+
+    #[test]
+    fn mode_cycle_wraps_around() {
+        let (mut app, _k) = testkit::app("app-cycle");
+        app.eff.view.mode = "free".into();
+        app.cycle_mode();
+        assert_eq!(app.cfg.view.mode, "pill");
+        app.eff.view.mode = "непонятный".into();
+        app.cycle_mode();
+        assert_eq!(app.cfg.view.mode, "split", "неизвестный режим считается сеткой месяца");
+    }
+
+    #[test]
+    fn update_check_follows_the_setting_without_restart() {
+        let (app, k) = with("app-updates", |c| c.check_updates = false);
+        let mut h = harness(app);
+        h.step();
+        assert!(!k.os.called("update-thread"), "выключено — не проверяет");
+        h.state_mut().cfg.check_updates = true;
+        h.step();
+        assert_eq!(k.os.count("update-thread"), 1, "включили — проверка началась сразу");
+        assert!(k.os.checkers.borrow()[0].upgrade().is_some());
+        h.step();
+        assert_eq!(k.os.count("update-thread"), 1);
+        h.state_mut().cfg.check_updates = false;
+        h.step();
+        assert!(k.os.checkers.borrow()[0].upgrade().is_none(), "выключили — поток проверки отпущен и останавливается");
+    }
+
+    #[test]
+    fn theme_follows_mode_and_fonts_reload() {
+        let (mut app, _k) = testkit::app("app-theme");
+        let ctx = egui::Context::default();
+        ctx.set_fonts(testkit::fonts());
+        for (mode, dark) in [("light", false), ("dark", true), ("system", true)] {
+            app.cfg.theme.mode = mode.into();
+            app.update_theme(&ctx);
+            assert_eq!(app.m3.dark, dark, "{mode}");
+        }
+        app.cfg.fonts.family = "Arial".into();
+        app.update_theme(&ctx);
+        assert_eq!(app.fonts_family, "Arial");
+    }
+
+    #[test]
+    fn pomodoro_file_round_trip_keeps_last_2000_sessions() {
+        let dir = config::test_dir("app-pomo-file");
+        let s = crate::pomodoro::Session { start: 1, end: 2, ms: 1, title: String::new() };
+        save_pomodoro(&dir, &Default::default(), &vec![s; 2100]);
+        assert_eq!(load_pomodoro(&dir).1.len(), 2000);
+        let (mut app, _k) = testkit::app("app-pomo-clear");
+        app.pomo_history.push(crate::pomodoro::Session { start: 0, end: 0, ms: 60_000, title: "x".into() });
+        assert_eq!(app.pomo_stats().days.len(), 7);
+        app.clear_pomo_history();
+        assert!(app.pomo_history.is_empty());
+    }
+
+    #[test]
+    fn next_frame_waits_for_the_next_second_or_minute() {
+        let mut c = AppConfig::default();
+        let t = chrono::DateTime::parse_from_rfc3339("2026-12-03T10:00:30.250Z").unwrap().with_timezone(&chrono::Utc);
+        c.format.show_seconds = true;
+        assert_eq!(next_frame_ms(&c, t), 755);
+        c.format.show_seconds = false;
+        assert_eq!(next_frame_ms(&c, t), 750 + 29_000 + 5);
+        c.view.auto_switch = true;
+        assert_eq!(next_frame_ms(&c, t), 255);
+        c.window.ghost = true;
+        assert_eq!(next_frame_ms(&c, t), 155);
+    }
+
+    #[test]
+    fn auto_switch_follows_the_active_window() {
+        let (app, k) = with("app-auto", |c| {
+            c.view.auto_switch = true;
+            c.view.app_mode = "pill".into();
+        });
+        *k.os.fg.borrow_mut() = ("Notepad".into(), false);
+        let mut h = harness(app);
+        h.state_mut().auto_checked = past();
+        h.step();
+        assert_eq!(h.state().state(), crate::contexts::State::App);
+        assert_eq!(h.state().eff.view.mode, "pill");
+    }
+
+    #[test]
+    fn test_hooks_from_environment() {
+        let h = Hooks::from_env();
+        assert_eq!(h.arrange_after, std::env::var("WCW_TEST_ARRANGE").ok().and_then(|v| v.parse().ok()));
+        let (mut app, k) = testkit::app("app-hooks");
+        app.hooks = Hooks { arrange_after: Some(0.0), menu_after: Some(0.0), debug_repaint: true, tray_day: Some(31), expand: None, ..Default::default() };
+        app.cfg.card_windows.insert("clocks".into(), Default::default());
+        let state = k.dir.join("state.txt");
+        app.hooks.state_file = Some(state.display().to_string());
+        let mut h = harness(app);
+        h.step();
+        assert!(h.state().cfg.card_windows.is_empty(), "WCW_TEST_ARRANGE");
+        assert_eq!(k.os.menus.borrow().len(), 1, "WCW_TEST_MENU_AFTER");
+        assert!(k.os.trays.borrow().contains(&TrayCmd::CalendarIcon(31, false)));
+        assert!(std::fs::read_to_string(&state).unwrap().starts_with("ghost"));
+        // то же меню у отдельных карточек
+        let (mut app, k) = with("app-hooks2", |c| c.view.mode = "free".into());
+        app.hooks.menu_after = Some(0.0);
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(k.os.menus.borrow().len(), 1);
+        // бейджи, раскрытые при старте
+        let (mut p, _k) = parts("app-hooks3");
+        p.hooks.expand = Some("clocks,calendar".into());
+        let app = App::from_parts(p);
+        assert_eq!(app.expanded.len(), 2);
+    }
+
+    fn parts(name: &str) -> (Parts, Kit) {
+        let (app, k) = testkit::app(name);
+        let p = Parts {
+            cfg: app.cfg.clone(),
+            notes: Default::default(),
+            pomo: Default::default(),
+            data: k.dir.clone(),
+            os: Box::new(testkit::Shared(k.os.clone())),
+            hooks: Default::default(),
+            hwnd: 0,
+            show_signal: Default::default(),
+            cal: Default::default(),
+            cal_tx: app.cal_tx.clone(),
+            prod: Default::default(),
+            prod_tx: app.prod_tx.clone(),
+            update: Default::default(),
+            start_hidden: true,
+            settings_tab: Some(3),
+            tasks_open: true,
+        };
+        (p, k)
+    }
+
+    #[test]
+    fn started_hidden_with_settings_and_tasks_open() {
+        let (p, _k) = parts("app-start");
+        let app = App::from_parts(p);
+        assert!(!app.widget_visible && app.settings_open && app.tasks_open);
+        assert!(app.config_path().ends_with("config.json"));
+        assert_eq!(eframe::App::clear_color(&app, &egui::Visuals::dark()), [0.0; 4]);
+    }
+
+    #[test]
+    fn on_exit_saves_everything() {
+        let (mut app, k) = testkit::app("app-exit");
+        app.cfg.language = "en".into();
+        eframe::App::on_exit(&mut app, None);
+        assert!(std::fs::read_to_string(k.dir.join("config.json")).unwrap().contains("\"en\""));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn debug_panic_hook() {
+        let (mut app, _k) = testkit::app("app-panic");
+        app.hooks.panic_after = Some(0.0);
+        let ctx = egui::Context::default();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.frame_logic(&ctx)));
+        assert!(panic_message(&*r.unwrap_err()).contains("WCW_TEST_PANIC_AFTER"));
+    }
+
+    #[test]
+    fn child_window_that_failed_skips_a_frame() {
+        let ctx = egui::Context::default();
+        let log = std::cell::RefCell::new(vec![]);
+        let id = egui::ViewportId::from_hash_of("test-skip");
+        let mut shown = 0;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let r = show_child_in(ui.ctx(), id, egui::ViewportBuilder::default(), Some(1), &|s: &str| log.borrow_mut().push(s.to_string()), |_, _| shown += 1);
+            assert!(r.is_none());
+            let r = show_child_in(ui.ctx(), id, egui::ViewportBuilder::default(), Some(1), &|s: &str| log.borrow_mut().push(s.to_string()), |_, _| shown += 1);
+            assert!(r.is_some());
+        });
+        out.textures_delta.clear();
+        assert_eq!(shown, 1);
+        assert!(log.borrow()[0].contains("frame skipped"));
+        // другие паники не глотаются
+        let r = std::panic::catch_unwind(|| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                show_child_in(ui.ctx(), egui::ViewportId::from_hash_of("p"), egui::ViewportBuilder::default(), None, &|_: &str| {}, |_, _| panic!("другая"));
+            });
+        });
+        assert_eq!(panic_message(&*r.unwrap_err()), "другая");
+        assert_eq!(panic_message(&String::from("s")), "s");
+        assert_eq!(panic_message(&5), "");
+    }
+
+    #[test]
+    fn real_system_queries_are_safe_to_ask() {
+        // только чтение: курсор, клавиши, активное окно, тема панели задач, автозапуск — ничего не меняется
+        let os = RealOs { tray: Default::default(), hotkeys: None };
+        let _ = (os.cursor_in(0), os.cursor_over(0), os.ctrl_down(), os.left_button_down(), os.foreground(), os.work_area(0));
+        let _ = (os.find_window("нет такого окна wcw-test"), os.light_taskbar(), os.autostart_enabled());
+        assert!(os.tray_actions().is_empty());
+        os.tray(TrayCmd::Locked(true));
+        os.hotkeys_update(vec![]);
+        assert!(os.hotkeys_pressed().is_empty() && os.hotkeys_ok().is_empty());
+        os.set_ambient("off", 0.0);
+        os.set_lang("ru");
+    }
+}
+
+#[cfg(test)]
+mod app_tests_more {
+    use super::testkit::{self, press_at};
+    use super::*;
+    use crate::view_cards::Card;
+    use egui::PointerButton;
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    type H = Harness<'static, App>;
+
+    fn harness(app: App) -> H {
+        testkit::harness(app, [1600.0, 1000.0], |ui, app| {
+            app.frame_logic(&ui.ctx().clone());
+            app.frame_ui(ui);
+        })
+    }
+
+    fn root(h: &mut H) -> &mut egui::ViewportInfo {
+        h.input_mut().viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+    }
+
+    #[test]
+    fn at_midnight_the_selection_moves_to_the_new_day() {
+        let (mut app, _k) = testkit::app("more-midnight");
+        let yesterday = app.today.pred_opt().unwrap();
+        app.today = yesterday;
+        app.selected = yesterday;
+        let mut h = harness(app);
+        h.step();
+        let today = chrono::Local::now().date_naive();
+        assert_eq!((h.state().today, h.state().selected), (today, today));
+        // выбранный вручную другой день остаётся выбранным
+        let (mut app, _k) = testkit::app("more-midnight2");
+        let other = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        app.today = yesterday;
+        app.selected = other;
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().selected, other);
+    }
+
+    #[test]
+    fn window_size_is_fixed_after_a_monitor_scale_change() {
+        let (app, _k) = testkit::app("more-size");
+        let mut h = harness(app);
+        h.step();
+        root(&mut h).inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(10.0, 10.0)));
+        h.step();
+        assert!(h.state().size_fix_at.is_some());
+        // окно у края, но целиком в рабочей области — не двигается, место запоминается
+        let (app, k) = testkit::app("more-size2");
+        let mut h = harness(app);
+        h.step();
+        k.os.work.set(Some([0.0, 0.0, 1920.0, 1080.0]));
+        root(&mut h).outer_rect = Some(egui::Rect::from_min_size(pos2(100.0, 100.0), vec2(200.0, 100.0)));
+        h.step();
+        assert_eq!(h.state().cfg.window.x, Some(100.0));
+        // пока кнопка мыши зажата (окно тянут), место не запоминается
+        let p = pos2(1500.0, 900.0);
+        h.event(egui::Event::PointerMoved(p));
+        h.event(egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: Default::default() });
+        h.step();
+        root(&mut h).outer_rect = Some(egui::Rect::from_min_size(pos2(300.0, 300.0), vec2(200.0, 100.0)));
+        h.step();
+        assert_eq!(h.state().cfg.window.x, Some(100.0));
+    }
+
+    /// Отдельные карточки: значок «кликов сквозь», уровни, ручка, клик по кнопке, размер, «доехало».
+    #[test]
+    fn free_cards_levels_handle_actions_size_and_settling() {
+        let mut c = AppConfig::default();
+        c.view.mode = "free".into();
+        c.window.level = "normal".into();
+        c.window.click_through = true;
+        c.window.locked = true;
+        c.badges.calendar.on = true;
+        c.window.drag_handle = false;
+        c.cards_on_top.toggle("clocks");
+        let (app, k) = testkit::app_with("more-cards", c, Default::default());
+        let mut h = harness(app);
+        h.run_steps(2);
+        // закреплённый свёрнутый бейдж по клику просто раскрывается
+        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        press_at(&h, cal.center() + vec2(0.0, 10.0), PointerButton::Primary);
+        h.run_steps(3);
+        assert!(h.state().expanded.contains(&Card::Calendar));
+        // курсор над кнопкой раскрытой карточки — рука; клик мимо кнопок у закреплённой — ничего
+        let cal = h.get_by_label("World Clock Widget · calendar").rect();
+        for x in 1..20 {
+            h.event(egui::Event::PointerMoved(cal.min + vec2(20.0 * x as f32, 60.0)));
+            h.step();
+        }
+        press_at(&h, cal.min + vec2(3.0, 3.0), PointerButton::Primary);
+        h.run_steps(3);
+        // ручка сверху: перенос окна
+        h.state_mut().cfg.window.locked = false;
+        h.state_mut().cfg.window.drag_handle = true;
+        h.state_mut().cfg.window.click_through = false;
+        h.run_steps(2);
+        // (в тесте окна карточек встроены в одно окно: точки сцены карточки отсчитываются от его угла)
+        let mut dragged = false;
+        for x in (4..240).step_by(8) {
+            let p = pos2(x as f32, 5.0);
+            h.event(egui::Event::PointerMoved(p));
+            h.event(egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Default::default() });
+            h.step();
+            dragged |= h.output().viewport_output.values().any(|v| v.commands.contains(&ViewportCommand::StartDrag));
+            h.event(egui::Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Default::default() });
+            h.step();
+        }
+        assert!(dragged, "за ручку карточка тянется");
+        // окно карточки не того размера — поправляется
+        root(&mut h).inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(10.0, 10.0)));
+        h.step();
+        assert!(!h.state().card_size_fix.is_empty());
+        // окно доехало до места, куда его поставила программа
+        let want = h.state().card_place.get(&Card::Clocks).unwrap().0;
+        h.state_mut().card_place.get_mut(&Card::Clocks).unwrap().1 = Some(Instant::now());
+        root(&mut h).outer_rect = Some(egui::Rect::from_min_size(want, vec2(10.0, 10.0)));
+        h.step();
+        assert_eq!(h.state().card_place.get(&Card::Clocks).unwrap().1, None);
+        assert!(k.os.count("glass") >= 1);
+    }
+
+    #[test]
+    fn pomodoro_skip_ends_the_phase_with_a_signal() {
+        let (mut app, k) = testkit::app("more-skip");
+        app.cfg.pomodoro.enabled = true;
+        app.act(Action::Pomodoro(crate::pomodoro::Cmd::Toggle));
+        app.act(Action::Pomodoro(crate::pomodoro::Cmd::Skip));
+        assert!(k.os.called("chime"));
     }
 }

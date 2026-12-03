@@ -135,7 +135,7 @@ pub fn save(notes: &NotesData) -> bool {
     save_to(&path(), notes)
 }
 
-fn save_to(path: &Path, notes: &NotesData) -> bool {
+pub(crate) fn save_to(path: &Path, notes: &NotesData) -> bool {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, to_json(notes)).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
