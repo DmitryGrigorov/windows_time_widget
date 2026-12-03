@@ -660,7 +660,13 @@ impl App {
             }
             let through = self.cfg.window.click_through;
             let card_hwnd0 = self.card_glass.get(&kind).map_or(0, |e| e.0);
-            let center = view::badge_center(scene.size, 0.0, view::window_corner(&self.cfg));
+            // свёрнутый бейдж — в отведённом для значка месте, иначе — в пустом скруглении угла карточки
+            let (badge_on, badge_vertical) = crate::view_cards::badge_state(&self.eff, kind);
+            let center = if badge_on && !self.expanded.contains(&kind) {
+                crate::view_cards::badge_toggle_at(scene.size, badge_vertical)
+            } else {
+                view::badge_center(scene.size, 0.0, view::window_corner(&self.cfg))
+            };
             let r = egui::Rect::from_center_size(center, vec2(view::BADGE_R * 2.0, view::BADGE_R * 2.0));
             let hover = cursor_over_rect(ctx, card_hwnd0, r);
             let btn_shapes = view::touch_badge(center, through, &self.wm3, hover);

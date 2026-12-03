@@ -8,7 +8,7 @@ use crate::theme::alpha;
 use crate::timecore as tc;
 use crate::view::{clock_models, main_zone, panel, Action, Block, Ctx, Input};
 use egui::epaint::RectShape;
-use egui::{pos2, vec2, Color32, Galley, Pos2, Rect, Shape, Stroke, StrokeKind};
+use egui::{pos2, vec2, Color32, Galley, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 use std::sync::Arc;
 
 /// Карточка виджета — блок, у которого есть вид «Бейдж».
@@ -68,6 +68,19 @@ impl Part {
 }
 
 /// Оболочка бейджа: подкрашенное стекло со светлой кромкой; части — в строку или столбиком.
+/// Сколько места бейдж в окне отдельной карточки отводит под значок «клики сквозь»: (справа у строки, снизу у столбика).
+pub const BADGE_TOGGLE_ROOM: Vec2 = vec2(10.0, 12.0);
+
+/// Центр значка «клики сквозь» на свёрнутом бейдже в окне отдельной карточки: в отведённом месте —
+/// у столбика внизу по центру, у строки справа по центру высоты.
+pub fn badge_toggle_at(size: Vec2, vertical: bool) -> Pos2 {
+    if vertical {
+        pos2(size.x / 2.0, size.y - 10.0)
+    } else {
+        pos2(size.x - 12.0, size.y / 2.0)
+    }
+}
+
 fn shell(c: &Ctx, parts: Vec<Part>, vertical: bool, kind: Card) -> Block {
     let pad_k = c.cfg.layout.padding;
     let pad = if vertical { vec2((pad_k * 0.7).round(), (pad_k * 0.6).round()) } else { vec2((pad_k * 0.9).round(), (pad_k * 0.4).round()) };
@@ -94,6 +107,15 @@ fn shell(c: &Ctx, parts: Vec<Part>, vertical: bool, kind: Card) -> Block {
     let top = if c.card_window && c.cfg.window.drag_handle && !c.cfg.window.locked { 8.0 } else { 0.0 };
     size.y += top;
     let pad = pad + vec2(0.0, top);
+    // в окне отдельной карточки — место под значок «клики сквозь» (как в Material HUD): у столбика снизу,
+    // у строки справа. Фон бейджа его закрывает, пустой полосы нет; сам значок ставит app.rs (`badge_toggle_at`)
+    if c.card_window {
+        if vertical {
+            size.y += BADGE_TOGGLE_ROOM.y;
+        } else {
+            size.x += BADGE_TOGGLE_ROOM.x;
+        }
+    }
     let radius = c.corner(if vertical { c.cfg.layout.radius.min(18.0) } else { 255.0 });
     let bg = c.cfg.theme.bg_opacity / 100.0;
     let mut shapes = vec![Shape::Rect(RectShape::new(Rect::from_min_size(Pos2::ZERO, size), radius, alpha(c.m.surface_container, bg), Stroke::new(1.0, alpha(Color32::WHITE, if c.m.dark { 0.24 } else { 0.6 })), StrokeKind::Inside))];
