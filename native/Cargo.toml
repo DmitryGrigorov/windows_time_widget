@@ -1,6 +1,6 @@
 [package]
 name = "windows-time-widget"
-version = "0.0.12"
+version = "0.0.13"
 edition = "2021"
 description = "Windows Time Widget: Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
