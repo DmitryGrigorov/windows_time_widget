@@ -288,6 +288,9 @@ pub(crate) struct Parts {
     pub tasks_open: bool,
 }
 
+/// Сколько виджет, поднятый щелчком по значку в трее, держится поверх окон после того, как курсор ушёл.
+const PEEK: Duration = Duration::from_secs(5);
+
 pub struct App {
     pub cfg: AppConfig,
     saved: AppConfig,
@@ -296,6 +299,9 @@ pub struct App {
     m3_key: String,
     /// Последняя запись config.json не удалась — окно настроек показывает предупреждение
     pub save_failed: bool,
+    /// Щелчок по значку в трее: до этого времени виджет поверх всех окон и не тусклый (иначе виджет на рабочем
+    /// столе под окнами и в «Призраке» на щелчок никак не отзывался)
+    peek_until: Option<Instant>,
     /// Задачи не записались на диск — окно задач об этом говорит.
     pub notes_save_failed: bool,
     /// Настройки, по которым виджет рисуется сейчас (режим, уровень и вид текущего состояния), и его палитра
@@ -441,6 +447,7 @@ impl App {
             m3: M3::build(&cfg.theme.seed_color, true),
             m3_key: String::new(),
             save_failed: false,
+            peek_until: None,
             notes_save_failed: false,
             eff: cfg.clone(),
             wm3: M3::build(&cfg.theme.seed_color, true),
@@ -637,9 +644,22 @@ impl App {
         self.os.reveal_down(&self.cfg.window.reveal_key)
     }
 
+    /// Виджет поднят щелчком по значку в трее и ещё не опустился.
+    fn peeking(&self) -> bool {
+        self.peek_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// Уровень окна виджета: из настроек, а пока виджет поднят щелчком по трею — поверх всех окон.
+    fn window_level(&self) -> &str {
+        if self.peeking() { "top" } else { &self.eff.window.level }
+    }
+
     /// Курсор над виджетом в тусклом состоянии «Призрака»?
     fn ghost_dimmed(&self) -> bool {
         let Some(when) = self.cfg.window.ghost_mode() else { return false };
+        if self.peeking() {
+            return false;
+        }
         // зажатая клавиша (Ctrl по умолчанию) при «кликах сквозь» возвращает виджет (как в Material HUD)
         if when == "always" && self.reveal_held() {
             return false;
@@ -675,13 +695,24 @@ impl App {
             self.os.tray(TrayCmd::Locked(w.locked));
             self.applied.locked = Some(w.locked);
         }
-        if self.applied.level != self.eff.window.level {
-            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(match self.eff.window.level.as_str() {
+        // поднятый щелчком по трею виджет держится, пока курсор над ним, и опускается через PEEK после
+        if self.peeking() {
+            if self.os.cursor_over(self.hwnd) {
+                self.peek_until = Some(Instant::now() + PEEK);
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let level = self.window_level().to_string();
+        if self.applied.level != level {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(match level.as_str() {
                 "desktop" => WindowLevel::AlwaysOnBottom,
                 "normal" => WindowLevel::Normal,
                 _ => WindowLevel::AlwaysOnTop,
             }));
-            self.applied.level = self.eff.window.level.clone();
+            if level == "top" {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            self.applied.level = level;
         }
         // Стекло включено всегда; прозрачным виджет становится только в тусклом состоянии «Призрака»
         let glass = (self.cfg.theme.backdrop && self.cfg.theme.panel_glass && !dimmed && !self.root_tiny, self.cfg.theme.panel_corners.clone());
@@ -738,7 +769,11 @@ impl App {
         actions.extend(self.os.tray_actions());
         for a in actions {
             match a {
-                TrayAction::Show => self.set_visible(ctx, true),
+                // щелчок по значку: показать и поднять поверх окон на время PEEK
+                TrayAction::Show => {
+                    self.set_visible(ctx, true);
+                    self.peek_until = Some(Instant::now() + PEEK);
+                }
                 TrayAction::Settings => self.settings_open = true,
                 TrayAction::Menu(id) => self.menu_action(&id),
                 TrayAction::Calendar => self.open_tasks(self.today),
@@ -2231,6 +2266,36 @@ mod app_tests {
         k.os.tray_queue.borrow_mut().push(TrayAction::Toggle);
         h.step();
         assert!(!h.state().widget_visible);
+    }
+
+    #[test]
+    fn tray_click_raises_a_desktop_ghost_widget_for_a_while() {
+        // виджет на рабочем столе (под окнами) и тусклый «Призрак»: щелчок по значку в трее поднимает его поверх
+        // окон в полную яркость, пока курсор над ним и ещё PEEK после
+        let (app, k) = with("app-peek", |c| {
+            c.window.level = "desktop".into();
+            c.window.ghost = true;
+            c.window.ghost_when = "away".into();
+        });
+        let mut h = harness(app);
+        h.step();
+        assert_eq!(h.state().applied.level, "desktop");
+        assert!(h.state().ghost_dimmed());
+        k.os.tray_queue.borrow_mut().push(TrayAction::Show);
+        h.step();
+        assert_eq!(h.state().applied.level, "top", "поверх окон");
+        assert!(!h.state().ghost_dimmed(), "не тусклый");
+        // курсор над виджетом продлевает подъём
+        h.state_mut().peek_until = Some(Instant::now() + Duration::from_millis(50));
+        k.os.over.set(true);
+        h.step();
+        assert!(h.state().peek_until.unwrap() > Instant::now() + Duration::from_secs(4));
+        // время вышло — обратно на рабочий стол
+        k.os.over.set(false);
+        h.state_mut().peek_until = Some(Instant::now());
+        h.step();
+        assert_eq!(h.state().applied.level, "desktop");
+        assert!(h.state().ghost_dimmed());
     }
 
     #[test]
