@@ -783,16 +783,16 @@ fn countries_picker(ui: &mut Ui, m: &M3, st: &mut SettingsUi, selected: &mut Vec
             });
         });
     }
-    caption(ui, m, t("Россия, Беларусь, Казахстан и Узбекистан — с переносами и сокращёнными днями (isdayoff.ru). Другие страны — только праздники, названия по-английски (Nager.Date). Праздники всех выбранных стран показываются вместе"));
+    caption(ui, m, t("Россия, Беларусь, Казахстан и Узбекистан — с переносами и сокращёнными днями. Другие страны — только праздники, названия по-английски. Праздники всех выбранных стран показываются вместе"));
 }
 
 fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     section(ui, m, ic::CALENDAR, "Мой планировщик", None, |ui| {
-        switch_row(ui, m, "Задачи и события в виджете", Some("Хранятся на этом компьютере в notes.json"), &mut app.cfg.calendar.local_enabled);
+        switch_row(ui, m, "Задачи и события в виджете", Some("Хранятся на этом компьютере"), &mut app.cfg.calendar.local_enabled);
         switch_row(ui, m, "Номера недель", None, &mut app.cfg.calendar.show_week_numbers);
         switch_row(ui, m, "Дни соседних месяцев", None, &mut app.cfg.calendar.show_adjacent);
     });
-    section(ui, m, ic::CALENDAR, "Производственный календарь", Some("Праздники, перенесённые выходные и сокращённые дни в сетке месяца. Данные — с isdayoff.ru и Nager.Date, раз в неделю"), |ui| {
+    section(ui, m, ic::CALENDAR, "Производственный календарь", Some("Праздники, перенесённые выходные и сокращённые дни в сетке месяца"), |ui| {
         let (error, no_data) = {
             let s = app.prod.lock().unwrap();
             (s.error.clone(), s.no_data.clone())
@@ -877,7 +877,6 @@ fn calendar_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         slider_row(ui, m, "Обновлять каждые, минут", None, &mut mins, 5.0..=240.0, 5.0, "");
         app.cfg.calendar.sync_minutes = mins.round() as u64;
         ics_help(ui, app, st, m);
-        crud_help(ui, m);
     });
 }
 
@@ -945,7 +944,7 @@ fn read_only_note(ui: &mut Ui, m: &M3) {
         ui.horizontal(|ui| {
             icon(ui, ic::INFO, 18.0, m.on_secondary_container);
             ui.add_space(6.0);
-            ui.add(egui::Label::new(RichText::new(t("Подключение по .ics работает только для чтения: виджет регулярно подтягивает расписание из ваших календарей, но создавать, менять и удалять события из виджета нельзя")).size(13.0).color(m.on_secondary_container)).wrap());
+            ui.add(egui::Label::new(RichText::new(t("Внешние календари только читаются: события в них из виджета не создать и не изменить. Свои задачи и события — в «Моём планировщике»")).size(13.0).color(m.on_secondary_container)).wrap());
         });
     });
     ui.add_space(6.0);
@@ -975,22 +974,6 @@ fn ics_help(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 st.notify(t("Шаги скопированы"));
             }
         });
-    });
-}
-
-/// «Как получить двустороннюю синхронизацию (CRUD)?» — свёрнуто.
-fn crud_help(ui: &mut Ui, m: &M3) {
-    egui::CollapsingHeader::new(bold(t("Как получить двустороннюю синхронизацию (CRUD)?"), 14.0)).id_salt("crud-help").show(ui, |ui| {
-        for line in [
-            "Формат **.ics** — односторонний: календарь отдаёт файл с событиями, а принимать изменения обратно по этой ссылке не умеет.",
-            "Чтобы создавать, менять и удалять события, нужен другой способ подключения:",
-            "1. **CalDAV** — есть у Яндекса, iCloud и Nextcloud. Нужны адрес сервера, логин и **пароль приложения**.",
-            "2. **OAuth 2.0 и REST API** — Google Calendar API и Microsoft Graph. Нужен вход в аккаунт и разрешение на запись событий (**calendar.events** у Google, **Calendars.ReadWrite** у Microsoft).",
-            "В виджете сейчас внешние календари только читаются: CalDAV и Google / Microsoft API пока не поддерживаются. Задачи и события, которые можно создавать и менять, — во встроенном планировщике (раздел **Мой планировщик** выше); они хранятся на этом компьютере.",
-        ] {
-            marked_text(ui, m, &t(line));
-            ui.add_space(2.0);
-        }
     });
 }
 
@@ -1064,7 +1047,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
     if !app.cfg.pomodoro.enabled {
         return;
     }
-    section(ui, m, ic::TUNE, "Звуки", Some("Звуки создаются на компьютере, без файлов и сети"), |ui| {
+    section(ui, m, ic::TUNE, "Звуки", None, |ui| {
         let p = &mut app.cfg.pomodoro;
         ui.label(RichText::new(t("Сигнал в конце этапа")).size(14.5));
         ui.horizontal_wrapped(|ui| {
@@ -1241,11 +1224,11 @@ fn theme_tab(ui: &mut Ui, app: &mut App, m: &M3) {
     section(ui, m, ic::OPACITY, "Стекло и подложка", Some("Насколько плотно подкрашены карточки и панель под ними"), |ui| {
         glass_presets(ui, &mut app.cfg, m);
         slider_row(ui, m, "Непрозрачность фона карточек", Some("0 % — чистое матовое стекло без подкраски"), &mut app.cfg.theme.bg_opacity, 0.0..=100.0, 1.0, " %");
-        row(ui, m, "Общая подложка", Some("Панель под карточками основного виджета. Прозрачная — между карточками видно то, что за виджетом; размытие Windows делает только на всё окно, поэтому карточки тогда тоже без размытия"), |ui| {
+        row(ui, m, "Общая подложка", Some("Панель под карточками основного виджета. «Прозрачная» убирает и размытие под карточками"), |ui| {
             seg(ui, m, &mut app.cfg.theme.panel_glass, &[(true, t("Стекло")), (false, t("Прозрачная"))]);
         });
         slider_row(ui, m, "Непрозрачность общей подложки", Some("Подкраска всей панели под карточками; 0 % — без подкраски"), &mut app.cfg.theme.panel_opacity, 0.0..=100.0, 1.0, " %");
-        row(ui, m, "Углы общей подложки", Some("Их рисует Windows вместе с размытием, поэтому вариантов три, а не произвольный радиус"), |ui| {
+        row(ui, m, "Углы общей подложки", None, |ui| {
             seg(ui, m, &mut app.cfg.theme.panel_corners, &str_items(&[("square", "Прямые"), ("small", "Малые"), ("round", "Обычные")]));
         });
         slider_row(ui, m, "Непрозрачность текста", None, &mut app.cfg.theme.text_opacity, 10.0..=100.0, 1.0, " %");
@@ -1260,7 +1243,7 @@ fn theme_tab(ui: &mut Ui, app: &mut App, m: &M3) {
         switch_row(ui, m, "Клики сквозь виджет", Some("Пока включены, виджет всегда прозрачный, как тусклый «Призрак». Зажмите клавишу из «Горячих клавиш» (Ctrl по умолчанию) — виджет вернётся. Выключить — значком в правом нижнем углу виджета или из меню значка в трее"), &mut w.click_through);
 
     });
-    section(ui, m, ic::GHOST, "Призрак", Some("Единственный режим, в котором виджет становится прозрачным"), |ui| {
+    section(ui, m, ic::GHOST, "Призрак", Some("Виджет бледнеет, чтобы не заслонять то, что под ним"), |ui| {
         let w = &mut app.cfg.window;
         let mut mode = if !w.ghost { "off".to_string() } else { w.ghost_when.clone() };
         row(ui, m, "Когда виджет тусклый", None, |ui| {
@@ -1902,7 +1885,7 @@ mod ui_tests {
         }
         assert!(has(&h, "Календарей пока нет"));
         // справка: «только чтение» видно сразу, инструкции свёрнуты
-        assert!(has(&h, "Подключение по .ics работает только для чтения"));
+        assert!(has(&h, "Внешние календари только читаются"));
         assert!(!has(&h, "Интеграция календаря"));
         click(&mut h, "Как получить ссылку .ics?");
         assert!(has(&h, "Интеграция календаря"));
@@ -1914,8 +1897,6 @@ mod ui_tests {
         assert!(has(&h, "Шаги скопированы"));
         click(&mut h, "Apple iCloud");
         assert!(has(&h, "webcal://"));
-        click(&mut h, "Как получить двустороннюю синхронизацию (CRUD)?");
-        assert!(has(&h, "CalDAV") && has(&h, "Calendars.ReadWrite"));
         // ссылка не https — подсказка и кнопка недоступна
         type_into(&mut h, "Секретная ссылка на календарь (.ics, https://…)", "ftp://x");
         assert!(has(&h, "Нужна ссылка"));
