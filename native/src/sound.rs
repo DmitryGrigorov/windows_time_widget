@@ -430,7 +430,7 @@ mod tests {
         let bad = WAVEFORMATEX { wFormatTag: 0x7777, nChannels: 1, nSamplesPerSec: 1, nAvgBytesPerSec: 1, nBlockAlign: 1, wBitsPerSample: 3, cbSize: 0 };
         assert!(start_with(vec![0; 16], &bad).is_none());
         // устройство пропало (недействительный дескриптор) — буфер не принят, без сбоя и без звука
-        let data = vec![0i16; 64];
+        let data = [0i16; 64];
         let mut header: windows_sys::Win32::Media::Audio::WAVEHDR = unsafe { std::mem::zeroed() };
         header.lpData = data.as_ptr() as *mut u8;
         header.dwBufferLength = 128;

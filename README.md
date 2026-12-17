@@ -84,10 +84,8 @@ work as for the main widget; the ⋯ menu and right-click are available on every
 The calendar block can sit below the clocks, beside them or in tabs; the Clocks, Calendar & agenda and Pomodoro blocks
 can be turned on and off separately. With the "Shared" background, one card sits under the whole widget.
 
-**When to show the mini badge** ("On top" tab): automatically, only when the widget is "Always on top", always or never.
-In automatic mode the main process checks the active Windows window every 400 ms (`GetForegroundWindow` via koffi):
-the desktop (`Progman`/`WorkerW`) gets the detailed mode at desktop level; any app (or only one that covers the widget)
-gets the mini badge on top. The taskbar, Start, Alt+Tab and the widget's own windows don't change the state.
+**When to show the mini badge.** To keep a detailed layout on the desktop and a small clock above other apps,
+turn on automatic switching in **System** and choose **Mini badge** under **Mode over apps**.
 The badge can show the date, week number, today's holiday, open task count, next meeting, "Do not disturb",
 the Pomodoro timer with buttons; its opacity, screen corner and handle double-click action are configurable.
 
@@ -96,10 +94,8 @@ the Pomodoro timer with buttons; its opacity, screen corner and handle double-cl
 | <img src="docs/mode4-split-light.png" width="360"> | <img src="docs/mode3-month-side.png" width="360"> | <img src="docs/badges.png" width="300"> |
 
 
-**Desktop and over apps** ("Look" tab). The widget on the desktop and the widget over apps are two states with their own
-settings: each can be switched off (the widget hides in that state) and has its own mode, colour (or the Theme colour),
-size (50–200 %, CSS `zoom` of the widget page), widget opacity and background opacity (or the Theme value). With
-auto-switch on, the state follows the active window; without it, "Always on top" is the "over apps" state.
+**Desktop and over apps.** Choose where the widget appears in **System**. In **Theme**, adjust the colour, size,
+widget opacity and background opacity for each state. Automatic switching follows the active window.
 
 <p align="center"><img src="docs/settings-look.png" width="720" alt="Theme tab: widget window, ghost mode and the look of each state"></p>
 
@@ -108,9 +104,8 @@ Always on top (for the whole widget or for each separate card), Lock position, C
 Ghost (off / dim while the cursor is away / dim under the cursor, and how dim), Pomodoro, Do not disturb,
 Calendar and settings, and Reset. On the mini badge — "Mini badge in a column".
 
-**Settings.** The window opens on **Home** — quick setup with large tiles: layout (clocks on top and calendar below,
-side by side, cards, separate cards, mini badge), what to show, where to show and appearance, plus shortcuts to every tab.
-On the other tabs each section collapses to an "icon + title" row ("Expand all" / "Collapse all"); what you opened is remembered.
+**Settings.** Open **Home** to choose a layout and the blocks you want to see. Use the sidebar to adjust
+clocks, the calendar, Pomodoro, fonts and the theme.
 
 <p align="center"><img src="docs/settings-home.png" width="720" alt="Settings home: quick setup tiles"></p>
 
@@ -139,12 +134,11 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 
 - **Live icon** — a calendar sheet with today's date; the frame and digits are white on a dark taskbar and dark on a light one
   (read from `SystemUsesLightTheme` in the registry). Drawn in code for 100/125/150/200 % scaling.
-- **Flyout** — a left click opens "Clock + calendar + today's tasks" above the icon (aware of the taskbar position);
-  it hides when it loses focus.
+- **Left click** brings the widget to the front for a few seconds. Hover over it to keep it there.
 - **Tooltip** — full date, ISO week number, time in the chosen zones and the next meeting (Windows limits it to 127 characters).
-- **Menu** — modes 1–4, show/hide the widget, "Quick event / reminder…", calendar, "Do not disturb"
-  (1 hour / until end of day), click-through, reset position, window level, mini badge working zone, autostart, settings, quit.
-- **Hotkeys** (global, editable on the System tab): `Ctrl+Alt+W` — mode, `Ctrl+Alt+N` — quick event, `Ctrl+Alt+C` — flyout.
+- **Right click** opens the menu for settings, calendar, visibility, click-through, autostart and quit.
+- **Hotkeys** can be changed in **System**. Use `Ctrl+Alt+W` to cycle layouts, `Ctrl+Alt+N` to add a task
+  and `Ctrl+Alt+P` to start or pause Pomodoro when enabled.
 
 ## Calendars and meetings
 
@@ -160,12 +154,12 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
   recognized: `tomorrow 3pm Call !! #work`, `Stand-up 10:00-10:15 every weekday`, `dec 5 Anna's birthday`,
   `in 2 weeks Pay rent !!!`, `Call (20:30)`. Russian works too: `завтра в 15:00 Созвон #работа`, `с 10 до 11 Планёрка`,
   `каждый понедельник Отчёт`. Without a time the task is all-day.
-- **Task editor** — click a task title (in the widget, the flyout or the calendar): title, date with Today / Tomorrow / +1 week
-  shortcuts, all-day or start–end time, priority (low / medium / high flags), repeat (daily, weekdays, weekly, monthly, yearly),
-  tags with autocomplete, description or meeting link.
-- **Repeating tasks** are completed per day — checking today's instance doesn't touch tomorrow's.
-- **Overdue** — unfinished tasks from the last 30 days are shown at the top of today with "To today" / "Move all to today".
-- **Task menu** — edit, move to today / tomorrow / a week ahead, duplicate, delete. Tasks are sorted by time, then priority.
+- **Save a task** with Enter or the **+** button. A task without a date goes on the selected day.
+  Relative dates like “tomorrow” always count from today, even when you browse another month.
+  Hiding local tasks on the widget turns off their reminders. You can still edit them in the calendar window.
+- **Edit a task** with the pencil button. Set the time, priority, repeat schedule, tags, description or meeting link.
+- **Repeating tasks** can be checked off per day. When deleting, choose one occurrence or the whole series.
+- **Overdue tasks** from the past 30 days appear at the top of today's list. Select **To today** to move one.
 - **External calendars** — "Connect a calendar" has a button per service with step-by-step instructions and a link to the
   right settings page: Google Calendar ("Secret address in iCal format"), Outlook / Microsoft 365 ("Publish a calendar"),
   Yandex and iCloud by their `.ics` link, plus any other `.ics` / `webcal://` link. Color and on/off per calendar, sync every
@@ -220,8 +214,8 @@ All files live in `%APPDATA%\WorldClockWidgetNative\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | All settings: clocks, theme, fonts, layout and blocks, badges, mini badge, calendar and its sources, reminders, Pomodoro, hotkeys, window, autostart. Unknown fields are ignored and values are normalized on load; a file that can't be read is kept as `config.json.bad` |
-| `notes.json` | Local planner: `{ "2026-11-27": [{ id, text, done, time?, endTime?, description?, priority?, tags?, repeat? }] }` |
+| `config.json` | All settings: clocks, theme, fonts, layout and blocks, badges, mini badge, calendar and its sources, reminders, Pomodoro, hotkeys, window, autostart. Unknown fields are ignored and values are normalized on load; if the file cannot be read, saving is blocked until a successful reload and the app tries to back it up as `config.json.bad` |
+| `notes.json` | Local tasks by date, including completion history and skipped occurrences. If the file cannot be read, the app pauses writes and offers **Reload tasks**. |
 | `events-cache.json` | Expanded events of each calendar subscription with sync time and error |
 | `production-cache.json` | isdayoff.ru answers per country and year (holiday calendar) |
 | `pomodoro.json` | Timer state and session history |
@@ -278,7 +272,7 @@ python scripts/compose-shots.py <screenshots folder> ..\docs
 ## Autostart
 
 Settings → System → "Start with Windows" writes the path to `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` with
-`--hidden`: only the widget and the tray icon open.
+`--autostart`. This opens the widget and tray icon. Use `--hidden` for a tray-only launch.
 
 ## Updates and privacy
 

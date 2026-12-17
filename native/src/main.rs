@@ -264,9 +264,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (start_hidden, settings_tab) = start_args(&args);
     // настройки читаются один раз: для окна и для приложения
-    let cfg = config::load();
+    let (cfg, config_blocked) = config::load();
     let options = eframe::NativeOptions { viewport: main_viewport(&cfg), renderer: eframe::Renderer::Glow, ..Default::default() };
-    let result = eframe::run_native("Windows Time Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, start_hidden, settings_tab)))));
+    let result = eframe::run_native("Windows Time Widget", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, config_blocked, start_hidden, settings_tab)))));
     let (code, line) = exit_report(result.as_ref().err().map(ToString::to_string));
     crash_log(&line);
     // Например, видеодрайвер сбросил OpenGL во время полноэкранной игры — запускаемся заново

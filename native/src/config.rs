@@ -843,22 +843,22 @@ fn electron_config_path() -> PathBuf {
 }
 
 /// Загрузка: свой файл → настройки версии на Electron → значения по умолчанию.
-pub fn load() -> AppConfig {
+pub fn load() -> (AppConfig, bool) {
     let (cfg, error) = load_from(&config_path(), &electron_config_path());
+    let blocked = error.is_some();
     if let Some(e) = error {
         crate::crash_log(&format!("config.json не прочитан, взяты значения по умолчанию: {e}"));
     }
-    cfg
+    (cfg, blocked)
 }
 
-/// `load` для заданных файлов. Второе значение — почему свой файл не прочитан (он тогда сохранён как `.json.bad`).
-fn load_from(path: &Path, electron: &Path) -> (AppConfig, Option<String>) {
+/// При ошибке чтения запрещаем запись до успешной повторной загрузки.
+pub(crate) fn load_from(path: &Path, electron: &Path) -> (AppConfig, Option<String>) {
     // битый или нечитаемый файл не затираем умолчаниями молча: копия остаётся рядом, причина — в crash.log
     match read_own(path).and_then(|text| text.map(|t| AppConfig::from_json(&t)).transpose()) {
         Ok(Some(cfg)) => (cfg, None),
         Err(e) => {
-            keep_bad(path);
-            (AppConfig::default(), Some(e))
+            (AppConfig::default(), Some(backup_error(path, e)))
         }
         Ok(None) => {
             let cfg = std::fs::read_to_string(electron).ok().and_then(|t| AppConfig::from_json(&t).ok()).unwrap_or_default();
@@ -889,8 +889,18 @@ pub fn read_own(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// Копия непрочитанного файла рядом — `<имя>.json.bad`.
-pub fn keep_bad(path: &Path) {
-    let _ = std::fs::copy(path, path.with_extension("json.bad"));
+pub fn backup_error(path: &Path, reason: String) -> String {
+    let backup = path.with_extension("json.bad");
+    match std::fs::copy(path, &backup) {
+        Ok(_) => format!("{reason}. Копия сохранена в {}", backup.display()),
+        Err(e) => format!("{reason}. Копия не создана ({e})"),
+    }
+}
+
+/// Повторное чтение никогда не создаёт новый файл вместо пропавшего.
+pub fn retry_read<T>(path: &Path, parse: impl FnOnce(&str) -> Result<T, String>) -> Result<T, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    parse(&text)
 }
 
 /// Атомарная запись: во временный файл, затем переименование.
@@ -1065,8 +1075,7 @@ mod tests {
 
     #[test]
     fn reset_keeps_cities_and_language() {
-        let mut cfg = AppConfig::default();
-        cfg.language = "en".into();
+        let mut cfg = AppConfig { language: "en".into(), ..Default::default() };
         cfg.local.time_zone = "Europe/Helsinki".into();
         cfg.clocks.push(ClockEntry { id: "t".into(), time_zone: "Asia/Tokyo".into(), label: String::new() });
         cfg.theme.bg_opacity = 13.0;
@@ -1186,8 +1195,7 @@ mod tests {
     fn save_then_load_keeps_settings_and_leaves_no_temp_file() {
         let dir = test_dir("cfg-save");
         let own = dir.join("config.json");
-        let mut cfg = AppConfig::default();
-        cfg.language = "en".into();
+        let mut cfg = AppConfig { language: "en".into(), ..Default::default() };
         cfg.window.ghost = true;
         assert!(save_to(&own, &cfg));
         assert!(!own.with_extension("json.tmp").exists());
@@ -1248,13 +1256,14 @@ mod tests {
         assert!(dir.starts_with(std::env::temp_dir()), "в тестах — временная папка, не %APPDATA% пользователя");
         assert_eq!(config_path(), dir.join("config.json"));
         assert!(electron_config_path().ends_with(Path::new("World Clock Widget").join("config.json")));
-        let mut cfg = load();
+        let (mut cfg, blocked) = load();
+        assert!(!blocked);
         cfg.language = "en".into();
         assert!(save(&cfg));
-        assert_eq!(load().language, "en");
+        assert_eq!(load().0.language, "en");
         // битый файл: умолчания, копия .bad и запись в crash.log
         std::fs::write(config_path(), "{ broken").unwrap();
-        assert_eq!(load().language, "ru");
+        assert_eq!(load().0.language, "ru");
         assert!(config_path().with_extension("json.bad").exists());
         assert!(std::fs::read_to_string(dir.join("crash.log")).unwrap().contains("config.json не прочитан"));
     }

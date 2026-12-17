@@ -128,6 +128,14 @@ pub struct PhaseEnded {
 const MIN: i64 = 60_000;
 
 impl State {
+    pub fn paused(&self) -> bool {
+        self.phase != Phase::Idle && !self.running && self.accumulated > 0
+    }
+
+    pub fn status_label(&self) -> &'static str {
+        if self.paused() { "Пауза" } else { self.phase.label() }
+    }
+
     pub fn elapsed(&self, now: i64) -> i64 {
         self.accumulated + if self.running { (now - self.started_at).max(0) } else { 0 }
     }

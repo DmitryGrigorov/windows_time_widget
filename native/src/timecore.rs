@@ -110,7 +110,7 @@ pub fn format_time(now: DateTime<Utc>, tz: &str, hour12: bool, show_seconds: boo
     let p = zone_parts(now, tz);
     let seconds = show_seconds.then(|| format!("{:02}", p.second));
     if hour12 {
-        let h = if p.hour % 12 == 0 { 12 } else { p.hour % 12 };
+        let h = if p.hour.is_multiple_of(12) { 12 } else { p.hour % 12 };
         TimeText { hm: format!("{h}:{:02}", p.minute), seconds, period: Some(if p.hour < 12 { "AM" } else { "PM" }) }
     } else {
         TimeText { hm: format!("{:02}:{:02}", p.hour, p.minute), seconds, period: None }

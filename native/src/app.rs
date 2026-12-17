@@ -279,7 +279,7 @@ pub(crate) struct Parts {
     pub hwnd: isize,
     pub show_signal: Arc<AtomicBool>,
     pub cal: Arc<std::sync::Mutex<crate::calsync::Shared>>,
-    pub cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
+    pub cal_tx: Option<std::sync::mpsc::Sender<crate::calsync::Cmd>>,
     pub prod: Arc<std::sync::Mutex<crate::production::Shared>>,
     pub prod_tx: std::sync::mpsc::Sender<Vec<String>>,
     pub update: Arc<std::sync::Mutex<crate::update::State>>,
@@ -299,6 +299,10 @@ pub struct App {
     m3_key: String,
     /// Последняя запись config.json не удалась — окно настроек показывает предупреждение
     pub save_failed: bool,
+    // Ошибка загрузки запрещает и отложенную, и финальную запись конкретного файла.
+    pub config_blocked: bool,
+    pub notes_blocked: bool,
+    pub notes_retry_error: Option<String>,
     /// Щелчок по значку в трее: до этого времени виджет поверх всех окон и не тусклый (иначе виджет на рабочем
     /// столе под окнами и в «Призраке» на щелчок никак не отзывался)
     peek_until: Option<Instant>,
@@ -383,7 +387,7 @@ pub struct App {
     updates_running: bool,
     /// Внешние календари: общий с фоновым потоком список событий и канал команд
     pub cal: std::sync::Arc<std::sync::Mutex<crate::calsync::Shared>>,
-    cal_tx: std::sync::mpsc::Sender<crate::calsync::Cmd>,
+    cal_tx: Option<std::sync::mpsc::Sender<crate::calsync::Cmd>>,
     cal_saved: (Vec<config::CalendarSource>, u64),
     pub(crate) external: Vec<crate::agenda::ExtEvent>,
     /// Производственный календарь: ответы сервиса, канал фонового потока и готовая карта особых дней
@@ -400,7 +404,7 @@ pub struct App {
 
 impl App {
     /// `cfg` — настройки, уже прочитанные в `main` для размеров окна (файл читается при запуске один раз).
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, start_hidden: bool, settings_tab: Option<usize>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, config_blocked: bool, start_hidden: bool, settings_tab: Option<usize>) -> Self {
         platform::repair_autostart();
         i18n::set_lang(&cfg.language);
         cc.egui_ctx.set_fonts(fonts::build(&cfg.fonts.family));
@@ -414,13 +418,15 @@ impl App {
         let update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
         let cal = Arc::new(std::sync::Mutex::new(crate::calsync::Shared::default()));
         let prod = Arc::new(std::sync::Mutex::new(crate::production::Shared::default()));
-        let prod_country = if cfg.calendar.production.enabled { cfg.calendar.production.countries.clone() } else { vec![] };
+        let prod_country = if !config_blocked && cfg.calendar.production.enabled { cfg.calendar.production.countries.clone() } else { vec![] };
         let os = RealOs { tray: std::cell::RefCell::new(Tray::new(ctx.clone(), cfg.window.locked, cfg.window.click_through)), hotkeys: Some(crate::hotkeys::Hotkeys::spawn(ctx.clone(), cfg.hotkeys.list())) };
         let data = config::data_dir();
-        Self::from_parts(Parts {
-            cal_tx: crate::calsync::spawn(ctx.clone(), cal.clone(), cfg.calendar.sources.clone(), cfg.calendar.sync_minutes),
+        let (notes, notes_blocked) = tasks::load();
+        let mut app = Self::from_parts(Parts {
+            // Пустой список из резервных настроек не должен очищать кэш календарей.
+            cal_tx: (!config_blocked).then(|| crate::calsync::spawn(ctx.clone(), cal.clone(), cfg.calendar.sources.clone(), cfg.calendar.sync_minutes)),
             prod_tx: crate::production::spawn(ctx, prod.clone(), prod_country),
-            notes: tasks::load(),
+            notes,
             pomo: load_pomodoro(&data),
             cfg,
             data,
@@ -434,7 +440,11 @@ impl App {
             start_hidden,
             settings_tab,
             tasks_open: std::env::args().any(|a| a == "--tasks"),
-        })
+        });
+        app.config_blocked = config_blocked;
+        app.notes_blocked = notes_blocked;
+        app.settings_open |= config_blocked || notes_blocked;
+        app
     }
 
     /// Сборка приложения из готовых частей (в программе их даёт `new`, в тестах — свои).
@@ -447,6 +457,9 @@ impl App {
             m3: M3::build(&cfg.theme.seed_color, true),
             m3_key: String::new(),
             save_failed: false,
+            config_blocked: false,
+            notes_blocked: false,
+            notes_retry_error: None,
             peek_until: None,
             notes_save_failed: false,
             eff: cfg.clone(),
@@ -523,8 +536,9 @@ impl App {
     /// «Проверять новую версию»: проверка запускается и останавливается сразу, а не после перезапуска программы.
     /// Поток проверки держит состояние слабой ссылкой — новое состояние останавливает старый поток.
     fn sync_updates(&mut self, ctx: &egui::Context) {
-        if self.updates_running != self.cfg.check_updates {
-            self.updates_running = self.cfg.check_updates;
+        let enabled = !self.config_blocked && self.cfg.check_updates;
+        if self.updates_running != enabled {
+            self.updates_running = enabled;
             self.update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
             if self.updates_running {
                 self.os.spawn_update_checker(ctx, self.update.clone());
@@ -542,13 +556,47 @@ impl App {
         &self.data
     }
 
-    /// Записать настройки и задачи сейчас (выход из программы).
-    fn save_now(&mut self) {
-        self.save_failed = !config::save_to(&self.config_path(), &self.cfg);
-        self.notes_save_failed = !tasks::save_to(&self.data.join("notes.json"), &self.notes);
+    pub fn retry_config(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.cfg = config::retry_read(&self.config_path(), AppConfig::from_json)?;
+        if self.cal_tx.is_none() {
+            let calendar = &self.cfg.calendar;
+            self.cal_saved = (calendar.sources.clone(), calendar.sync_minutes);
+            self.cal_tx = Some(crate::calsync::spawn(ctx.clone(), self.cal.clone(), calendar.sources.clone(), calendar.sync_minutes));
+        }
+        self.config_blocked = false;
         self.save_at = None;
+        self.saved = self.cfg.clone();
+        self.os.set_lang(&self.cfg.language);
+        Ok(())
+    }
+
+    pub fn retry_notes(&mut self) -> Result<(), String> {
+        self.notes = config::retry_read(&self.data.join("notes.json"), tasks::parse)?;
+        self.notes_blocked = false;
+        self.notes_retry_error = None;
+        self.notes_save_at = None;
+        Ok(())
+    }
+
+    fn save_config(&mut self) {
+        if !self.config_blocked {
+            self.save_failed = !config::save_to(&self.config_path(), &self.cfg);
+        }
+        self.save_at = None;
+    }
+
+    fn save_notes(&mut self) {
+        if !self.notes_blocked {
+            self.notes_save_failed = !tasks::save_to(&self.data.join("notes.json"), &self.notes);
+        }
         self.notes_save_at = None;
     }
+
+    fn save_now(&mut self) {
+        self.save_config();
+        self.save_notes();
+    }
+
     /// Пересчёт темы при смене внешнего вида или системной темы.
     fn update_theme(&mut self, ctx: &egui::Context) {
         let system_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark).unwrap_or(true);
@@ -582,8 +630,7 @@ impl App {
             self.save_at = Some(Instant::now() + Duration::from_millis(400));
         }
         if self.save_at.is_some_and(|t| Instant::now() >= t) {
-            self.save_failed = !config::save_to(&self.config_path(), &self.cfg);
-            self.save_at = None;
+            self.save_config();
         }
         // Горячие клавиши: смена сочетаний в настройках и сработавшие нажатия
         let paused = self.hotkeys_paused_until.is_some_and(|t| Instant::now() < t);
@@ -609,12 +656,14 @@ impl App {
         // Список календарей изменился — сообщаем фоновому потоку
         let cal_now = (self.cfg.calendar.sources.clone(), self.cfg.calendar.sync_minutes);
         if cal_now != self.cal_saved {
-            let _ = self.cal_tx.send(crate::calsync::Cmd::Config(cal_now.0.clone(), cal_now.1));
-            self.cal_saved = cal_now;
+            if let Some(tx) = &self.cal_tx {
+                let _ = tx.send(crate::calsync::Cmd::Config(cal_now.0.clone(), cal_now.1));
+                self.cal_saved = cal_now;
+            }
         }
         // Производственный календарь: карта особых дней пересчитывается при смене настроек, года или данных
         let p = &self.cfg.calendar.production;
-        let countries = if p.enabled { p.countries.clone() } else { vec![] };
+        let countries = if !self.config_blocked && p.enabled { p.countries.clone() } else { vec![] };
         let en = self.cfg.language == "en";
         let head = format!("{}|{}|", p.enabled, countries.join(","));
         let key = format!("{head}{}|{}|{en}|{}", p.show_shortened, self.today.year(), self.prod.lock().unwrap().version);
@@ -634,8 +683,7 @@ impl App {
             self.external_version = version;
         }
         if self.notes_save_at.is_some_and(|t| Instant::now() >= t) {
-            self.notes_save_failed = !tasks::save_to(&self.data.join("notes.json"), &self.notes);
-            self.notes_save_at = None;
+            self.save_notes();
         }
     }
 
@@ -787,7 +835,10 @@ impl App {
                 TrayAction::ClickThrough => self.cfg.window.click_through = !self.cfg.window.click_through,
                 TrayAction::Rescue => self.pending_rescue = true,
                 TrayAction::Autostart => {
-                    let _ = self.os.set_autostart(!self.os.autostart_enabled());
+                    if let Err(e) = self.os.set_autostart(!self.os.autostart_enabled()) {
+                        self.settings.notify(crate::i18n::tv("Не удалось изменить автозапуск. {e}", &[("e", &e)]));
+                        self.settings_open = true;
+                    }
                     self.os.tray(TrayCmd::Autostart(self.os.autostart_enabled()));
                 }
                 TrayAction::Quit => {
@@ -872,7 +923,7 @@ impl App {
         let monitor = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
         let look = self.look().clone();
         let zoom = look.scale / 100.0;
-        let fit = ((monitor.x - 16.0) / (scene.size.x * zoom)).min((monitor.y - 64.0) / (scene.size.y * zoom)).min(1.0).max(0.4);
+        let fit = ((monitor.x - 16.0) / (scene.size.x * zoom)).min((monitor.y - 64.0) / (scene.size.y * zoom)).clamp(0.4, 1.0);
         self.fit = (fit * 100.0).floor() / 100.0 * zoom;
         let mut scene = scene;
         if (self.fit - 1.0).abs() > 0.001 {
@@ -1507,6 +1558,7 @@ impl App {
     }
     /// Список задач изменился: записать на диск с небольшой задержкой.
     pub fn notes_changed(&mut self) {
+        self.reminders_checked = None;
         self.notes_save_at = Some(Instant::now() + Duration::from_millis(400));
     }
     /// Переход календаря: доля пройденного (0…1, за 220 мс) и направление.
@@ -1622,7 +1674,9 @@ impl App {
 
     /// Синхронизировать внешние календари сейчас.
     pub fn sync_calendars(&self) {
-        let _ = self.cal_tx.send(crate::calsync::Cmd::Refresh);
+        if let Some(tx) = &self.cal_tx {
+            let _ = tx.send(crate::calsync::Cmd::Refresh);
+        }
     }
 
     /// Следующий режим виджета по кругу (горячая клавиша).
@@ -1952,7 +2006,7 @@ pub(crate) mod testkit {
             hwnd: 7,
             show_signal: signal.clone(),
             cal: Default::default(),
-            cal_tx,
+            cal_tx: Some(cal_tx),
             prod: Default::default(),
             prod_tx,
             update: Default::default(),
@@ -2063,6 +2117,45 @@ mod app_tests {
                 assert_eq!(h.state().root_tiny, mode == "free");
             }
         }
+    }
+
+    #[test]
+    fn locked_files_survive_delayed_save_and_quit_until_reloaded() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (mut app, k) = testkit::app("locked-at-start");
+        let config = app.config_path();
+        let notes = k.dir.join("notes.json");
+        let missing = k.dir.join("missing.json");
+        let original = r#"{"2026-12-17":[{"id":"demo","text":"Call"}]}"#;
+        std::fs::write(&notes, original).unwrap();
+        std::fs::write(&config, r#"{"language":"en"}"#).unwrap();
+        let lock = |p: &std::path::Path| std::fs::OpenOptions::new().read(true).share_mode(0).open(p).unwrap();
+        let locks = (lock(&notes), lock(&config));
+        let (cfg, cfg_err) = config::load_from(&config, &missing);
+        let (items, notes_err) = tasks::load_from(&notes, &missing);
+        app.cfg = cfg;
+        app.notes = items;
+        app.config_blocked = cfg_err.is_some();
+        app.notes_blocked = notes_err.is_some();
+        assert!(notes_err.unwrap().contains("Копия не создана"));
+        assert!(app.config_blocked && app.notes_blocked);
+        assert!(app.retry_notes().is_err() && app.retry_config(&egui::Context::default()).is_err());
+        drop(locks);
+        app.saved = app.cfg.clone();
+        app.save_at = Some(past());
+        app.notes_save_at = Some(past());
+        app.sync_config();
+        app.save_now();
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), r#"{"language":"en"}"#);
+        app.retry_notes().unwrap();
+        assert!(app.config_blocked && !app.notes_blocked);
+        app.notes.get_mut("2026-12-17").unwrap()[0].done = true;
+        app.save_now();
+        assert!(tasks::load_from(&notes, &missing).0["2026-12-17"][0].done);
+        app.retry_config(&egui::Context::default()).unwrap();
+        assert_eq!(app.cfg.language, "en");
+        assert!(!app.config_blocked);
     }
 
     #[test]
@@ -2237,6 +2330,10 @@ mod app_tests {
         send(&mut h, TrayAction::Autostart);
         assert!(k.os.autostart.get());
         assert!(k.os.trays.borrow().contains(&TrayCmd::Autostart(true)));
+        *k.os.autostart_err.borrow_mut() = Some("denied".into());
+        send(&mut h, TrayAction::Autostart);
+        assert!(h.state().settings_open && k.os.autostart.get());
+        h.state_mut().settings_open = false;
         // второй запуск программы показывает виджет и открывает настройки
         h.state_mut().widget_visible = false;
         k.signal.store(true, Ordering::Relaxed);

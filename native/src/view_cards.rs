@@ -291,6 +291,9 @@ pub fn badge(c: &Ctx, inp: &Input, kind: Card) -> Block {
             let color = if s.phase.is_break() { m.tertiary } else { m.primary };
             let prof = profile(&c.cfg.pomodoro.profile_id);
             let shown = if s.phase == Phase::Idle { if prof.flow { 0 } else { prof.work as i64 * 60_000 } } else { s.display(inp.now_ms) };
+            if s.paused() {
+                parts.push(small(translate("Пауза", c.en), color));
+            }
             parts.push(Part::Ring(if vertical { (big * 1.5).round() } else { (big * 0.95).round() }, s.progress(inp.now_ms), color));
             parts.push(Part::Text(c.galley(format_clock(shown), if vertical { f + 3.0 } else { (big * 0.8).round() }, 600), m.on_surface));
         }

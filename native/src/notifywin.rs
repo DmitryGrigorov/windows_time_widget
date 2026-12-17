@@ -125,7 +125,7 @@ mod tests {
 
     fn card(key: &str, lead: i64, start_in_min: i64, join: Option<(&str, &'static str)>) -> Card {
         let start = chrono::Local::now().naive_local() + chrono::Duration::minutes(start_in_min);
-        Card { key: key.into(), title: format!("Событие {key}"), start, end: Some(start + chrono::Duration::minutes(30)), lead, join: join.map(|(u, s)| (u.to_string(), s)) }
+        Card { event_id: key.into(), key: key.into(), title: format!("Событие {key}"), start, end: Some(start + chrono::Duration::minutes(30)), lead, join: join.map(|(u, s)| (u.to_string(), s)) }
     }
 
     fn window(app: crate::app::App) -> egui_kittest::Harness<'static, crate::app::App> {

@@ -136,7 +136,12 @@ fn sync_one(src: &CalendarSource, shared: &Arc<Mutex<Shared>>, ctx: &egui::Conte
     ctx.request_repaint();
     let now = chrono::Local::now().naive_local();
     let (from, to) = window(now);
-    let result = fetch(&src.url).map(|text| ics::parse_ics(&text, &src.id, from, to, out_zone()));
+    let result = fetch(&src.url).and_then(|text| {
+        if !ics::valid_calendar(&text) {
+            return Err("Ответ не содержит корректного календаря iCalendar".into());
+        }
+        Ok(ics::parse_ics(&text, &src.id, from, to, out_zone()))
+    });
     apply_result(&mut shared.lock().unwrap(), &src.id, result, now);
     ctx.request_repaint();
 }
@@ -223,7 +228,7 @@ fn spawn_with(ctx: egui::Context, shared: Arc<Mutex<Shared>>, mut sources: Vec<C
 pub fn all_events(shared: &Arc<Mutex<Shared>>) -> Vec<ExtEvent> {
     let s = shared.lock().unwrap();
     let mut out: Vec<ExtEvent> = s.events.values().flatten().cloned().collect();
-    out.sort_by(|a, b| a.start.cmp(&b.start));
+    out.sort_by_key(|e| e.start);
     out
 }
 
@@ -412,5 +417,51 @@ mod tests {
     fn body_in_a_broken_encoding_is_an_error() {
         let resp = ureq::http::Response::builder().status(200).body(ureq::Body::builder().data(vec![0xFF, 0xFE, 0xFD])).unwrap();
         assert!(read_body(resp).is_err());
+    }
+
+    fn synced_counts_and_error(body: &'static str) -> (usize, usize, bool) {
+        let source = src("a", "https://example.com/calendar.ics", true);
+        let mut s = Shared::default();
+        apply_result(
+            &mut s,
+            "a",
+            Ok(vec![event("demo", "a")]),
+            chrono::Local::now().naive_local(),
+        );
+        let shared = Arc::new(Mutex::new(s));
+        let fetch: Fetch = Arc::new(move |_| {
+            read_body(
+                ureq::http::Response::builder()
+                    .status(200)
+                    .body(ureq::Body::builder().data(body.to_string()))
+                    .unwrap(),
+            )
+        });
+        sync_one(&source, &shared, &egui::Context::default(), &fetch);
+        let s = shared.lock().unwrap();
+        let sources = vec![source];
+        let disk = cache_from_json(&cache_to_json(&sources, &s), &sources);
+        (s.events["a"].len(), disk[0].2.len(), !s.status["a"].error.is_empty())
+    }
+    #[test]
+    fn html_response_keeps_cache() {
+        assert_eq!(
+            synced_counts_and_error("<html><body>Calendar unavailable</body></html>"),
+            (1, 1, true)
+        );
+    }
+    #[test]
+    fn truncated_calendar_keeps_cache() {
+        assert_eq!(synced_counts_and_error("BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR"), (1, 1, true));
+        assert_eq!(synced_counts_and_error("BEGIN:VCALENDAR\nVERSION:2.0"), (1, 1, true));
+        assert!(ics::valid_calendar("\u{feff}BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:test\r\n folded\r\nEND:VEVENT\r\nEND:VCALENDAR"));
+    }
+
+    #[test]
+    fn valid_empty_calendar_clears_cache() {
+        assert_eq!(
+            synced_counts_and_error("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Review//EN\r\nEND:VCALENDAR\r\n"),
+            (0, 0, false)
+        );
     }
 }

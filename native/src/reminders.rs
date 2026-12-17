@@ -7,7 +7,8 @@ use std::collections::HashSet;
 /// Карточка напоминания (рисуется окном уведомлений).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
-    /// Уникальный ключ срабатывания: событие + за сколько минут
+    /// Идентификатор экземпляра и ключ срабатывания с учётом переноса.
+    pub event_id: String,
     pub key: String,
     pub title: String,
     pub start: NaiveDateTime,
@@ -30,7 +31,7 @@ pub struct Reminders {
 const START_WINDOW_MIN: i64 = 2;
 
 fn card(it: &AgendaItem, start: NaiveDateTime, lead: i64) -> Card {
-    Card { key: format!("{}|{lead}", it.id), title: it.title.clone(), start, end: it.end, lead, join: it.join.clone() }
+    Card { event_id: it.id.clone(), key: format!("{}|{start}|{lead}", it.id), title: it.title.clone(), start, end: it.end, lead, join: it.join.clone() }
 }
 
 impl Reminders {
@@ -38,11 +39,16 @@ impl Reminders {
     /// `quiet` — «Не беспокоить»: сработавшие напоминания считаются показанными и потом не всплывают.
     pub fn check(&mut self, snap: &Snapshot, local_enabled: bool, now: NaiveDateTime, lead_minutes: i64, at_start: bool, quiet: bool) -> usize {
         let mut new = vec![];
-        // сегодня и завтра: напоминание «за N минут» о событии сразу после полуночи приходит накануне
-        for day in [now.date(), now.date() + Duration::days(1)] {
+        // Отложенная карточка может перейти через полночь. Сверяем и её с текущей повесткой.
+        let mut days = vec![now.date(), now.date() + Duration::days(1)];
+        days.extend(self.cards.iter().chain(self.snoozed.iter().map(|(_, c)| c)).map(|c| c.start.date()));
+        days.sort_unstable();
+        days.dedup();
+        let mut active = std::collections::HashMap::new();
+        for day in days {
             for it in agenda::items_for_day(snap, local_enabled, true, day) {
                 let Some(start) = it.start else { continue };
-                if it.done || it.all_day {
+                if it.done || it.all_day || start.date() != day {
                     continue;
                 }
                 if lead_minutes > 0 && now >= start - Duration::minutes(lead_minutes) && now < start {
@@ -51,8 +57,20 @@ impl Reminders {
                 if at_start && now >= start && now < start + Duration::minutes(START_WINDOW_MIN) {
                     new.push(card(&it, start, 0));
                 }
+                if !self.cards.is_empty() || !self.snoozed.is_empty() {
+                    active.insert(it.id.clone(), it);
+                }
             }
         }
+        let refresh = |c: &mut Card| {
+            let Some(it) = active.get(&c.event_id).filter(|it| it.start == Some(c.start)) else { return false };
+            c.title.clone_from(&it.title);
+            c.join.clone_from(&it.join);
+            c.end = it.end;
+            true
+        };
+        self.cards.retain_mut(refresh);
+        self.snoozed.retain_mut(|(_, c)| refresh(c));
         // отложенные, чьё время пришло
         let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.snoozed).into_iter().partition(|(when, _)| *when <= now);
         self.snoozed = later;
@@ -60,8 +78,7 @@ impl Reminders {
         for c in new.into_iter().chain(due.into_iter().map(|(_, c)| Card { lead: -1, key: format!("{}|snooze|{}", c.key, now.and_utc().timestamp()), ..c })) {
             if self.fired.insert(c.key.clone()) && !quiet {
                 // карточка «началось» заменяет карточку «через N минут» того же события
-                let event = c.key.split('|').next().unwrap_or("").to_string();
-                self.cards.retain(|x| x.key.split('|').next() != Some(event.as_str()));
+                self.cards.retain(|x| x.event_id != c.event_id);
                 self.cards.push(c);
                 added += 1;
             }
@@ -123,6 +140,41 @@ mod tests {
     }
 
     #[test]
+    fn moved_event_gets_a_new_reminder() {
+        let mut r = Reminders::default();
+        let mut s = snap();
+        assert_eq!(r.check(&s, true, at(14, 50, 0), 10, true, false), 1);
+        let n = tasks::find_mut(&mut s.notes, day(), "a").unwrap();
+        n.time = Some("16:00".into());
+        n.end_time = Some("16:30".into());
+        assert_eq!(r.check(&s, true, at(14, 51, 0), 10, true, false), 0);
+        assert!(r.cards.is_empty());
+        assert_eq!(r.check(&s, true, at(15, 50, 0), 10, true, false), 1);
+        assert_eq!(r.cards[0].start, at(16, 0, 0));
+    }
+
+    #[test]
+    fn snooze_tracks_edits_and_is_cancelled_on_delete_or_completion() {
+        for delete in [true, false] {
+            let mut r = Reminders::default();
+            let mut s = snap();
+            r.check(&s, true, at(14, 50, 0), 10, true, false);
+            r.snooze(&r.cards[0].key.clone(), at(14, 50, 0), 1);
+            tasks::find_mut(&mut s.notes, day(), "a").unwrap().text = "Updated".into();
+            assert_eq!(r.check(&s, true, at(14, 51, 0), 10, true, false), 1);
+            assert_eq!(r.cards[0].title, "Updated");
+            r.snooze(&r.cards[0].key.clone(), at(14, 51, 0), 1);
+            if delete {
+                tasks::remove(&mut s.notes, day(), "a");
+            } else {
+                tasks::toggle_done(&mut s.notes, day(), "a", day());
+            }
+            assert_eq!(r.check(&s, true, at(14, 52, 0), 10, true, false), 0);
+            assert!(r.cards.is_empty() && r.snoozed.is_empty());
+        }
+    }
+
+    #[test]
     fn fires_before_and_at_start_once() {
         let s = snap();
         let mut r = Reminders::default();
@@ -162,6 +214,18 @@ mod tests {
         let mut r = Reminders::default();
         assert_eq!(r.check(&s, true, at(23, 56, 0), 10, true, false), 1);
         assert_eq!(r.cards[0].title, "Ночное");
+    }
+
+    #[test]
+    fn snooze_survives_midnight() {
+        let mut r = Reminders::default();
+        let mut s = Snapshot::default();
+        tasks::add(&mut s.notes, day(), Note { id: "late".into(), time: Some("23:59".into()), ..Default::default() });
+        r.check(&s, true, at(23, 59, 0), 0, true, false);
+        r.snooze(&r.cards[0].key.clone(), at(23, 59, 0), 5);
+        let tomorrow = at(0, 4, 0) + Duration::days(1);
+        assert_eq!(r.check(&s, true, tomorrow, 0, true, false), 1);
+        assert_eq!(r.cards[0].lead, -1);
     }
 
     #[test]

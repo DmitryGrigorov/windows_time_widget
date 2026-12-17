@@ -44,10 +44,9 @@ pub fn parse(acc: &str) -> Option<(u32, u32)> {
                         let b = k.as_bytes();
                         if b.len() == 1 && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
                             b[0].to_ascii_uppercase() as u32
-                        } else if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u32>().ok()).filter(|n| (1..=24).contains(n)) {
-                            0x70 + n - 1
                         } else {
-                            return None;
+                            let n = k.strip_prefix('f')?.parse::<u32>().ok().filter(|n| (1..=24).contains(n))?;
+                            0x70 + n - 1
                         }
                     }
                 });
@@ -263,13 +262,16 @@ mod tests {
         assert_eq!(parse("CmdOrCtrl+B").map(|x| x.0), Some(MOD_CONTROL | MOD_NOREPEAT));
     }
 
-    /// Поток сочетаний по-настоящему: занимает редкое сочетание (Ctrl+Alt+Shift+F23 — его нет на обычной
-    /// клавиатуре), сообщает занятое и неверное, передаёт нажатия и освобождает всё при закрытии.
+    /// Проверяем регистрацию, конфликт, передачу нажатий и освобождение сочетания.
     #[test]
     fn thread_registers_reports_and_releases() {
         use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
-        const RARE: &str = "Ctrl+Alt+Shift+F23";
+        // Между освобождением и повторной регистрацией клавишу может перехватить
+        // другой запуск тестов на этом рабочем столе.
+        let lock = std::fs::File::options().create(true).truncate(false).write(true)
+            .open(std::env::temp_dir().join("wcw-hotkeys-test.lock")).unwrap();
+        lock.lock().unwrap();
         let wait = |cond: &dyn Fn() -> bool| {
             let t = Instant::now();
             while !cond() {
@@ -278,11 +280,16 @@ mod tests {
             }
         };
         let ctx = egui::Context::default();
-        let first = Hotkeys::spawn(ctx.clone(), vec![RARE.into(), "W".into()]);
-        wait(&|| first.ok.lock().unwrap().len() == 2);
-        assert_eq!(*first.ok.lock().unwrap(), [true, false], "занято; без модификатора — неверно");
+        let (first, rare) = (13..=24).rev().find_map(|key| {
+            let chord = format!("Ctrl+Alt+Shift+F{key}");
+            let candidate = Hotkeys::spawn(ctx.clone(), vec![chord.clone(), "W".into()]);
+            wait(&|| candidate.ok.lock().unwrap().len() == 2);
+            let registered = candidate.ok.lock().unwrap()[0];
+            registered.then_some((candidate, chord))
+        }).expect("Windows не разрешила зарегистрировать ни одного тестового сочетания");
+        assert_eq!(*first.ok.lock().unwrap(), [true, false], "без модификатора — неверно");
         // второй поток того же процесса занять то же сочетание не может — так видна «занятость другой программой»
-        let second = Hotkeys::spawn(ctx.clone(), vec![RARE.into()]);
+        let second = Hotkeys::spawn(ctx.clone(), vec![rare.clone()]);
         wait(&|| second.ok.lock().unwrap().len() == 1);
         assert_eq!(*second.ok.lock().unwrap(), [false]);
         // нажатие (подделанное сообщение) приходит номером в списке
@@ -294,17 +301,17 @@ mod tests {
         // новый список: прежнее сочетание освобождается
         first.update(vec![]);
         wait(&|| first.ok.lock().unwrap().is_empty());
-        second.update(vec![RARE.into()]);
+        second.update(vec![rare.clone()]);
         wait(&|| *second.ok.lock().unwrap() == [true]);
         drop(first);
         drop(second);
         // после закрытия сочетание свободно снова
-        let third = Hotkeys::spawn(ctx, vec![RARE.into()]);
+        let third = Hotkeys::spawn(ctx, vec![rare.clone()]);
         wait(&|| {
             let free = *third.ok.lock().unwrap() == [true];
             if !free {
                 // закрытый поток мог ещё не успеть освободить — пробуем снова
-                third.update(vec![RARE.into()]);
+                third.update(vec![rare.clone()]);
                 std::thread::sleep(Duration::from_millis(20));
             }
             free

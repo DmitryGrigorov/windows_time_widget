@@ -42,7 +42,7 @@ pub fn build(cfg: &AppConfig, card: Option<Card>, st: &MenuState) -> Vec<MenuEnt
     list.extend([
         MenuEntry::Label(t("Раскладка")),
         mode("month", "Часы + сетка месяца"),
-        mode("split", "Split View"),
+        mode("split", "Две колонки"),
         mode("agenda", "Часы + повестка"),
         mode("cards", "Карточки в ряд"),
         mode("free", "Отдельные карточки"),
@@ -292,7 +292,7 @@ mod tests {
                     if radio {
                         assert_eq!(after, Some(true), "{id}: после выбора отмечен ({mode}, {card:?})");
                         // в своей группе отмечен только он
-                        let group = id.rsplitn(2, ':').nth(1).unwrap().to_string();
+                        let group = id.rsplit_once(':').unwrap().0.to_string();
                         let group = if id.starts_with("v:") { format!("v:{}:", id.split(':').nth(1).unwrap()) } else { group };
                         let others: Vec<_> = items(&build(&cfg, card, &st(&mode_after)))
                             .into_iter()

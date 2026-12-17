@@ -449,8 +449,7 @@ fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
     let cards: Vec<ClockCard> = models.iter().enumerate().map(|(i, m)| measure(c, m, l.emphasize_main && i == 0, now, &base, c.en)).collect();
     let pad = vec2(l.padding, (l.padding * 0.75).round()) * 2.0;
     let outer = |card: &ClockCard| card.content + pad;
-    let size;
-    match l.mode.as_str() {
+    let size = match l.mode.as_str() {
         "row" => {
             // в ряд: у каждой карточки своя ширина, высота общая
             let h = cards.iter().map(|k| outer(k).y).fold(0.0, f32::max);
@@ -460,7 +459,7 @@ fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
                 draw(c, card, Rect::from_min_size(pos2(x, 0.0), vec2(w, h)), &mut shapes);
                 x += w + l.gap;
             }
-            size = vec2(x - l.gap, h);
+            vec2(x - l.gap, h)
         }
         "grid" => {
             // сетка: главные часы — на всю ширину, остальные по колонкам одинаковой ширины
@@ -483,7 +482,7 @@ fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
                 }
                 y += h + l.gap;
             }
-            size = vec2(w, y - l.gap);
+            vec2(w, y - l.gap)
         }
         _ => {
             // колонкой: ширина общая — по самой широкой карточке
@@ -494,9 +493,9 @@ fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
                 draw(c, card, Rect::from_min_size(pos2(0.0, y), vec2(w, h)), &mut shapes);
                 y += h + l.gap;
             }
-            size = vec2(w, y - l.gap);
+            vec2(w, y - l.gap)
         }
-    }
+    };
     Block { shapes, size, hits: vec![] }
 }
 
@@ -528,7 +527,7 @@ fn pomodoro_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
     c.text(&mut shapes, center - ink_center(&time), &time, m.on_surface);
 
     let x = ring + 14.0;
-    let label = c.galley(crate::i18n::translate(s.phase.label(), c.en).to_uppercase(), f - 2.0, 700);
+    let label = c.galley(crate::i18n::translate(s.status_label(), c.en).to_uppercase(), f - 2.0, 700);
     c.text(&mut shapes, pos2(x, 6.0), &label, color);
     let sub_text = if s.task.is_empty() { crate::i18n::translate(prof.name, c.en) } else { s.task.clone() };
     let sub = c.galley(sub_text, f, 500);
@@ -718,7 +717,7 @@ fn pill_block(c: &Ctx, inp: &Input) -> Block {
     }
     if cfg.pomodoro.enabled && inp.pomo.phase != crate::pomodoro::Phase::Idle {
         let color = if inp.pomo.phase.is_break() { m.tertiary } else { m.primary };
-        parts.push((format!("{} {}", crate::i18n::translate(inp.pomo.phase.label(), c.en), crate::pomodoro::format_clock(inp.pomo.display(inp.now_ms))), small, 600, color));
+        parts.push((format!("{} {}", crate::i18n::translate(inp.pomo.status_label(), c.en), crate::pomodoro::format_clock(inp.pomo.display(inp.now_ms))), small, 600, color));
     }
     if cm.show_next_event {
         if let Some(ev) = crate::agenda::next_event(inp.snap, local, inp.local_now) {
@@ -1645,6 +1644,9 @@ mod tests {
         fx.m3 = M3::build("#3F51B5", true);
         let s = fx.scene();
         assert!(has_text(&s.shapes, "Фокус 15:00") && !has_text(&s.shapes, "Созвон"));
+        fx.pomo.running = false;
+        fx.pomo.accumulated = 10_000;
+        assert!(has_text(&fx.scene().shapes, "Пауза 14:50"));
         // всё лишнее выключено, столбиком
         let cm = &mut fx.cfg.compact;
         (cm.show_date, cm.show_week, cm.show_tasks, cm.show_next_event, cm.vertical, cm.display) = (false, false, false, false, true, "single".into());

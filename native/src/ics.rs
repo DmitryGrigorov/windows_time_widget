@@ -189,6 +189,34 @@ fn parse_line(line: &str) -> Option<(String, HashMap<String, String>, String)> {
     Some((name, params, value.to_string()))
 }
 
+/// Проверяем структуру до применения ответа. Пустой VCALENDAR допустим,
+/// HTML вместо подписки и обрыв посреди компонента не должны сбрасывать кэш.
+pub fn valid_calendar(text: &str) -> bool {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut found = false;
+    for line in text.trim_start_matches('\u{feff}').trim().lines() {
+        if line.trim().is_empty() || line.starts_with([' ', '\t']) && !stack.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else { return false };
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("BEGIN") {
+            if value.is_empty() || stack.is_empty() != value.eq_ignore_ascii_case("VCALENDAR") {
+                return false;
+            }
+            stack.push(value);
+            found = true;
+        } else if key.eq_ignore_ascii_case("END") {
+            if !stack.pop().is_some_and(|name| name.eq_ignore_ascii_case(value)) {
+                return false;
+            }
+        } else if stack.is_empty() {
+            return false;
+        }
+    }
+    found && stack.is_empty()
+}
+
 fn read_events(text: &str) -> Vec<RawEvent> {
     // «развёртка» перенесённых строк: продолжение начинается с пробела или табуляции
     let mut lines: Vec<String> = vec![];

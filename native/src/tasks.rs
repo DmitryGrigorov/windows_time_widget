@@ -40,6 +40,9 @@ pub struct Note {
     /// Для повторяющихся задач — даты, в которые экземпляр выполнен
     #[serde(skip_serializing_if = "Option::is_none")]
     pub done_on: Option<Vec<String>>,
+    /// Отдельные удалённые экземпляры, включая возможное начало серии.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_dates: Vec<String>,
 }
 
 /// Дата «ГГГГ-ММ-ДД» → задачи этого дня (у повторов — день начала серии).
@@ -66,7 +69,7 @@ pub fn from_json(text: &str) -> NotesData {
 }
 
 /// Разбор файла; `Err` — файл целиком не JSON задач (тогда его нельзя молча затирать).
-fn parse(text: &str) -> Result<NotesData, String> {
+pub(crate) fn parse(text: &str) -> Result<NotesData, String> {
     let raw: BTreeMap<String, Vec<Note>> = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
     let mut out = NotesData::new();
     for (key, list) in raw {
@@ -105,22 +108,21 @@ fn electron_path() -> PathBuf {
 }
 
 /// Загрузка: свой файл → задачи версии на Electron (переносятся один раз) → пусто.
-pub fn load() -> NotesData {
+pub fn load() -> (NotesData, bool) {
     let (notes, error) = load_from(&path(), &electron_path());
+    let blocked = error.is_some();
     if let Some(e) = error {
-        crate::crash_log(&format!("notes.json не прочитан, задачи сохранены в notes.json.bad: {e}"));
+        crate::crash_log(&format!("notes.json не прочитан: {e}"));
     }
-    notes
+    (notes, blocked)
 }
 
-/// `load` для заданных файлов. Второе значение — почему свой файл не прочитан (он тогда сохранён как `.json.bad`:
-/// следующее сохранение заменит файл, а задачи останутся в копии).
-fn load_from(path: &Path, electron: &Path) -> (NotesData, Option<String>) {
+/// Пустой список после ошибки нельзя записывать поверх оригинала.
+pub(crate) fn load_from(path: &Path, electron: &Path) -> (NotesData, Option<String>) {
     match crate::config::read_own(path).and_then(|text| text.map(|t| parse(&t)).transpose()) {
         Ok(Some(notes)) => (notes, None),
         Err(e) => {
-            crate::config::keep_bad(path);
-            (NotesData::new(), Some(e))
+            (NotesData::new(), Some(crate::config::backup_error(path, e)))
         }
         Ok(None) => {
             let notes = std::fs::read_to_string(electron).map(|t| from_json(&t)).unwrap_or_default();
@@ -382,13 +384,14 @@ mod tests {
     fn notes_file_sits_next_to_settings() {
         assert_eq!(path(), crate::config::data_dir().join("notes.json"));
         assert!(electron_path().ends_with(Path::new("World Clock Widget").join("notes.json")));
-        let mut notes = load();
+        let (mut notes, blocked) = load();
+        assert!(!blocked);
         add(&mut notes, d(2026, 12, 3), Note { id: "t".into(), text: "Проверка".into(), ..Default::default() });
         save(&notes);
-        assert!(load().contains_key("2026-12-03"));
+        assert!(load().0.contains_key("2026-12-03"));
         // нечитаемый файл: пустой список, копия .bad и запись в crash.log
         std::fs::write(path(), "{ broken").unwrap();
-        assert!(load().is_empty());
+        assert_eq!(load(), (NotesData::new(), true));
         assert!(path().with_extension("json.bad").exists());
         let log = std::fs::read_to_string(crate::config::data_dir().join("crash.log")).unwrap();
         assert!(log.contains("notes.json не прочитан"));

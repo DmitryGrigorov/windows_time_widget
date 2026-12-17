@@ -54,7 +54,7 @@ fn item_row(c: &Ctx, ci: &CalInput, it: &AgendaItem, origin: Pos2, width: f32, t
     // просроченная задача из прошлого дня «прошедшей» не считается: её выделяет красный, приглушать её нельзя
     let past = today && !it.overdue && agenda::is_past(it, ci.now);
     // закончившееся событие — приглушённо; выполненное — зачёркнуто и бледнее
-    let k = if it.done { 0.5 } else if past { 0.5 } else { 1.0 };
+    let k = if it.done || past { 0.5 } else { 1.0 };
     let box_size = f + 4.0;
     let text_x = origin.x + box_size + 8.0;
     // кнопка «фокус на задаче» справа — у невыполненных, когда Pomodoro включён
@@ -414,6 +414,19 @@ pub fn calendar(c: &Ctx, ci: &CalInput) -> Block {
     Block { shapes, size: vec2(width, top + bh), hits }
 }
 
+/// Единая строка для пустого дня под месяцем и в повестке.
+fn empty_day(c: &Ctx, shapes: &mut Vec<Shape>, y: f32, width: f32, show_label: bool) -> f32 {
+    let f = fs(c);
+    let action = c.galley(translate("+ Задача", c.en), f, 600);
+    let x = (width - action.size().x).max(0.0);
+    if show_label {
+        let label = fit(c, &translate("Свободный день", c.en), f, 400, (x - 8.0).max(0.0));
+        c.text(shapes, pos2(0.0, y), &label, c.m.on_surface_variant);
+    }
+    c.text(shapes, pos2(x, y), &action, c.m.primary);
+    action.size().y
+}
+
 /// Короткий список дел выбранного дня под сеткой (до пяти строк).
 pub fn selected_day_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
     let m = c.m;
@@ -438,11 +451,7 @@ pub fn selected_day_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
         y += g.size().y + 4.0;
     }
     if items.is_empty() {
-        if special.is_none() {
-            let g = c.galley(translate("Свободный день", c.en), f, 400);
-            c.text(&mut shapes, pos2(0.0, y), &g, m.on_surface_variant);
-            y += g.size().y;
-        }
+        y += empty_day(c, &mut shapes, y, width, special.is_none());
         // дел нет — клик по списку открывает окно задач на этом дне (и в праздник тоже: иначе добавить дело
         // отсюда было нельзя)
         hits.push((Rect::from_min_size(pos2(0.0, 0.0), vec2(width, y + 6.0)), Action::OpenTasks(ci.selected)));
@@ -487,9 +496,9 @@ pub fn agenda_list(c: &Ctx, ci: &CalInput, width: f32) -> Block {
             list = items;
         }
         if list.is_empty() {
-            let g = c.galley(translate("Свободный день", c.en), f, 400);
-            c.text(&mut shapes, pos2(0.0, y), &g, alpha(m.on_surface_variant, 0.8));
-            y += g.size().y + 2.0;
+            let h = empty_day(c, &mut shapes, y, width, true) + 2.0;
+            hits.push((Rect::from_min_size(pos2(0.0, y), vec2(width, h)), Action::OpenTasks(day)));
+            y += h;
         }
         for it in &list {
             y += item_row(c, ci, it, pos2(0.0, y), width, is_today, &mut shapes, &mut hits) + 2.0;
@@ -828,7 +837,8 @@ mod tests {
         // пустой сегодняшний день
         fx.snap = Default::default();
         let a = agenda_list(&fx.ctx(false), &fx.cal(), 300.0);
-        assert!(has_text(&a.shapes, "Свободный день") && can(&a.hits, &Action::OpenTasks(today())));
+        assert!(has_text(&a.shapes, "Свободный день") && has_text(&a.shapes, "+ Задача"));
+        assert_eq!(a.hits.iter().filter(|(_, a)| *a == Action::OpenTasks(today())).count(), 2);
     }
 
     #[test]

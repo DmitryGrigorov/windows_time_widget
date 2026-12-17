@@ -199,7 +199,7 @@ pub fn items_for_day(snap: &Snapshot, local_enabled: bool, detect_links: bool, d
                 break; // ключи идут по возрастанию дат
             }
             for n in list {
-                if (base == day || n.repeat.is_some()) && occurs_on(n.repeat, base, day) {
+                if occurs_on(n.repeat, base, day) && (n.excluded_dates.is_empty() || !n.excluded_dates.contains(&date_key(day))) {
                     out.push(note_item(day, n, base, detect_links));
                 }
             }
@@ -317,7 +317,7 @@ pub fn next_event(snap: &Snapshot, local_enabled: bool, now: NaiveDateTime) -> O
 /// «10:00» / «10:00 AM».
 pub fn format_hm(t: NaiveDateTime, hour12: bool) -> String {
     if hour12 {
-        let h = if t.hour() % 12 == 0 { 12 } else { t.hour() % 12 };
+        let h = if t.hour().is_multiple_of(12) { 12 } else { t.hour() % 12 };
         format!("{h}:{:02} {}", t.minute(), if t.hour() < 12 { "AM" } else { "PM" })
     } else {
         format!("{:02}:{:02}", t.hour(), t.minute())

@@ -249,8 +249,10 @@ pub fn calendar_icon(day: u32, light: bool) -> Option<tray_icon::Icon> {
 
 fn calendar_icon_sized(size: u32, day: u32, light: bool, save_to: Option<std::ffi::OsString>) -> Option<tray_icon::Icon> {
     let rgba = calendar_icon_rgba(size, day, light);
-    if let Some(img) = save_to.and_then(|p| image::RgbaImage::from_raw(size, size, rgba.clone()).map(|img| (img, p))) {
-        let _ = img.0.save(img.1);
+    if let Some(path) = save_to {
+        if let Some(img) = image::RgbaImage::from_raw(size, size, rgba.clone()) {
+            let _ = img.save(path);
+        }
     }
     tray_icon::Icon::from_rgba(rgba, size, size).ok()
 }
@@ -603,7 +605,7 @@ pub fn work_area(hwnd: isize) -> Option<[f32; 4]> {
         let mon = MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST);
         let mut info: MONITORINFO = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        (GetMonitorInfoW(mon, &mut info) != 0).then(|| [info.rcWork.left as f32, info.rcWork.top as f32, info.rcWork.right as f32, info.rcWork.bottom as f32])
+        (GetMonitorInfoW(mon, &mut info) != 0).then_some([info.rcWork.left as f32, info.rcWork.top as f32, info.rcWork.right as f32, info.rcWork.bottom as f32])
     }
 }
 
