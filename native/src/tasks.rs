@@ -34,6 +34,14 @@ pub struct Note {
     /// Для серии с заданным поясом правила повторения и даты doneOn считаются в этом поясе.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repeat_zone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub participants: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meeting_url: Option<String>,
     pub id: String,
     pub text: String,
     pub done: bool,

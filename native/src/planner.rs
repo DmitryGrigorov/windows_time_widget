@@ -388,6 +388,9 @@ pub fn ical(it: &AgendaItem, now: chrono::DateTime<Utc>) -> Option<String> {
         format!("DTSTAMP:{}", now.format("%Y%m%dT%H%M%SZ")),
         format!("SUMMARY:{}", escape(&it.title)),
     ];
+    if !it.location.is_empty() {
+        lines.push(format!("LOCATION:{}", escape(&it.location)));
+    }
     if !it.description.is_empty() {
         lines.push(format!("DESCRIPTION:{}", escape(&it.description)));
     }

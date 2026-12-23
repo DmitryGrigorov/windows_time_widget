@@ -7,6 +7,8 @@ use crate::fonts;
 use crate::i18n::{t, tv};
 use crate::platform;
 mod planner_ui;
+mod editor;
+mod timeline;
 use planner_ui::{Span, Tab};
 use crate::planner;
 use crate::tasks::{self, Note, Repeat};
@@ -21,8 +23,10 @@ pub struct TasksUi {
     compare: Option<i32>,
     /// Строка быстрого ввода
     input: String,
-    /// Задача, которая сейчас правится: (дата хранения, id) и черновик
-    editing: Option<(NaiveDate, String, Draft)>,
+    editing: Option<editor::Draft>,
+    timeline: timeline::State,
+    /// Связь с задачей, выбранной для фокуса в планировщике, даже у одноимённых задач.
+    focus_id: Option<String>,
     focus_input: bool,
     /// Новый пункт чек-листа
     check_input: String,
@@ -35,23 +39,13 @@ pub struct TasksUi {
 #[derive(Clone, Debug, PartialEq)]
 enum Undo {
     Added(NaiveDate, Note),
+    Moved { old: NaiveDate, before: Box<Note>, new: NaiveDate, after: Box<Note> },
     Canceled(NaiveDate, Note),
     /// Задача и дата, под которой она хранилась
     Task(NaiveDate, crate::tasks::Note),
     Occurrence(NaiveDate, String, String),
     /// Пункты чек-листа с их местами в списке (по возрастанию)
     Checks(Vec<(usize, crate::config::ChecklistItem)>),
-}
-
-#[derive(Clone, Default)]
-struct Draft {
-    text: String,
-    time: String,
-    end_time: String,
-    description: String,
-    priority: u8,
-    tags: String,
-    repeat: Option<Repeat>,
 }
 
 impl TasksUi {
@@ -84,6 +78,13 @@ fn end_after(start: Option<&str>, end: Option<String>) -> Option<String> {
 /// Вернуть удалённое на место.
 fn restore(app: &mut App, undo: Undo) {
     match undo {
+        Undo::Moved { old, before, new, after } => {
+            if let Some(n) = tasks::find_mut(&mut app.notes, new, &after.id) {
+                *n = *before;
+                tasks::move_to(&mut app.notes, new, &after.id, old);
+                app.notes_changed();
+            }
+        }
         Undo::Added(base, note) => {
             tasks::remove(&mut app.notes, base, &note.id);
             app.notes_changed();
@@ -110,13 +111,19 @@ fn restore(app: &mut App, undo: Undo) {
 /// Полоса «Задача удалена · Отменить».
 fn undo_bar(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     let Some(undo) = st.undo.clone() else { return };
-    if let Undo::Added(base, note) = &undo {
+    let check = match &undo {
+        Undo::Added(base, note) => Some((base, note)),
+        Undo::Moved { new, after, .. } => Some((new, after.as_ref())),
+        _ => None,
+    };
+    if let Some((base, note)) = check {
         if tasks::find_mut(&mut app.notes, *base, &note.id).as_deref() != Some(note) {
             st.undo = None;
             return;
         }
     }
     let text = match &undo {
+        Undo::Moved { after, .. } => format!("{} · {}", t("Время изменено"), after.text),
         Undo::Added(_, note) | Undo::Canceled(_, note) => {
             let action = if matches!(undo, Undo::Added(..)) { t("Добавлено") } else { t("Отменено") };
             format!("{action}  ·  {}", note.text)
@@ -227,7 +234,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
                         grid(ui, app, &m, &mut st.plan.span);
                         ui.add_space(14.0);
                         if app.cfg.pomodoro.enabled {
-                            pomo_mini(ui, app, &m);
+                            pomo_mini(ui, app, st, &m);
                             ui.add_space(14.0);
                         }
                         if app.config_blocked {
@@ -389,13 +396,22 @@ fn grid(ui: &mut Ui, app: &mut App, m: &M3, span: &mut Span) {
 }
 
 /// Мини-таймер Pomodoro: кольцо со временем, фаза и задача, старт / пауза, пропустить, сброс.
-fn pomo_mini(ui: &mut Ui, app: &mut App, m: &M3) {
+fn pomo_mini(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     use crate::pomodoro::{format_clock, profile, Cmd, Phase};
     let en = app.cfg.language == "en";
     let now = chrono::Utc::now().timestamp_millis();
     let s = app.pomo().clone();
     let prof = profile(&app.cfg.pomodoro.profile_id);
     let idle = s.phase == Phase::Idle;
+    let linked = st.focus_id.as_ref().and_then(|id| {
+        app.notes.iter().find_map(|(key,list)| {
+            let note = list.iter().find(|n| &n.id == id && n.text == s.task)?;
+            let base = tasks::parse_key(key)?;
+            let mut item = agenda::note_item(base, note, base, false);
+            planner::project(&mut item, app.cfg.calendar.work.zone());
+            Some(item)
+        })
+    });
     let color = if s.phase.is_break() { m.tertiary } else { m.primary };
     let mut cmd = None;
     Frame::new().fill(m.surface_container_high).corner_radius(12).inner_margin(Margin::same(10)).show(ui, |ui| {
@@ -429,6 +445,14 @@ fn pomo_mini(ui: &mut Ui, app: &mut App, m: &M3) {
                             cmd = Some(Cmd::Reset);
                         }
                     });
+                    if let Some(item) = &linked {
+                        if icon_button(ui, '\u{E70F}', "Изменить задачу в фокусе") {
+                            if item.repeat.is_none() {
+                                select_day(app, item.start.map_or(item.date, |s| s.date()));
+                            }
+                            editor::open(app, st, item);
+                        }
+                    }
                 });
             });
         });
@@ -508,40 +532,73 @@ fn day(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     ui.label(RichText::new(cal::relative_days(selected, today, en).to_uppercase()).size(12.0).family(fonts::ui_bold()).color(m.primary));
     let snapshot = app.snapshot();
     let items = planner::day_items(&snapshot, selected, zone);
-    let editing_here = st.editing.as_ref().is_some_and(|(base, id, _)| {
-        let matches = |it: &AgendaItem| it.base_date == Some(*base) && it.note_id.as_ref() == Some(id);
-        items.iter().any(matches) || (selected == today && planner::overdue(&snapshot, today, zone).iter().any(matches))
-    });
+    let editing_here = st.editing.as_ref().is_some_and(|d| d.page == selected);
     if st.deleting.as_ref().is_some_and(|(id, day)| !items.iter().any(|it| it.note_id.as_ref() == Some(id) && it.date == *day)) {
         st.deleting = None;
     }
-    let wide = ui.available_width() >= 780.0 && !editing_here;
+    let wide = ui.available_width() >= 780.0;
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(cal::long_date(selected, en)).size(20.0));
-        ui.label(RichText::new(planner_ui::free_text(&app.cfg.calendar.work, selected, &items)).color(m.on_surface_variant));
-        if !wide && !editing_here {
-            ui.toggle_value(&mut st.plan.compact_plan, t("Расписание"));
+        if !editing_here {
+            ui.label(RichText::new(planner_ui::free_text(&app.cfg.calendar.work, selected, &items)).color(m.on_surface_variant));
+            if ui.button(t("Создать…")).clicked() {
+                editor::begin(app, st, None);
+            }
+        }
+        if !wide {
+            if editing_here {
+                if ui.button(if st.timeline.show_form { t("Расписание") } else { t("Редактор") }).clicked() {
+                    st.timeline.show_form = !st.timeline.show_form;
+                }
+            } else {
+                ui.toggle_value(&mut st.plan.compact_plan, t("Расписание"));
+            }
         }
     });
     ui.add_space(8.0);
-    quick_add(ui, app, st, m);
+    if editing_here {
+        editor::header(ui, app, st, m);
+    } else {
+        quick_add(ui, app, st, m);
+    }
+    if app.selected != selected { return; }
+    let show_line = wide || if editing_here { !st.timeline.show_form } else { st.plan.compact_plan };
+    if show_line {
+        let draft = st.editing.as_ref().filter(|d|d.page==selected);
+        let hint = match draft {
+            Some(d) if d.series() => t("Время серии меняется в редакторе"),
+            Some(d) if d.zone != zone => t("Пояс редактора отличается от рабочего. Измените время в форме."),
+            Some(d) if d.anchor.is_some() => t("Щёлкните по времени окончания или потяните край выделения"),
+            Some(d) if d.span().is_some_and(|(a,b)|items.iter().any(|it| !d.matches(it) && planner::interval(it,selected).is_some_and(|(c,e)| a<e && b>c))) =>
+                t("В этом интервале уже есть другое дело"),
+            Some(d) if d.span().is_some() => t("Потяните блок для переноса или его край для изменения времени"),
+            _ => t("Выделите время мышью или щёлкните по началу и концу"),
+        };
+        ui.label(RichText::new(hint).size(12.0).color(m.on_surface_variant));
+    }
     if wide {
         let width = ui.available_width();
         let height = ui.available_height();
         let left = (width * 0.52).min(width - 397.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(vec2(left, height), Layout::top_down(Align::Min), |ui| {
-                planner_ui::timeline(ui, app, st, m, &items);
+                timeline::show(ui, app, st, m, &items);
             });
             ui.add_space(6.0);
             ui.vertical(|ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new(t("Дела дня")).family(fonts::ui_bold()).size(15.0));
-                day_list(ui, app, st, m, now, items);
+                if let Some(d) = st.editing.as_mut().filter(|d| d.page == selected) {
+                    editor::form(ui, d, m);
+                } else {
+                    ui.label(RichText::new(t("Дела дня")).family(fonts::ui_bold()).size(15.0));
+                    day_list(ui, app, st, m, now, items);
+                }
             });
         });
-    } else if st.plan.compact_plan && !editing_here {
-        planner_ui::timeline(ui, app, st, m, &items);
+    } else if show_line {
+        timeline::show(ui, app, st, m, &items);
+    } else if let Some(d) = st.editing.as_mut().filter(|d| d.page == selected) {
+        editor::form(ui, d, m);
     } else {
         day_list(ui, app, st, m, now, items);
     }
@@ -703,7 +760,7 @@ fn day_list(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, now: chrono::N
 #[allow(clippy::too_many_arguments)]
 fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, past: bool, focus: bool, en: bool) {
     let key = it.note_id.clone().zip(it.base_date);
-    let editing = st.editing.as_ref().is_some_and(|(b, id, _)| Some((id.clone(), *b)) == key);
+
     Frame::new().fill(m.surface_container_low).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         let dim = if it.done || past { 0.5 } else { 1.0 };
@@ -742,7 +799,9 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                     sub.push_str(&format!("  ⟳ {}", repeat_label(it.repeat)));
                 }
                 ui.label(RichText::new(sub).size(12.0).color(alpha(m.on_surface_variant, dim)));
-                if !it.description.is_empty() && !editing {
+                if it.meeting { ui.label(RichText::new(t("Встреча")).size(12.0).color(m.primary)); }
+                if !it.location.is_empty() { ui.label(RichText::new(&it.location).size(12.0)); }
+                if !it.description.is_empty() {
                     ui.label(RichText::new(&it.description).size(12.0).color(alpha(m.on_surface_variant, dim)));
                 }
             });
@@ -790,7 +849,7 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                         }
                     }
                     if icon(ui, '\u{E70F}', "Изменить") {
-                        st.editing = if editing { None } else { tasks::find_mut(&mut app.notes, *base, id).map(|n| (*base, id.clone(), Draft { text: n.text.clone(), time: n.time.clone().unwrap_or_default(), end_time: n.end_time.clone().unwrap_or_default(), description: n.description.clone().unwrap_or_default(), priority: n.priority.unwrap_or(0), tags: n.tags.clone().unwrap_or_default().join(" "), repeat: n.repeat })) };
+                        editor::open(app, st, it);
                     }
                     if it.overdue && ui.add(Button::new(t("На сегодня"))).clicked() {
                         let zone = app.cfg.calendar.work.zone();
@@ -800,9 +859,12 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                             st.plan.message = planner_ui::bad_time();
                         }
                     }
-                    if focus && !it.done && focus_button(ui, app, m, &it.title) && it.repeat.is_none() {
-                        planner::change_lane(&mut app.notes, *base, id, it.date, planner::Lane::Active);
-                        app.notes_changed();
+                    if focus && !it.done && focus_button(ui, app, m, &it.title) {
+                        st.focus_id = Some(id.clone());
+                        if it.repeat.is_none() {
+                            planner::change_lane(&mut app.notes, *base, id, it.date, planner::Lane::Active);
+                            app.notes_changed();
+                        }
                     }
                 }
             });
@@ -832,11 +894,7 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                         st.deleting = None;
                     }
                 });
-                return;
             }
-        }
-        if editing {
-            editor(ui, app, st, m);
         }
     });
     ui.add_space(6.0);
@@ -847,84 +905,6 @@ fn delete_task(app: &mut App, st: &mut TasksUi, base: NaiveDate, id: &str) {
     st.undo = tasks::find_mut(&mut app.notes, base, id).map(|n| Undo::Task(base, n.clone()));
     tasks::remove(&mut app.notes, base, id);
     app.notes_changed();
-}
-
-/// Правка задачи: название, время, приоритет, теги, повтор, описание.
-fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
-    let Some((base, id, d)) = st.editing.as_mut() else { return };
-    ui.add_space(6.0);
-    ui.add(TextEdit::singleline(&mut d.text).hint_text(t("Название")).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
-    ui.horizontal_wrapped(|ui| {
-        ui.label(if app.cfg.calendar.work.zone()==planner::system(){t("Время")}else{t("Время Windows")});
-        ui.add(TextEdit::singleline(&mut d.time).hint_text("15:00").desired_width(70.0));
-        ui.label("–");
-        ui.add(TextEdit::singleline(&mut d.end_time).hint_text("16:00").desired_width(70.0));
-        ui.add_space(10.0);
-        ui.label(t("Приоритет"));
-        for (v, label) in [(0u8, "—"), (1, "!"), (2, "!!"), (3, "!!!")] {
-            let sel = d.priority == v;
-            if ui.add(Button::new(label).fill(if sel { m.secondary_container } else { Color32::TRANSPARENT }).stroke(Stroke::new(1.0, m.outline))).clicked() {
-                d.priority = v;
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label(t("Повтор"));
-        egui::ComboBox::from_id_salt("repeat").width(190.0).selected_text(repeat_label(d.repeat)).show_ui(ui, |ui| {
-            for (r, _) in REPEATS {
-                ui.selectable_value(&mut d.repeat, r, repeat_label(r));
-            }
-        });
-        ui.add_space(10.0);
-        ui.add(TextEdit::singleline(&mut d.tags).hint_text(t("Теги через пробел")).desired_width(f32::INFINITY));
-    });
-    ui.add(TextEdit::multiline(&mut d.description).hint_text(t("Описание, ссылка на встречу")).desired_width(f32::INFINITY).desired_rows(2));
-    // окончание раньше начала — подсказка, и сохранить нельзя, пока не исправят (раньше такое время сохранялось)
-    let (start, end) = (clean_time(&d.time), clean_time(&d.end_time));
-    // без начала задача — на весь день, окончание тогда просто не сохраняется
-    let invalid_time = (!d.time.trim().is_empty() && start.is_none())
-        || (!d.end_time.trim().is_empty() && end.is_none());
-    let bad_end = matches!((&start, &end), (Some(a), Some(b)) if b <= a);
-    if invalid_time {
-        ui.label(RichText::new(t("Введите время от 00:00 до 23:59")).size(12.0).color(m.error));
-    } else if bad_end {
-        ui.label(RichText::new(t("Окончание должно быть позже начала")).size(12.0).color(m.error));
-    }
-    let mut close = false;
-    ui.horizontal(|ui| {
-        // без названия сохранять нечего — кнопка недоступна (раньше нажатие молча ничего не делало)
-        if ui.add_enabled(!d.text.trim().is_empty() && !bad_end && !invalid_time, Button::new(RichText::new(t("Сохранить")).color(m.on_primary)).fill(m.primary)).clicked() {
-            // задача могла исчезнуть, пока открыт редактор, — тогда сохранять нечего
-            if let Some(n) = tasks::find_mut(&mut app.notes, *base, id) {
-                n.text = d.text.trim().to_string();
-                if n.time != start || n.end_time != end {
-                    n.duration_minutes = None;
-                }
-                n.time = start;
-                n.end_time = end_after(n.time.as_deref(), end);
-                n.description = (!d.description.trim().is_empty()).then(|| d.description.trim().to_string());
-                n.priority = (d.priority > 0).then_some(d.priority);
-                let tags: Vec<String> = d.tags.split_whitespace().map(|x| x.trim_start_matches('#').to_string()).filter(|x| !x.is_empty()).collect();
-                n.tags = (!tags.is_empty()).then_some(tags);
-                n.repeat = d.repeat;
-                if n.repeat.is_none() || n.time.is_none() {
-                    n.repeat_zone = None;
-                }
-                if n.repeat.is_none() {
-                    n.done_on = None;
-                    n.excluded_dates.clear();
-                }
-                app.notes_changed();
-            }
-            close = true;
-        }
-        if ui.button(t("Отмена")).clicked() {
-            close = true;
-        }
-    });
-    if close {
-        st.editing = None;
-    }
 }
 
 #[cfg(test)]
@@ -1167,6 +1147,33 @@ mod ui_tests {
     }
 
     #[test]
+    fn focus_editor_renames_only_the_selected_task_without_restarting() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t, note("Отчёт"));
+        tasks::add(&mut data, t + Duration::days(1), note("Отчёт"));
+        let (app, _k) = pomo_app("focus-editor", data);
+        let mut h = harness(app);
+        h.get_by_label("Фокус").click();
+        h.run();
+        let started = h.state().pomo().started_at;
+        h.get_by_label("Изменить задачу в фокусе").click();
+        h.run();
+        h.get(by().role(Role::TextInput).value("Отчёт")).focus();
+        h.run();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        h.get(by().role(Role::TextInput).value("Отчёт")).type_text("Итоги года");
+        h.run();
+        h.get_by_label("Сохранить").click();
+        h.run();
+        assert_eq!(notes(&h, t)[0].text, "Итоги года");
+        assert_eq!(notes(&h, t + Duration::days(1))[0].text, "Отчёт");
+        assert!(h.state().pomo().is_task("Итоги года") && h.state().pomo().running);
+        assert_eq!(h.state().pomo().started_at, started);
+    }
+
+    #[test]
     fn pomodoro_mini_card_controls_the_timer() {
         let (app, _k) = pomo_app("tasks-mini", Default::default());
         let mut h = harness(app);
@@ -1208,6 +1215,154 @@ mod ui_tests {
         h.state_mut().cfg.pomodoro.enabled = false;
         h.run();
         assert!(h.query_by_label("Старт").is_none());
+    }
+
+    fn gesture(h: &mut Harness<'static, App>, from: egui::Pos2, to: egui::Pos2) {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+        };
+        h.event(egui::Event::PointerMoved(from));
+        h.run();
+        h.event(button(from, true));
+        h.run();
+        if from != to {
+            for step in 1..=4 {
+                h.event(egui::Event::PointerMoved(from + (to - from) * (step as f32 / 4.0)));
+                h.run();
+            }
+        }
+        h.event(button(to, false));
+        h.run();
+        h.run();
+    }
+
+    fn line_at(h: &Harness<'static, App>, minute: i32) -> egui::Pos2 {
+        let rect = h.get_by_label("Шкала дня").rect();
+        pos2(rect.center().x, rect.top() + rect.height() * minute as f32 / 1440.0)
+    }
+
+    #[test]
+    fn timeline_selects_0930_to_noon_by_drag_or_two_clicks() {
+        for drag in [true, false] {
+            let (mut app, _k) = testkit::app(if drag { "timeline-drag" } else { "timeline-click" });
+            let day = today() + Duration::days(1);
+            app.open_tasks(day);
+            let mut h = testkit::harness(app, [1280.0, 900.0], |ui, app| show(ui.ctx(), app, &mut true));
+            let start = line_at(&h, 570);
+            if drag {
+                let end = line_at(&h, 720);
+                gesture(&mut h, start, end);
+            } else {
+                gesture(&mut h, start, start);
+                let end = line_at(&h, 720);
+                gesture(&mut h, end, end);
+            }
+            assert!(notes(&h, day).is_empty());
+            h.get(by().role(Role::TextInput).value("09:30"));
+            h.get(by().role(Role::TextInput).value("12:00"));
+            type_into(&mut h, "Название", "Обзор");
+            if drag {
+                h.get_by_label("Встреча").click();
+                h.run();
+                type_into(&mut h, "Имена или адреса участников", "Мария");
+                type_into(&mut h, "Место или переговорная", "Зал 2");
+                type_into(&mut h, "Ссылка на встречу", "https://meet.google.com/abc-defg-hij");
+            }
+            h.get_by_label("Сохранить").click();
+            h.run();
+            let n = &notes(&h, day)[0];
+            assert_eq!(n.meeting, Some(drag));
+            assert_eq!(n.duration_minutes, Some(150));
+            let item = agenda::note_item(day, n, day, true);
+            assert_eq!(item.join.is_some(), drag);
+            if drag {
+                let export = planner::ical(&item, chrono::Utc::now()).unwrap();
+                assert!(export.contains("LOCATION:Зал 2") && export.contains("Мария"));
+            }
+            let block = h.get_by_label("Обзор  09:30 – 12:00").rect();
+            gesture(&mut h, block.center(), block.center() + vec2(0.0, 72.0));
+            assert_eq!(notes(&h, day)[0].time.as_deref(), Some("10:30"));
+            let block = h.get_by_label("Обзор  10:30 – 13:00").rect();
+            let bottom = block.center_bottom() - vec2(0.0, 2.0);
+            gesture(&mut h, bottom, bottom - vec2(0.0, 18.0));
+            assert_eq!(notes(&h, day)[0].end_time.as_deref(), Some("12:45"));
+            h.get_by_label("Отменить").click();
+            h.run();
+            assert_eq!(notes(&h, day)[0].end_time.as_deref(), Some("13:00"));
+        }
+    }
+
+    #[test]
+    fn compact_timeline_scrolls_and_selects_end_before_switching_to_form() {
+        let (mut app, _k) = testkit::app("planner-compact-range");
+        app.open_tasks(today());
+        let mut h = testkit::harness(app, [800.0, 720.0], |ui, app| show(ui.ctx(), app, &mut true));
+        h.get_by_label("Расписание").click();
+        h.run();
+        let initial = line_at(&h, 600);
+        h.event(egui::Event::PointerMoved(initial));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0,72.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Default::default(),
+        });
+        h.run();
+        assert!(line_at(&h, 600).y > initial.y);
+        let point = line_at(&h, 570);
+        gesture(&mut h, point, point);
+        let point = line_at(&h, 720);
+        gesture(&mut h, point, point);
+        h.get(by().role(Role::TextInput).value("09:30"));
+        h.get(by().role(Role::TextInput).value("12:00"));
+        h.get_by_label("Отмена").click();
+        h.run();
+        assert!(h.state().notes.is_empty());
+    }
+
+    #[test]
+    fn timeline_changes_start_and_round_trips_the_work_zone() {
+        let (mut app, _k) = testkit::app("planner-top-edge");
+        let d = today() + Duration::days(1);
+        app.cfg.calendar.work.zone = "Asia/Tokyo".into();
+        app.open_tasks(d);
+        let mut h = testkit::harness(app, [1280.0, 920.0], |ui, app| show(ui.ctx(), app, &mut true));
+        let a = line_at(&h, 720);
+        let b = line_at(&h, 570);
+        gesture(&mut h, a, b);
+        type_into(&mut h, "Название", "Отчёт");
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let block = h.get_by_label("Отчёт  09:30 – 12:00").rect();
+        let top = block.center_top() + vec2(0.0,2.0);
+        gesture(&mut h, top, top + vec2(0.0,18.0));
+        let items = planner::day_items(&h.state().snapshot(), d, chrono_tz::Asia::Tokyo);
+        assert_eq!(planner::interval(&items[0],d),Some((585,720)));
+        h.get_by_label("Отчёт  09:45 – 12:00").click();
+        h.run();
+        h.get(by().role(Role::TextInput).value("09:45"));
+        h.get_by_label("Отмена").click();
+        h.run();
+        h.get_by_label("Доска").click();
+        h.run();
+        h.get_by_label("Отчёт").click();
+        h.run();
+        h.get_by_label("Редактирование");
+    }
+
+    #[test]
+    fn checklist_keeps_times_as_plain_text_without_scheduling() {
+        let (app, _k) = testkit::app("checklist-independent");
+        let mut h = harness(app);
+        let text = "Завтра 09:30-12:00 Созвон !high";
+        type_into(&mut h, "Новый пункт — Enter", text);
+        press(&mut h, egui::Key::Enter);
+        assert!(h.state().notes.is_empty());
+        assert_eq!(h.state().cfg.checklist.items[0].text, text);
+        h.get_by_label("Доска").click();
+        h.run();
+        assert!(h.query_by_label_contains("Созвон !high").is_none());
     }
 
     #[test]
@@ -1453,10 +1608,10 @@ mod ui_tests {
         h.get_by_label("Отмена").click();
         h.run();
         assert!(h.query_by_label("Отмена").is_none());
-        // повторное «Изменить» закрывает редактор
+        // В отдельной форме закрытие доступно независимо от прокрутки полей.
         h.get_by_label("Изменить").click();
         h.run();
-        h.get_by_label("Изменить").click();
+        h.get_by_label("Закрыть редактор").click();
         h.run();
         assert!(h.query_by_label("Сохранить").is_none());
         h.get_by_label("Удалить").click();

@@ -1648,6 +1648,12 @@ impl App {
         &self.pomo
     }
 
+    pub(crate) fn rename_focus(&mut self, before: &str, after: &str) {
+        if self.pomo.task == before {
+            self.pomo.task = after.to_string();
+        }
+    }
+
     fn pomo_rules(&self) -> crate::pomodoro::Rules {
         let p = &self.cfg.pomodoro;
         crate::pomodoro::Rules { profile: crate::pomodoro::profile(&p.profile_id), auto_start_breaks: p.auto_start_breaks, auto_start_work: p.auto_start_work }

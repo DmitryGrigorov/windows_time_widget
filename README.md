@@ -150,7 +150,10 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 ### Tasks
 
 - **Calendar & tasks** shows a timeline beside the daily list. In a narrow window, use **Schedule** to switch views.
-  Click a free interval to prefill the start time. Change the workday and lunch break in **Time zones**.
+  Scroll through all 24 hours. Drag across the timeline or click the start and end times to open the editor.
+  For example, click 09:30 and then 12:00, choose **Meeting**, enter a title and select **Save**.
+  Drag a saved one-off task to move it, or drag its top or bottom edge to adjust the time in 15-minute steps.
+  Use **Undo** to reverse the change. Change the workday and lunch break in **Time zones**.
   The defaults are 10:00–20:00 with lunch from 13:00 to 14:00. Overlapping meetings count once.
 - **Board** shows all one-off tasks and the selected day's recurring tasks. Enter an undated, untimed task here to
   put it in **Backlog**. Use the arrows to schedule it in the first available slot on the selected day, start work
@@ -159,7 +162,7 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 - **Time zones** compares cities for the selected date. Search for a city to set the work zone.
   Try `Call with @Pete tomorrow 15:00 45 min in Berlin !high — agenda` or
   `Созвон с @Петей завтра 15:00 45 мин по Берлину !high — повестка`.
-  The planner converts the start time to your work zone. The widget, task editor and reminders use Windows local time.
+  The timeline and one-off editor use your work zone. The widget, series editor and reminders use Windows local time.
 
 - **Natural-language quick add** — type the date, time, priority and tags right in the title; a live preview shows what was
   recognized: `tomorrow 3pm Call !! #work`, `Stand-up 10:00-10:15 every weekday`, `dec 5 Anna's birthday`,
@@ -168,7 +171,11 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 - **Save a task** with Enter or the **+** button. In the calendar, a task without a date goes on the selected day.
   Relative dates like “tomorrow” always count from today, even when you browse another month.
   Hiding local tasks on the widget turns off their reminders. You can still edit them in the calendar window.
-- **Edit a task** with the pencil button. Set the time, priority, repeat schedule, tags, description or meeting link.
+- **Edit a task** by clicking its timeline block, board title or pencil button. The editor includes status, priority,
+  repeat schedule, tags and notes. Meetings also have participants, a room, a link and an agenda. Saving a meeting
+  does not send invitations. Save with **Ctrl+Enter** or cancel to discard changes.
+  After starting focus from the planner, click the pencil on the Pomodoro card to edit that task without restarting the timer.
+- **Checklist** is a separate list. Type a line and press Enter. Dates and times in the text stay plain text.
 - **Repeating tasks** can be checked off per day. When deleting, choose one occurrence or the whole series.
 - **Overdue tasks** from the past 30 days appear at the top of today's list. Select **To today** to move one.
 - **External calendars** — "Connect a calendar" has a button per service with step-by-step instructions and a link to the

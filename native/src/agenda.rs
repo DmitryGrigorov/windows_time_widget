@@ -43,6 +43,7 @@ pub struct AgendaItem {
     pub done: bool,
     pub description: String,
     pub location: String,
+    pub meeting: bool,
     pub source_id: String,
     /// Ссылка на видеовстречу и название сервиса, если нашлись
     pub join: Option<(String, &'static str)>,
@@ -151,7 +152,14 @@ pub(crate) fn note_item(day: NaiveDate, n: &Note, base: NaiveDate, detect_links:
         let end = time_on_day(day, n.end_time.as_deref()).or_else(|| start.map(|s| s + Duration::minutes(i64::from(n.duration_minutes.unwrap_or(30)))));
         (start, end)
     };
-    let description = n.description.clone().unwrap_or_default();
+    let meeting = n.meeting.unwrap_or_else(|| crate::planner::is_meeting(&n.text));
+    let mut description = n.description.clone().unwrap_or_default();
+    if meeting {
+        for line in [n.participants.as_deref(), n.meeting_url.as_deref()].into_iter().flatten() {
+            if !description.is_empty() { description.push('\n'); }
+            description.push_str(line);
+        }
+    }
     AgendaItem {
         id: format!("local:{}:{}", date_key(day), n.id),
         local: true,
@@ -165,7 +173,8 @@ pub(crate) fn note_item(day: NaiveDate, n: &Note, base: NaiveDate, detect_links:
         done: note_done_on(n, day),
         join: if detect_links { find_meeting_link(&[&description, &n.text]) } else { None },
         description,
-        location: String::new(),
+        location: n.location.clone().filter(|_| meeting).unwrap_or_default(),
+        meeting,
         source_id: String::new(),
         priority: n.priority.unwrap_or(0),
         tags: n.tags.clone().unwrap_or_default(),
@@ -189,6 +198,7 @@ fn ext_item(e: &ExtEvent, day: NaiveDate, detect_links: bool) -> AgendaItem {
         join: if detect_links { find_meeting_link(&[&e.url, &e.location, &e.description]) } else { None },
         description: e.description.clone(),
         location: e.location.clone(),
+        meeting: true,
         source_id: e.source_id.clone(),
         priority: 0,
         tags: vec![],

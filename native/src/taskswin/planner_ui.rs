@@ -34,7 +34,7 @@ pub(super) struct State {
     pub compact_plan: bool,
 }
 
-fn lane_name(l: Lane) -> String {
+pub(super) fn lane_name(l: Lane) -> String {
     match l {
         Lane::Backlog => t("Бэклог"),
         Lane::Scheduled => t("В календаре"),
@@ -279,148 +279,6 @@ pub(super) fn duration(minutes: i32) -> String {
 pub(super) fn free_text(w: &Workday, day: NaiveDate, items: &[AgendaItem]) -> String {
     let free = w.slots(day, items).iter().map(|(a, b)| b - a).sum();
     format!("{} {}", t("Свободно"), duration(free))
-}
-
-pub(super) fn timeline(ui: &mut Ui, app: &App, st: &mut TasksUi, m: &M3, items: &[AgendaItem]) {
-    use egui::{Rect, StrokeKind};
-    let w = &app.cfg.calendar.work;
-    let day = app.selected;
-    let mut events: Vec<_> = items
-        .iter()
-        .filter_map(|it| planner::interval(it, day).map(|(a, b)| (a, b, it)))
-        .collect();
-    events.sort_by_key(|e| e.0);
-    let from = events.first().map_or(w.start, |x| w.start.min(x.0)) / 60 * 60;
-    let to = (events.iter().map(|e| e.1).max().unwrap_or(w.end).max(w.end) + 59) / 60 * 60;
-    let now = Utc::now().with_timezone(&w.zone()).naive_local();
-    let width = ui.available_width();
-    let hour = ((ui.available_height() - 32.0) * 60.0 / (to - from) as f32).clamp(46.0, 86.0);
-    ScrollArea::vertical()
-        .id_salt(("schedule", day))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let (area, response) = ui.allocate_exact_size(
-                vec2(width - 12.0, (to - from) as f32 * hour / 60.0 + 32.0),
-                Sense::click(),
-            );
-            let y = |v: i32| area.top() + 14.0 + (v - from) as f32 * hour / 60.0;
-            let x = area.left() + 49.0;
-            let r = area.right() - 3.0;
-            let p = ui.painter();
-            p.rect_filled(area, 12, m.surface_container_low);
-            let range = |a, b| Rect::from_min_max(pos2(x, y(a)), pos2(r, y(b)));
-            p.rect_filled(range(w.start, w.end), 4, alpha(m.primary, 0.045));
-            for v in (from..=to).step_by(30) {
-                let full = v % 60 == 0;
-                p.hline(
-                    x..=r,
-                    y(v),
-                    Stroke::new(1.0, alpha(m.outline_variant, if full { 0.65 } else { 0.23 })),
-                );
-                if full {
-                    p.text(
-                        pos2(x - 8.0, y(v)),
-                        Align2::RIGHT_CENTER,
-                        hm(v),
-                        FontId::proportional(11.5),
-                        m.on_surface_variant,
-                    );
-                }
-            }
-            if w.lunch {
-                let rect = range(w.lunch_start, w.lunch_end);
-                p.rect_filled(rect, 4, alpha(m.on_surface, 0.05));
-                p.text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    t("Обед"),
-                    FontId::proportional(12.0),
-                    m.on_surface_variant,
-                );
-            }
-            // Группы пересекающихся встреч делят ширину только на время конфликта.
-            let mut i = 0;
-            while i < events.len() {
-                let mut j = i;
-                let mut end = events[i].1;
-                let mut lanes = Vec::<i32>::new();
-                let mut layout = Vec::new();
-                while j < events.len() && events[j].0 < end {
-                    let (a, b, _) = events[j];
-                    let idx = lanes.iter().position(|v| *v <= a).unwrap_or(lanes.len());
-                    if idx == lanes.len() {
-                        lanes.push(b)
-                    } else {
-                        lanes[idx] = b;
-                    }
-                    layout.push(idx);
-                    end = end.max(b);
-                    j += 1;
-                }
-                let col = (r - x) / lanes.len() as f32;
-                for (k, &idx) in layout.iter().enumerate() {
-                    let (a, b, it) = events[i + k];
-                    let rect = Rect::from_min_size(
-                        pos2(x + idx as f32 * col, y(a) + 1.0),
-                        vec2((col - 2.0).max(1.0), (y(b) - y(a) - 2.0).max(4.0)),
-                    );
-                    let color = if it.done {
-                        m.outline
-                    } else if !it.local {
-                        m.tertiary
-                    } else if it.priority == 3 {
-                        m.error
-                    } else {
-                        m.primary
-                    };
-                    p.rect_filled(rect, 6, m.surface_container_high);
-                    p.rect_filled(rect, 6, alpha(color, 0.10));
-                    p.rect_stroke(rect, 6, Stroke::new(1.0, alpha(color, 0.3)), StrokeKind::Inside);
-                    p.vline(rect.left() + 2.0, rect.y_range(), Stroke::new(3.0, color));
-                    let times = format!("{} – {}", hm(a), hm(b));
-                    let clip = p.with_clip_rect(rect.intersect(p.clip_rect()));
-                    clip.text(
-                        rect.left_top() + vec2(9.0, 2.0),
-                        Align2::LEFT_TOP,
-                        &it.title,
-                        FontId::new(13.0, fonts::ui_bold()),
-                        m.on_surface,
-                    );
-                    if rect.height() >= 34.0 {
-                        clip.text(
-                            rect.left_top() + vec2(9.0, 18.0),
-                            Align2::LEFT_TOP,
-                            &times,
-                            FontId::proportional(12.0),
-                            m.on_surface_variant,
-                        );
-                    }
-                    if ui.rect_contains_pointer(rect) {
-                        response.clone().on_hover_text(format!("{}  ·  {times}", it.title));
-                    }
-                }
-                i = j;
-            }
-            if now.date() == day && (from..=to).contains(&planner::minute(now)) {
-                let pos = y(planner::minute(now));
-                p.hline(x..=r, pos, Stroke::new(1.5, m.error));
-                p.circle_filled(pos2(x, pos), 3.0, m.error);
-            }
-            if response.clicked() {
-                if let Some(point) = response.interact_pointer_pos() {
-                    let v = (((point.y - y(from)) * 4.0 / hour).floor() as i32 * 15 + from).clamp(0, 1439);
-                    if !events.iter().any(|e| e.0 <= v && v < e.1) {
-                        let input = st.input.trim();
-                        let title = input
-                            .split_once(' ')
-                            .filter(|(token, _)| clean_time(token).is_some())
-                            .map_or(input, |(_, title)| title);
-                        st.input = format!("{} {}", hm(v), if clean_time(title).is_some() { "" } else { title });
-                        st.focus_input = true;
-                    }
-                }
-            }
-        });
 }
 
 pub(super) fn status(ui: &mut Ui, app: &App, st: &mut TasksUi, m: &M3) {
@@ -691,18 +549,29 @@ fn show_card(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, card: &Card, 
             planner::project(&mut item, zone);
             let date = item.start.map_or(day, |v| v.date());
             let title = RichText::new(&n.text).size(15.0).family(fonts::ui_bold());
-            ui.label(if item.done {
+            let title = if item.done {
                 title.strikethrough().color(m.on_surface_variant)
             } else {
                 title
-            });
+            };
+            if ui
+                .add(egui::Label::new(title).wrap().sense(Sense::click()))
+                .on_hover_text(t("Изменить"))
+                .clicked()
+            {
+                if lane != Lane::Backlog {
+                    select_day(app, date);
+                }
+                st.plan.tab = Tab::Day;
+                editor::open(app, st, &item);
+            }
             ui.horizontal_wrapped(|ui| {
                 let label = match n.priority {
                     Some(3) => t("Высокий"),
                     Some(1) => t("Низкий"),
                     _ => t("Средний"),
                 };
-                let meeting = planner::is_meeting(&n.text);
+                let meeting = item.meeting;
                 ui.label(
                     RichText::new(if meeting {
                         t("Встреча")
@@ -742,9 +611,13 @@ fn show_card(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, card: &Card, 
                     if lane == Lane::Backlog {
                         if ui.button(t("Фокус")).clicked() && move_card(app, st, base, n, day, Lane::Active) {
                             app.act(Action::FocusTask(n.text.clone()));
+                            st.focus_id = Some(n.id.clone());
                         }
-                    } else if focus_button(ui, app, m, &n.text) && n.repeat.is_none() && lane != Lane::Active {
-                        move_card(app, st, base, n, day, Lane::Active);
+                    } else if focus_button(ui, app, m, &n.text) {
+                        st.focus_id = Some(n.id.clone());
+                        if n.repeat.is_none() && lane != Lane::Active {
+                            move_card(app, st, base, n, day, Lane::Active);
+                        }
                     }
                 });
             }
