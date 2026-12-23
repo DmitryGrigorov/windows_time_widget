@@ -1643,6 +1643,11 @@ impl App {
         }
     }
 
+    /// Состояние таймера Pomodoro (для окон задач и настроек).
+    pub fn pomo(&self) -> &crate::pomodoro::State {
+        &self.pomo
+    }
+
     fn pomo_rules(&self) -> crate::pomodoro::Rules {
         let p = &self.cfg.pomodoro;
         crate::pomodoro::Rules { profile: crate::pomodoro::profile(&p.profile_id), auto_start_breaks: p.auto_start_breaks, auto_start_work: p.auto_start_work }
@@ -1719,7 +1724,7 @@ impl App {
     }
 
     /// Действие по клику в виджете.
-    fn act(&mut self, action: Action) {
+    pub(crate) fn act(&mut self, action: Action) {
         match action {
             Action::SelectDay(day) => {
                 self.nav.apply(crate::calnav::Cmd::Select(day), self.today, &mut self.selected, &mut self.month);

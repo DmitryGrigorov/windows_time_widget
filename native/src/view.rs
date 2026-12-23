@@ -500,6 +500,18 @@ fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
 }
 
 /// Карточка Pomodoro: кольцо прогресса с временем, фаза, кнопки «старт / пауза», «пропустить», «сброс».
+/// Дуга прогресса от «12 часов» по часовой стрелке (нет прогресса — нет дуги).
+pub fn progress_arc(center: Pos2, rad: f32, progress: f32, stroke: Stroke) -> Option<Shape> {
+    (progress > 0.0).then(|| {
+        let steps = (progress * 72.0).ceil().max(2.0) as usize;
+        let points: Vec<Pos2> = (0..=steps).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * progress * i as f32 / steps as f32;
+            pos2(center.x + rad * a.cos(), center.y + rad * a.sin())
+        }).collect();
+        Shape::line(points, stroke)
+    })
+}
+
 fn pomodoro_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
     use crate::pomodoro::{format_clock, profile, Cmd, Phase};
     let m = c.m;
@@ -512,16 +524,7 @@ fn pomodoro_block(c: &Ctx, inp: &Input, min_w: f32) -> Block {
     let center = pos2(ring / 2.0, ring / 2.0);
     let rad = ring / 2.0 - 4.0;
     let mut shapes = vec![Shape::circle_stroke(center, rad, Stroke::new(5.0, alpha(color, 0.22)))];
-    let progress = s.progress(inp.now_ms);
-    if progress > 0.0 {
-        // дуга от «12 часов» по часовой стрелке
-        let steps = (progress * 72.0).ceil().max(2.0) as usize;
-        let points: Vec<Pos2> = (0..=steps).map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * progress * i as f32 / steps as f32;
-            pos2(center.x + rad * a.cos(), center.y + rad * a.sin())
-        }).collect();
-        shapes.push(Shape::line(points, Stroke::new(5.0, color)));
-    }
+    shapes.extend(progress_arc(center, rad, s.progress(inp.now_ms), Stroke::new(5.0, color)));
     let shown = if idle { if prof.flow { 0 } else { prof.work as i64 * 60_000 } } else { s.display(inp.now_ms) };
     let time = c.galley(format_clock(shown), (f * 1.5).round(), 600);
     c.text(&mut shapes, center - ink_center(&time), &time, m.on_surface);

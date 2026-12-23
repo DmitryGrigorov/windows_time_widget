@@ -15,9 +15,25 @@ pub enum Repeat {
     Yearly,
 }
 
+/// Отсутствие этапа означает обычную задачу календаря. Завершение по-прежнему
+/// хранится в done / doneOn, чтобы все представления видели одну отметку.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Stage {
+    Backlog,
+    Active,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Note {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<Stage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_minutes: Option<u16>,
+    /// Для серии с заданным поясом правила повторения и даты doneOn считаются в этом поясе.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat_zone: Option<String>,
     pub id: String,
     pub text: String,
     pub done: bool,
@@ -197,6 +213,13 @@ pub fn move_to(notes: &mut NotesData, base: NaiveDate, id: &str, to: NaiveDate) 
     add(notes, to, note);
 }
 
+/// Копия задачи в тот же день: новый id, не выполнена (у серии — без отметок и удалённых дней).
+pub fn duplicate(notes: &mut NotesData, base: NaiveDate, id: &str) {
+    let Some(n) = find_mut(notes, base, id) else { return };
+    let copy = Note { id: new_id(), stage: None, done: false, done_on: None, excluded_dates: vec![], created_at: chrono::Utc::now().timestamp_millis(), ..n.clone() };
+    add(notes, base, copy);
+}
+
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -279,6 +302,21 @@ mod tests {
 
     fn note(id: &str, text: &str) -> Note {
         Note { id: id.into(), text: text.into(), created_at: 1, ..Default::default() }
+    }
+
+    #[test]
+    fn duplicate_makes_a_fresh_copy() {
+        let mut notes = NotesData::new();
+        let base = d(2026, 12, 18);
+        add(&mut notes, base, Note { id: "a".into(), text: "Отчёт".into(), done: true, priority: Some(2), repeat: Some(Repeat::Daily), done_on: Some(vec!["2026-12-18".into()]), excluded_dates: vec!["2026-12-19".into()], ..Default::default() });
+        duplicate(&mut notes, base, "a");
+        duplicate(&mut notes, base, "нет");
+        let list = &notes["2026-12-18"];
+        assert_eq!(list.len(), 2);
+        let copy = &list[1];
+        assert_ne!(copy.id, "a");
+        assert_eq!((copy.text.as_str(), copy.priority, copy.repeat), ("Отчёт", Some(2), Some(Repeat::Daily)));
+        assert!(!copy.done && copy.done_on.is_none() && copy.excluded_dates.is_empty());
     }
 
     #[test]

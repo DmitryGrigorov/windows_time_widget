@@ -29,6 +29,7 @@ mod i18n_en;
 mod ics;
 mod notifywin;
 mod platform;
+mod planner;
 #[allow(dead_code)]
 mod pomodoro;
 mod presets;

@@ -149,12 +149,23 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
 
 ### Tasks
 
+- **Calendar & tasks** shows a timeline beside the daily list. In a narrow window, use **Schedule** to switch views.
+  Click a free interval to prefill the start time. Change the workday and lunch break in **Time zones**.
+  The defaults are 10:00–20:00 with lunch from 13:00 to 14:00. Overlapping meetings count once.
+- **Board** shows all one-off tasks and the selected day's recurring tasks. Enter an undated, untimed task here to
+  put it in **Backlog**. Use the arrows to schedule it in the first available slot on the selected day, start work
+  or mark it done. Click its date to open the calendar. **.ics** exports a single event to the `exports` folder
+  in the widget data directory.
+- **Time zones** compares cities for the selected date. Search for a city to set the work zone.
+  Try `Call with @Pete tomorrow 15:00 45 min in Berlin !high — agenda` or
+  `Созвон с @Петей завтра 15:00 45 мин по Берлину !high — повестка`.
+  The planner converts the start time to your work zone. The widget, task editor and reminders use Windows local time.
 
 - **Natural-language quick add** — type the date, time, priority and tags right in the title; a live preview shows what was
   recognized: `tomorrow 3pm Call !! #work`, `Stand-up 10:00-10:15 every weekday`, `dec 5 Anna's birthday`,
   `in 2 weeks Pay rent !!!`, `Call (20:30)`. Russian works too: `завтра в 15:00 Созвон #работа`, `с 10 до 11 Планёрка`,
-  `каждый понедельник Отчёт`. Without a time the task is all-day.
-- **Save a task** with Enter or the **+** button. A task without a date goes on the selected day.
+  `каждый понедельник Отчёт`. In the calendar, a task without a time or duration is all-day.
+- **Save a task** with Enter or the **+** button. In the calendar, a task without a date goes on the selected day.
   Relative dates like “tomorrow” always count from today, even when you browse another month.
   Hiding local tasks on the widget turns off their reminders. You can still edit them in the calendar window.
 - **Edit a task** with the pencil button. Set the time, priority, repeat schedule, tags, description or meeting link.

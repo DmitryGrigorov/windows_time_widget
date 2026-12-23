@@ -1037,6 +1037,26 @@ fn state_looks(ui: &mut Ui, app: &mut App, m: &M3) {
 
 /* ───────────────────────────── «Pomodoro» ───────────────────────────── */
 
+/// Открытые задачи на сегодня с кнопкой «Фокус» — таймер сразу на задаче.
+fn today_tasks(ui: &mut Ui, app: &mut App, m: &M3) {
+    let en = app.cfg.language == "en";
+    let items: Vec<_> = crate::agenda::items_for_day(&app.snapshot(), true, false, chrono::Local::now().date_naive()).into_iter().filter(|i| i.local && !i.done).collect();
+    section(ui, m, ic::CALENDAR, "Задачи на сегодня", None, |ui| {
+        if items.is_empty() {
+            ui.label(RichText::new(t("На сегодня задач нет — добавьте их в календаре")).color(m.on_surface_variant));
+        }
+        for it in &items {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&it.title).size(14.0));
+                    ui.label(RichText::new(crate::agenda::time_range(it, app.cfg.format.hour12, en)).size(12.0).color(m.on_surface_variant));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| crate::taskswin::focus_button(ui, app, m, &it.title));
+            });
+        }
+    });
+}
+
 fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
     section(ui, m, ic::CLOCK, "Таймер", None, |ui| {
         let p = &mut app.cfg.pomodoro;
@@ -1085,6 +1105,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
             switch_row(ui, m, "Только во время фокуса", Some("На перерывах фон молчит"), &mut p.ambient_only_focus);
         }
     });
+    today_tasks(ui, app, m);
     let stats = app.pomo_stats();
     let fmt_min = |ms: i64| {
         let min = (ms as f64 / 60_000.0).round() as i64;
@@ -2247,6 +2268,31 @@ mod ui_tests {
     }
 
     #[test]
+    fn pomodoro_tab_lists_today_tasks_with_focus() {
+        let mut c = AppConfig::default();
+        c.pomodoro.enabled = true;
+        let today = chrono::Local::now().date_naive();
+        let mut notes = crate::tasks::NotesData::default();
+        crate::tasks::add(&mut notes, today, crate::tasks::Note { id: "a".into(), text: "Отчёт".into(), time: Some("10:00".into()), ..Default::default() });
+        crate::tasks::add(&mut notes, today, crate::tasks::Note { id: "b".into(), text: "Готово".into(), done: true, ..Default::default() });
+        let (mut app, _k) = testkit::app_with("set-pomo-tasks", c, notes);
+        app.hooks.settings_height = Some(3600.0);
+        app.put_settings(SettingsUi::with_tab(7));
+        let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
+            let mut open = true;
+            show(ui.ctx(), app, &mut open);
+        });
+        assert!(has(&h, "Задачи на сегодня"));
+        assert!(!has(&h, "Готово"), "выполненные не показываются");
+        assert!(!has(&h, "На сегодня задач нет — добавьте их в календаре"));
+        click(&mut h, "Фокус");
+        assert!(h.state().pomo().is_task("Отчёт"));
+        // таймер выключен — списка нет
+        switch(&mut h, "Таймер Pomodoro в виджете");
+        assert!(!has(&h, "Задачи на сегодня"));
+    }
+
+    #[test]
     fn pomodoro_tab_settings_sounds_and_stats() {
         let mut c = AppConfig::default();
         c.pomodoro.enabled = false;
@@ -2266,6 +2312,7 @@ mod ui_tests {
         assert!(!has(&h, "Звуки"), "выключенный таймер — только переключатель");
         switch(&mut h, "Таймер Pomodoro в виджете");
         assert!(cfg(&h).pomodoro.enabled);
+        assert!(has(&h, "На сегодня задач нет — добавьте их в календаре"));
         assert!(has(&h, "1 ч 35 мин"), "фокус за сегодня");
         h.get(by().role(Role::ComboBox)).click();
         h.run();

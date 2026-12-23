@@ -106,7 +106,10 @@ fn item_row(c: &Ctx, ci: &CalInput, it: &AgendaItem, origin: Pos2, width: f32, t
         hits.push((r.expand(2.0), Action::FocusTask(it.title.clone())));
     }
     // клик по тексту открывает окно задач на этом дне
-    hits.push((Rect::from_min_size(pos2(text_x, origin.y), vec2(text_w, h)), Action::OpenTasks(it.date)));
+    let planner_day = it.start.and_then(|start| {
+        crate::planner::convert(start, crate::planner::system(), c.cfg.calendar.work.zone())
+    }).map_or(it.date, |s| s.date());
+    hits.push((Rect::from_min_size(pos2(text_x, origin.y), vec2(text_w, h)), Action::OpenTasks(planner_day)));
     h
 }
 

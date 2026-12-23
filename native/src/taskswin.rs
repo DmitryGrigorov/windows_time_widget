@@ -6,14 +6,19 @@ use crate::calendar as cal;
 use crate::fonts;
 use crate::i18n::{t, tv};
 use crate::platform;
-use crate::taskparse::parse_task;
+mod planner_ui;
+use planner_ui::{Span, Tab};
+use crate::planner;
 use crate::tasks::{self, Note, Repeat};
 use crate::theme::{alpha, M3};
-use chrono::{Datelike, NaiveDate};
+use crate::view::Action;
+use chrono::{Datelike, Duration, NaiveDate};
 use egui::{pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, ViewportBuilder, ViewportId};
 
 #[derive(Default)]
 pub struct TasksUi {
+    plan: planner_ui::State,
+    compare: Option<i32>,
     /// Строка быстрого ввода
     input: String,
     /// Задача, которая сейчас правится: (дата хранения, id) и черновик
@@ -21,14 +26,16 @@ pub struct TasksUi {
     focus_input: bool,
     /// Новый пункт чек-листа
     check_input: String,
-    /// Последнее удаление — его можно отменить кнопкой «Отменить» (пока не удалили что-то ещё или не закрыли полосу)
+    /// Последнее добавление или удаление, доступное для отмены.
     undo: Option<Undo>,
     deleting: Option<(String, NaiveDate)>,
 }
 
-/// Что удалено и откуда — для «Отменить».
+/// Снимок для отмены последней операции.
 #[derive(Clone, Debug, PartialEq)]
 enum Undo {
+    Added(NaiveDate, Note),
+    Canceled(NaiveDate, Note),
     /// Задача и дата, под которой она хранилась
     Task(NaiveDate, crate::tasks::Note),
     Occurrence(NaiveDate, String, String),
@@ -49,6 +56,8 @@ struct Draft {
 
 impl TasksUi {
     pub fn focus(&mut self) {
+        self.plan.tab = Tab::Day;
+        self.plan.compact_plan = false;
         self.focus_input = true;
     }
 }
@@ -75,7 +84,11 @@ fn end_after(start: Option<&str>, end: Option<String>) -> Option<String> {
 /// Вернуть удалённое на место.
 fn restore(app: &mut App, undo: Undo) {
     match undo {
-        Undo::Task(base, note) => {
+        Undo::Added(base, note) => {
+            tasks::remove(&mut app.notes, base, &note.id);
+            app.notes_changed();
+        }
+        Undo::Task(base, note) | Undo::Canceled(base, note) => {
             tasks::add(&mut app.notes, base, note);
             app.notes_changed();
         }
@@ -97,17 +110,31 @@ fn restore(app: &mut App, undo: Undo) {
 /// Полоса «Задача удалена · Отменить».
 fn undo_bar(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     let Some(undo) = st.undo.clone() else { return };
+    if let Undo::Added(base, note) = &undo {
+        if tasks::find_mut(&mut app.notes, *base, &note.id).as_deref() != Some(note) {
+            st.undo = None;
+            return;
+        }
+    }
     let text = match &undo {
+        Undo::Added(_, note) | Undo::Canceled(_, note) => {
+            let action = if matches!(undo, Undo::Added(..)) { t("Добавлено") } else { t("Отменено") };
+            format!("{action}  ·  {}", note.text)
+        }
         Undo::Task(..) | Undo::Occurrence(..) => t("Задача удалена"),
         Undo::Checks(list) if list.len() == 1 => t("Пункт удалён"),
         Undo::Checks(list) => tv("Удалено пунктов: {n}", &[("n", &list.len().to_string())]),
     };
     Frame::new().fill(m.inverse_surface).corner_radius(8).inner_margin(Margin::symmetric(12, 6)).show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(text).color(m.inverse_on_surface));
-            if ui.add(Button::new(RichText::new(t("Отменить")).color(m.inverse_on_surface).family(fonts::ui_bold())).frame(false)).clicked() {
+            let label = if matches!(undo, Undo::Canceled(..)) { t("Вернуть") } else { t("Отменить") };
+            ui.add_sized([(ui.available_width()-145.0).clamp(64.0,480.0),24.0], egui::Label::new(RichText::new(text).color(m.inverse_on_surface)).truncate());
+            if ui.add(Button::new(RichText::new(label).color(m.inverse_on_surface).family(fonts::ui_bold())).frame(false)).clicked() {
+                st.undo = match &undo {
+                    Undo::Added(base, note) => Some(Undo::Canceled(*base, note.clone())),
+                    _ => None,
+                };
                 restore(app, undo);
-                st.undo = None;
             }
             let close = t("Закрыть");
             let resp = ui.add(Button::new(RichText::new("✕").color(m.inverse_on_surface)).frame(false));
@@ -131,8 +158,8 @@ pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
     let (rgba, w, h) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
     let builder = ViewportBuilder::default()
         .with_title(t("Календарь — Windows Time Widget"))
-        .with_inner_size([860.0, 620.0])
-        .with_min_inner_size([640.0, 460.0])
+        .with_inner_size([1260.0, 782.0])
+        .with_min_inner_size([780.0, 520.0])
         .with_icon(egui::IconData { rgba, width: w, height: h });
     let mut st = app.take_tasks_ui();
     crate::app::show_child(ctx, ViewportId::from_hash_of("tasks"), builder, |ui, _class| {
@@ -155,49 +182,117 @@ pub(crate) fn notes_warning(ui: &mut Ui, app: &mut App, m: &M3) {
     ui.add_space(8.0);
 }
 
+/// Клавиши сетки (когда не идёт ввод текста): стрелки — дни, PageUp / PageDown — месяцы, Home — сегодня.
+const NAV_KEYS: [egui::Key; 7] = [egui::Key::ArrowLeft, egui::Key::ArrowRight, egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::PageUp, egui::Key::PageDown, egui::Key::Home];
+
+fn key_move(sel: NaiveDate, today: NaiveDate, key: egui::Key) -> Option<NaiveDate> {
+    use egui::Key::*;
+    match key {
+        ArrowLeft => Some(sel - Duration::days(1)),
+        ArrowRight => Some(sel + Duration::days(1)),
+        ArrowUp => Some(sel - Duration::days(7)),
+        ArrowDown => Some(sel + Duration::days(7)),
+        PageUp => sel.checked_sub_months(chrono::Months::new(1)),
+        PageDown => sel.checked_add_months(chrono::Months::new(1)),
+        Home => Some(today),
+        _ => None,
+    }
+}
+
+fn select_day(app: &mut App, d: NaiveDate) {
+    app.selected = d;
+    app.month = (d.year(), d.month());
+}
+
 fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
     let m = app.m3().clone();
+    if st.plan.tab == Tab::Day && !ui.ctx().egui_wants_keyboard_input() {
+        let today = chrono::Utc::now().with_timezone(&app.cfg.calendar.work.zone()).date_naive();
+        let key = ui.input(|i| NAV_KEYS.into_iter().find(|k| i.key_pressed(*k)));
+        if let Some(d) = key.and_then(|k| key_move(app.selected, today, k)) {
+            select_day(app, d);
+        }
+    }
     Frame::new().fill(m.surface).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
-        egui::Panel::left("grid").exact_size(330.0).resizable(false).frame(Frame::new().fill(m.surface_container).inner_margin(Margin::same(18))).show(ui, |ui| {
-            grid(ui, app, &m);
-            ui.add_space(14.0);
-            if app.config_blocked {
-                ui.colored_label(m.error, t("Чек-лист недоступен. Повторите загрузку в настройках."));
-            } else {
-                checklist(ui, app, st, &m);
+        planner_ui::nav(ui, app, st, &m);
+        if st.plan.tab == Tab::Day {
+            let sidebar = if ui.available_width() < 980.0 { 255.0 } else { 310.0 };
+            egui::Panel::left("grid")
+                .exact_size(sidebar)
+                .resizable(false)
+                .frame(Frame::new().fill(m.surface_container).inner_margin(Margin::same(18)))
+                .show(ui, |ui| {
+                    ScrollArea::vertical().id_salt("planner-sidebar").auto_shrink([false, false]).show(ui, |ui| {
+                        grid(ui, app, &m, &mut st.plan.span);
+                        ui.add_space(14.0);
+                        if app.cfg.pomodoro.enabled {
+                            pomo_mini(ui, app, &m);
+                            ui.add_space(14.0);
+                        }
+                        if app.config_blocked {
+                            ui.colored_label(m.error, t("Чек-лист недоступен. Повторите загрузку в настройках."));
+                        } else {
+                            checklist(ui, app, st, &m);
+                        }
+                    });
+                });
+        }
+        egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(18))).show(ui, |ui| {
+            if st.plan.tab == Tab::Zones {
+                planner_ui::zones(ui, app, st, &m);
+                return;
             }
-        });
-        egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(22))).show(ui, |ui| {
             if app.notes_blocked {
                 notes_warning(ui, app, &m);
                 return;
             }
             if app.notes_save_failed {
                 let p = app.data_dir().join("notes.json").display().to_string();
-                ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Задачи не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(crate::i18n::tv("Задачи не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error),
+                    )
+                    .wrap(),
+                );
                 ui.add_space(8.0);
             }
             undo_bar(ui, app, st, &m);
-            day(ui, app, st, &m)
+            planner_ui::status(ui, app, st, &m);
+            if st.plan.tab == Tab::Board {
+                planner_ui::board(ui, app, st, &m);
+            } else {
+                day(ui, app, st, &m)
+            }
         });
     });
 }
 
 /// Сетка месяца: клик по дню выбирает его.
-fn grid(ui: &mut Ui, app: &mut App, m: &M3) {
+fn shift_grid(app: &mut App, span: Span, delta: i32) {
+    let (year, month) = app.month;
+    match span {
+        Span::Year => app.month = (year + delta, month),
+        Span::Month => app.month = cal::add_months(year, month, delta),
+        Span::Week => select_day(app, app.selected + Duration::weeks(delta.into())),
+    }
+}
+
+fn grid(ui: &mut Ui, app: &mut App, m: &M3, span: &mut Span) {
     let en = app.cfg.language == "en";
-    let today = chrono::Local::now().date_naive();
+    let zone = app.cfg.calendar.work.zone();
+    let today = chrono::Utc::now().with_timezone(&zone).date_naive();
     let (year, month) = app.month;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(cal::month_title(year, month, en)).size(18.0).family(fonts::ui_bold()));
+        let heading = if *span == Span::Year { year.to_string() } else { cal::month_title(year, month, en) };
+        ui.label(RichText::new(heading).size(18.0).family(fonts::ui_bold()));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let arrow = |ui: &mut Ui, g: char| ui.add(Button::new(RichText::new(g.to_string()).family(fonts::icons())).frame(false)).clicked();
             if arrow(ui, '\u{E76C}') {
-                app.month = cal::add_months(year, month, 1);
+                shift_grid(app, *span, 1);
             }
             if arrow(ui, '\u{E76B}') {
-                app.month = cal::add_months(year, month, -1);
+                shift_grid(app, *span, -1);
             }
             if ui.add(Button::new(t("Сегодня")).frame(false)).clicked() {
                 app.selected = today;
@@ -206,13 +301,44 @@ fn grid(ui: &mut Ui, app: &mut App, m: &M3) {
         });
     });
     ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        for (mode, label) in [(Span::Year, t("Год")), (Span::Month, t("Месяц")), (Span::Week, t("Неделя"))] {
+            if ui.selectable_value(span, mode, label).clicked() && mode == Span::Week {
+                select_day(app, app.selected);
+            }
+        }
+    });
+    if *span == Span::Year {
+        for row in 0..4 {
+            ui.columns(3, |cols| {
+                for (i, col) in cols.iter_mut().enumerate() {
+                    let mo = row * 3 + i as u32 + 1;
+                    let selected = (year, mo) == (app.selected.year(), app.selected.month());
+                    if col.add_sized([col.available_width(), 36.0], Button::new(cal::month_abbr(mo, en)).selected(selected)).clicked() {
+                        app.month = (year, mo);
+                        *span = Span::Month;
+                    }
+                }
+            });
+        }
+        return;
+    }
     let cell = ((ui.available_width()) / 7.0).floor();
     let (rect, _) = ui.allocate_exact_size(vec2(cell * 7.0, 18.0), Sense::hover());
     for (i, name) in cal::weekday_names(en).iter().enumerate() {
-        ui.painter().text(pos2(rect.left() + cell * (i as f32 + 0.5), rect.center().y), Align2::CENTER_CENTER, name, FontId::proportional(12.0), if i >= 5 { m.tertiary } else { m.on_surface_variant });
+        ui.painter().text(
+            pos2(rect.left() + cell * (i as f32 + 0.5), rect.center().y),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(12.0),
+            if i >= 5 { m.tertiary } else { m.on_surface_variant },
+        );
     }
     let snap = app.snapshot();
     for row in cal::month_matrix(year, month) {
+        if *span == Span::Week && !row.iter().any(|(d, _)| *d == app.selected) {
+            continue;
+        }
         let (rect, _) = ui.allocate_exact_size(vec2(cell * 7.0, cell), Sense::hover());
         for (i, (day, inside)) in row.iter().enumerate() {
             let r = egui::Rect::from_min_size(pos2(rect.left() + cell * i as f32, rect.top()), vec2(cell, cell));
@@ -229,9 +355,25 @@ fn grid(ui: &mut Ui, app: &mut App, m: &M3) {
             } else if resp.hovered() {
                 ui.painter().circle_filled(center, rad, alpha(m.on_surface, 0.06));
             }
-            let color = if is_today { m.on_primary } else if i >= 5 { m.tertiary } else { m.on_surface };
-            ui.painter().text(center, Align2::CENTER_CENTER, day.day(), FontId::proportional(14.0), alpha(color, if *inside || is_today { 1.0 } else { 0.4 }));
-            let dots = agenda::day_dots(&snap, true, *day);
+            let color = if is_today {
+                m.on_primary
+            } else if i >= 5 {
+                m.tertiary
+            } else {
+                m.on_surface
+            };
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                day.day(),
+                FontId::proportional(14.0),
+                alpha(color, if *inside || is_today { 1.0 } else { 0.4 }),
+            );
+            let dots = if zone == planner::system() {
+                agenda::day_dots(&snap, true, *day)
+            } else {
+                planner::day_items(&snap, *day, zone).iter().filter(|i| !i.done).take(3).map(|i| i.local).collect()
+            };
             for (k, local) in dots.iter().enumerate() {
                 let x = center.x + (k as f32 - (dots.len() as f32 - 1.0) / 2.0) * 6.0;
                 ui.painter().circle_filled(pos2(x, r.bottom() - 6.0), 2.0, if *local { m.primary } else { m.tertiary });
@@ -244,6 +386,70 @@ fn grid(ui: &mut Ui, app: &mut App, m: &M3) {
             }
         }
     }
+}
+
+/// Мини-таймер Pomodoro: кольцо со временем, фаза и задача, старт / пауза, пропустить, сброс.
+fn pomo_mini(ui: &mut Ui, app: &mut App, m: &M3) {
+    use crate::pomodoro::{format_clock, profile, Cmd, Phase};
+    let en = app.cfg.language == "en";
+    let now = chrono::Utc::now().timestamp_millis();
+    let s = app.pomo().clone();
+    let prof = profile(&app.cfg.pomodoro.profile_id);
+    let idle = s.phase == Phase::Idle;
+    let color = if s.phase.is_break() { m.tertiary } else { m.primary };
+    let mut cmd = None;
+    Frame::new().fill(m.surface_container_high).corner_radius(12).inner_margin(Margin::same(10)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let shown = if idle { if prof.flow { 0 } else { prof.work as i64 * 60_000 } } else { s.display(now) };
+            let clock = format_clock(shown);
+            let (r, resp) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &clock));
+            let rad = 24.0;
+            ui.painter().circle_stroke(r.center(), rad, Stroke::new(4.0, alpha(color, 0.22)));
+            if let Some(arc) = crate::view::progress_arc(r.center(), rad, s.progress(now), Stroke::new(4.0, color)) {
+                ui.painter().add(arc);
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, clock, FontId::proportional(13.0), m.on_surface);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(crate::i18n::translate(s.status_label(), en)).size(12.0).family(fonts::ui_bold()).color(color));
+                let task = if !s.task.is_empty() { s.task.clone() } else if idle { t("Над чем работаем?") } else { t("Без задачи") };
+                ui.add(egui::Label::new(RichText::new(task).size(13.0)).truncate());
+                ui.horizontal(|ui| {
+                    let main = if s.running { ('\u{E769}', "Пауза") } else if idle { ('\u{E768}', "Старт") } else { ('\u{E768}', "Продолжить") };
+                    if icon_button(ui, main.0, main.1) {
+                        cmd = Some(Cmd::Toggle);
+                    }
+                    ui.add_enabled_ui(!idle, |ui| {
+                        if icon_button(ui, '\u{E893}', "Пропустить этап") {
+                            cmd = Some(Cmd::Skip);
+                        }
+                        if icon_button(ui, '\u{E72C}', "Сбросить") {
+                            cmd = Some(Cmd::Reset);
+                        }
+                    });
+                });
+            });
+        });
+    });
+    if let Some(c) = cmd {
+        app.act(Action::Pomodoro(c));
+    }
+}
+
+/// «Фокус» у задачи: запускает таймер на ней; если она уже в фокусе — показывает оставшееся время, клик — пауза.
+pub(crate) fn focus_button(ui: &mut Ui, app: &mut App, m: &M3, title: &str) -> bool {
+    let now = chrono::Utc::now().timestamp_millis();
+    let active = app.pomo().is_task(title);
+    let text = if active { crate::pomodoro::format_clock(app.pomo().display(now)) } else { t("Фокус") };
+    let button = if active { Button::new(RichText::new(text).color(m.on_primary)).fill(m.primary) } else { Button::new(text).stroke(Stroke::new(1.0, m.outline_variant)) };
+    let tip = t(if !active { "Начать фокус на задаче" } else if app.pomo().running { "Пауза" } else { "Продолжить" });
+    if ui.add(button).on_hover_text(tip).clicked() {
+        app.act(Action::FocusTask(title.to_string()));
+        return true;
+    }
+    false
 }
 
 /// Чек-лист: постоянный список без дат (в виджете — карточка «Чек-лист» в раскладке «Карточки в ряд»).
@@ -294,43 +500,98 @@ fn checklist(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
 /// Дела выбранного дня: быстрый ввод, список, правка.
 fn day(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     let en = app.cfg.language == "en";
-    let now = chrono::Local::now().naive_local();
+    let zone = app.cfg.calendar.work.zone();
+    let now = chrono::Utc::now().with_timezone(&zone).naive_local();
     let today = now.date();
     let selected = app.selected;
-    if st.deleting.as_ref().is_some_and(|(_, day)| *day != selected) {
+
+    ui.label(RichText::new(cal::relative_days(selected, today, en).to_uppercase()).size(12.0).family(fonts::ui_bold()).color(m.primary));
+    let snapshot = app.snapshot();
+    let items = planner::day_items(&snapshot, selected, zone);
+    let editing_here = st.editing.as_ref().is_some_and(|(base, id, _)| {
+        let matches = |it: &AgendaItem| it.base_date == Some(*base) && it.note_id.as_ref() == Some(id);
+        items.iter().any(matches) || (selected == today && planner::overdue(&snapshot, today, zone).iter().any(matches))
+    });
+    if st.deleting.as_ref().is_some_and(|(id, day)| !items.iter().any(|it| it.note_id.as_ref() == Some(id) && it.date == *day)) {
         st.deleting = None;
     }
-    ui.label(RichText::new(cal::relative_days(selected, today, en).to_uppercase()).size(12.0).family(fonts::ui_bold()).color(m.primary));
-    ui.label(RichText::new(cal::long_date(selected, en)).size(20.0));
-    ui.add_space(10.0);
+    let wide = ui.available_width() >= 780.0 && !editing_here;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(cal::long_date(selected, en)).size(20.0));
+        ui.label(RichText::new(planner_ui::free_text(&app.cfg.calendar.work, selected, &items)).color(m.on_surface_variant));
+        if !wide && !editing_here {
+            ui.toggle_value(&mut st.plan.compact_plan, t("Расписание"));
+        }
+    });
+    ui.add_space(8.0);
+    quick_add(ui, app, st, m);
+    if wide {
+        let width = ui.available_width();
+        let height = ui.available_height();
+        let left = (width * 0.52).min(width - 397.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(vec2(left, height), Layout::top_down(Align::Min), |ui| {
+                planner_ui::timeline(ui, app, st, m, &items);
+            });
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(t("Дела дня")).family(fonts::ui_bold()).size(15.0));
+                day_list(ui, app, st, m, now, items);
+            });
+        });
+    } else if st.plan.compact_plan && !editing_here {
+        planner_ui::timeline(ui, app, st, m, &items);
+    } else {
+        day_list(ui, app, st, m, now, items);
+    }
+}
 
+fn quick_add(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
+    let en = app.cfg.language == "en";
+    let selected = app.selected;
+    let zone = app.cfg.calendar.work.zone();
     // быстрый ввод: дата, время, приоритет и теги распознаются прямо из фразы
     if !app.cfg.calendar.local_enabled {
         ui.label(RichText::new(t("Локальные задачи видны только здесь. Напоминания о них выключены.")).size(12.0).color(m.on_surface_variant));
     }
-    let (resp, add) = ui.horizontal(|ui| {
-        let width = (ui.available_width() - 44.0 - ui.spacing().item_spacing.x).max(80.0);
-        let field = ui.add_sized([width, 38.0], TextEdit::singleline(&mut st.input)
-            .hint_text(t("Новая задача: «завтра 15:00 Созвон !! #работа»")).margin(vec2(10.0, 8.0)));
-        let tip = t("Добавить задачу (Enter)");
-        let button = ui.add_enabled(!st.input.trim().is_empty(), Button::new(RichText::new("+").size(20.0).color(m.on_primary))
-            .min_size(vec2(40.0, 38.0)).fill(m.primary));
-        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
-        (field, button.on_hover_text(tip).clicked())
-    }).inner;
+    let (resp, add) = ui
+        .horizontal(|ui| {
+            let full = ui.available_width() >= 760.0;
+            let button_width = if full { 100.0 } else { 40.0 };
+            let width = (ui.available_width() - button_width - 4.0 - ui.spacing().item_spacing.x).max(80.0);
+            let field = ui.add_sized(
+                [width, 38.0],
+                TextEdit::singleline(&mut st.input).hint_text(t("Новая задача: «завтра 15:00 Созвон !! #работа»")).margin(vec2(10.0, 8.0)),
+            );
+            let tip = t("Добавить задачу (Enter)");
+            let button = ui.add_enabled(
+                !st.input.trim().is_empty(),
+                Button::new(RichText::new(if full { t("Добавить") } else { "+".into() }).size(if full { 14.0 } else { 20.0 }).color(m.on_primary))
+                    .min_size(vec2(button_width, 38.0))
+                    .fill(m.primary),
+            );
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &tip));
+            (field.on_hover_text(t("Созвон с @Петей завтра 15:00 45 мин по Берлину !high — повестка")), button.on_hover_text(tip).clicked())
+        })
+        .inner;
     if std::mem::take(&mut st.focus_input) {
         resp.request_focus();
     }
     // Явные даты («завтра», «через неделю») считаем от сегодняшнего дня.
-    let parsed = (!st.input.trim().is_empty()).then(|| {
-        let mut task = parse_task(&st.input, today);
-        if !task.found_date {
-            task.date = selected;
-        }
-        task
-    });
-    if let Some(p) = &parsed {
+    let parsed = (!st.input.trim().is_empty()).then(|| planner::parse(&st.input, selected, zone, chrono::Utc::now(), st.plan.tab == Tab::Board));
+    if let Some(entry) = &parsed {
+        let p = &entry.task;
         let mut hint = vec![];
+        if entry.backlog {
+            hint.push(t("Бэклог"));
+        }
+        if let Some(v) = entry.duration {
+            hint.push(planner_ui::duration(v.into()));
+        }
+        if entry.zone != zone {
+            hint.push(crate::cities::city_name(entry.zone.name(), en));
+        }
         if p.found_date {
             hint.push(cal::short_date(p.date, en));
         }
@@ -356,42 +617,91 @@ fn day(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         }
     }
     if add || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-        if let Some(p) = parsed.filter(|p| !p.title.is_empty()) {
-            let note = Note { id: tasks::new_id(), text: p.title, created_at: chrono::Utc::now().timestamp_millis(), time: p.time, end_time: p.end_time, priority: p.priority, tags: (!p.tags.is_empty()).then_some(p.tags), repeat: p.repeat, ..Default::default() };
-            tasks::add(&mut app.notes, p.date, note);
-            app.notes_changed();
-            // задача могла уйти на другой день — показываем его
-            app.selected = p.date;
-            app.month = (p.date.year(), p.date.month());
-            st.input.clear();
+        if let Some(entry) = parsed.filter(|p| !p.task.title.is_empty()) {
+            st.plan.message.clear();
+            st.plan.export = None;
+            match planner_ui::create(app, entry) {
+                Ok((base, note, display)) => {
+                    if note.stage == Some(tasks::Stage::Backlog) {
+                        st.plan.tab = Tab::Board;
+                    }
+                    st.undo = Some(Undo::Added(base, note.clone()));
+                    tasks::add(&mut app.notes, base, note);
+                    app.notes_changed();
+                    select_day(app, display);
+                    st.input.clear();
+                }
+                Err(e) => st.plan.message = e,
+            }
         }
         // поле остаётся в фокусе: можно сразу вводить следующую задачу или дописать название
         st.focus_input = true;
     }
     ui.add_space(8.0);
+}
 
+fn day_list(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, now: chrono::NaiveDateTime, items: Vec<AgendaItem>) {
+    let today = now.date();
+    let selected = app.selected;
+    let en = app.cfg.language == "en";
     let snap = app.snapshot();
     // Переключатель виджета не должен скрывать задачи в самом редакторе.
-    let local = true;
-    let mut list: Vec<AgendaItem> = vec![];
-    if selected == today {
-        list.extend(agenda::overdue_items(&snap, local, today, 30));
-    }
-    let items = agenda::items_for_day(&snap, local, true, selected);
-    list.extend(if selected == today { agenda::order_by_now(items, now) } else { items });
+    let zone = app.cfg.calendar.work.zone();
+    let is_today = selected == today;
+    let overdue = if is_today { planner::overdue(&snap, today, zone) } else { vec![] };
+    let items = if is_today { agenda::order_by_now(items, now) } else { items };
+    let upcoming = planner::upcoming(&snap, today, selected, zone);
+    let focus = is_today && app.cfg.pomodoro.enabled;
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if list.is_empty() {
+        if !overdue.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(tv("Просрочено: {n}", &[("n", &overdue.len().to_string())])).size(13.0).family(fonts::ui_bold()).color(m.error),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add(Button::new(t("Всё на сегодня")).frame(false)).clicked() {
+                        for it in &overdue {
+                            if !planner::reschedule(&mut app.notes, it, today, zone) {
+                                st.plan.message = planner_ui::bad_time();
+                            }
+                        }
+                        app.notes_changed();
+                    }
+                });
+            });
+            for it in &overdue {
+                row(ui, app, st, m, it, false, focus, en);
+            }
+            if !items.is_empty() {
+                ui.label(RichText::new(t("Задачи")).size(13.0).family(fonts::ui_bold()).color(m.on_surface_variant));
+            }
+        }
+        if items.is_empty() && overdue.is_empty() {
             ui.add_space(20.0);
             ui.label(RichText::new(t("Заметок на этот день нет")).color(m.on_surface_variant));
         }
-        for it in &list {
-            row(ui, app, st, m, it, selected == today && agenda::is_past(it, now), en);
+        for it in &items {
+            row(ui, app, st, m, it, is_today && agenda::is_past(it, now), focus, en);
+        }
+        if !upcoming.is_empty() {
+            ui.add_space(12.0);
+            ui.label(RichText::new(t("Ближайшие")).size(13.0).family(fonts::ui_bold()).color(m.on_surface_variant));
+            for (d, list) in &upcoming {
+                let mut text = format!("{}   {}", cal::short_date(*d, en), list[0].title);
+                if list.len() > 1 {
+                    text.push_str(&tv(" · ещё {n}", &[("n", &(list.len() - 1).to_string())]));
+                }
+                if ui.add(Button::new(RichText::new(text).color(m.on_surface_variant)).frame(false)).clicked() {
+                    select_day(app, *d);
+                }
+            }
         }
     });
 }
 
-fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, past: bool, en: bool) {
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, past: bool, focus: bool, en: bool) {
     let key = it.note_id.clone().zip(it.base_date);
     let editing = st.editing.as_ref().is_some_and(|(b, id, _)| Some((id.clone(), *b)) == key);
     Frame::new().fill(m.surface_container_low).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
@@ -411,6 +721,10 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                 ui.painter().rect_filled(r, 2, m.tertiary);
             }
             ui.vertical(|ui| {
+                let mut actions = if it.local { 82.0 } else { 0.0 };
+                if it.local && focus && !it.done { actions += 84.0; }
+                if it.overdue { actions += 100.0; }
+                ui.set_max_width((ui.available_width() - actions).max(85.0));
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let mut title = RichText::new(&it.title).size(15.0).color(alpha(if it.overdue { m.error } else { m.on_surface }, dim));
                 if it.done {
@@ -420,7 +734,7 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                     title = title.family(fonts::ui_bold());
                 }
                 ui.label(title);
-                let mut sub = if it.overdue { tv("просрочено · {d}", &[("d", &cal::short_date(it.date, en))]) } else { agenda::time_range(it, app.cfg.format.hour12, en) };
+                let mut sub = if it.overdue { tv("просрочено · {d}", &[("d", &cal::short_date(it.start.map_or(it.date, |s| s.date()), en))]) } else { agenda::time_range(it, app.cfg.format.hour12, en) };
                 for tag in &it.tags {
                     sub.push_str(&format!("  #{tag}"));
                 }
@@ -435,6 +749,39 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let icon = icon_button;
                 if let Some((id, base)) = &key {
+                    let actions = t("Действия");
+                    let more = ui.add(Button::new(RichText::new('\u{E712}'.to_string()).family(fonts::icons())).frame(false)).on_hover_text(&actions);
+                    more.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &actions));
+                    egui::Popup::menu(&more).show(|ui| {
+                        let zone = app.cfg.calendar.work.zone();
+                        let today = chrono::Utc::now().with_timezone(&zone).date_naive();
+                        let mut moved = None;
+                        if it.repeat.is_none() {
+                            if ui.button(t("Перенести на завтра")).clicked() {
+                                moved = Some(today + Duration::days(1));
+                            }
+                            if ui.button(t("Перенести на неделю вперёд")).clicked() {
+                                moved = Some(it.start.map_or(it.date, |s| s.date()) + Duration::days(7));
+                            }
+                        }
+                        if let Some(to) = moved {
+                            if planner::reschedule(&mut app.notes, it, to, zone) {
+                                app.notes_changed();
+                            } else {
+                                st.plan.message = planner_ui::bad_time();
+                            }
+                        }
+                        if ui.button(t("Экспорт .ics")).clicked() {
+                            if let Some(n)=tasks::find_mut(&mut app.notes,*base,id) {
+                                let original=agenda::note_item(it.date,n,*base,false);
+                                planner_ui::export(app,st,&original);
+                            }
+                        }
+                        if ui.button(t("Дублировать")).clicked() {
+                            tasks::duplicate(&mut app.notes, *base, id);
+                            app.notes_changed();
+                        }
+                    });
                     if icon(ui, '\u{E74D}', "Удалить") {
                         if it.repeat.is_some() {
                             st.deleting = Some((id.clone(), it.date));
@@ -446,17 +793,25 @@ fn row(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, it: &AgendaItem, pa
                         st.editing = if editing { None } else { tasks::find_mut(&mut app.notes, *base, id).map(|n| (*base, id.clone(), Draft { text: n.text.clone(), time: n.time.clone().unwrap_or_default(), end_time: n.end_time.clone().unwrap_or_default(), description: n.description.clone().unwrap_or_default(), priority: n.priority.unwrap_or(0), tags: n.tags.clone().unwrap_or_default().join(" "), repeat: n.repeat })) };
                     }
                     if it.overdue && ui.add(Button::new(t("На сегодня"))).clicked() {
-                        tasks::move_to(&mut app.notes, *base, id, chrono::Local::now().date_naive());
-                        app.notes_changed();
+                        let zone = app.cfg.calendar.work.zone();
+                        if planner::reschedule(&mut app.notes, it, chrono::Utc::now().with_timezone(&zone).date_naive(), zone) {
+                            app.notes_changed();
+                        } else {
+                            st.plan.message = planner_ui::bad_time();
+                        }
                     }
-                }
-                if let Some((url, service)) = &it.join {
-                    if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary_container)).fill(m.primary_container)).clicked() && agenda::is_safe_url(url) {
-                        app.os.open_url(url);
+                    if focus && !it.done && focus_button(ui, app, m, &it.title) && it.repeat.is_none() {
+                        planner::change_lane(&mut app.notes, *base, id, it.date, planner::Lane::Active);
+                        app.notes_changed();
                     }
                 }
             });
         });
+        if let Some((url, service)) = &it.join {
+            if ui.add(Button::new(RichText::new(tv("Подключиться · {s}", &[("s", service)])).color(m.on_primary_container)).fill(m.primary_container)).clicked() && agenda::is_safe_url(url) {
+                app.os.open_url(url);
+            }
+        }
         if let Some((id, base)) = &key {
             if st.deleting.as_ref().is_some_and(|(target, day)| target == id && *day == it.date) {
                 ui.label(t("Удалить повторяющуюся задачу?"));
@@ -499,8 +854,8 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     let Some((base, id, d)) = st.editing.as_mut() else { return };
     ui.add_space(6.0);
     ui.add(TextEdit::singleline(&mut d.text).hint_text(t("Название")).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0)));
-    ui.horizontal(|ui| {
-        ui.label(t("Время"));
+    ui.horizontal_wrapped(|ui| {
+        ui.label(if app.cfg.calendar.work.zone()==planner::system(){t("Время")}else{t("Время Windows")});
         ui.add(TextEdit::singleline(&mut d.time).hint_text("15:00").desired_width(70.0));
         ui.label("–");
         ui.add(TextEdit::singleline(&mut d.end_time).hint_text("16:00").desired_width(70.0));
@@ -542,6 +897,9 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
             // задача могла исчезнуть, пока открыт редактор, — тогда сохранять нечего
             if let Some(n) = tasks::find_mut(&mut app.notes, *base, id) {
                 n.text = d.text.trim().to_string();
+                if n.time != start || n.end_time != end {
+                    n.duration_minutes = None;
+                }
                 n.time = start;
                 n.end_time = end_after(n.time.as_deref(), end);
                 n.description = (!d.description.trim().is_empty()).then(|| d.description.trim().to_string());
@@ -549,6 +907,9 @@ fn editor(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
                 let tags: Vec<String> = d.tags.split_whitespace().map(|x| x.trim_start_matches('#').to_string()).filter(|x| !x.is_empty()).collect();
                 n.tags = (!tags.is_empty()).then_some(tags);
                 n.repeat = d.repeat;
+                if n.repeat.is_none() || n.time.is_none() {
+                    n.repeat_zone = None;
+                }
                 if n.repeat.is_none() {
                     n.done_on = None;
                     n.excluded_dates.clear();
@@ -580,6 +941,21 @@ mod tests {
         assert_eq!(clean_time("полдень"), None);
         assert_eq!(clean_time("ab:10"), None);
         assert_eq!(clean_time("10:xx"), None);
+    }
+
+    #[test]
+    fn keys_move_the_selected_day() {
+        let d = |y, m, dd| NaiveDate::from_ymd_opt(y, m, dd).unwrap();
+        let (sel, today) = (d(2026, 1, 31), d(2026, 12, 18));
+        assert_eq!(key_move(sel, today, egui::Key::ArrowLeft), Some(d(2026, 1, 30)));
+        assert_eq!(key_move(sel, today, egui::Key::ArrowRight), Some(d(2026, 2, 1)));
+        assert_eq!(key_move(sel, today, egui::Key::ArrowUp), Some(d(2026, 1, 24)));
+        assert_eq!(key_move(sel, today, egui::Key::ArrowDown), Some(d(2026, 2, 7)));
+        // в коротком месяце — его последний день
+        assert_eq!(key_move(sel, today, egui::Key::PageDown), Some(d(2026, 2, 28)));
+        assert_eq!(key_move(sel, today, egui::Key::PageUp), Some(d(2025, 12, 31)));
+        assert_eq!(key_move(sel, today, egui::Key::Home), Some(today));
+        assert_eq!(key_move(sel, today, egui::Key::A), None);
     }
 }
 
@@ -627,6 +1003,302 @@ mod ui_tests {
     }
 
     const QUICK: &str = "Новая задача: «завтра 15:00 Созвон !! #работа»";
+
+    fn pomo_app(name: &str, data: tasks::NotesData) -> (App, testkit::Kit) {
+        let mut c = crate::config::AppConfig::default();
+        c.pomodoro.enabled = true;
+        let (mut app, k) = testkit::app_with(name, c, data);
+        app.open_tasks(today());
+        (app, k)
+    }
+
+    fn press(h: &mut Harness<'static, App>, key: egui::Key) {
+        h.key_press(key);
+        h.run();
+    }
+
+    #[test]
+    fn keyboard_moves_the_selection_unless_typing() {
+        let (mut app, _k) = testkit::app("tasks-keys");
+        let t = today();
+        app.open_tasks(t);
+        let mut h = harness(app);
+        // окно открывается с фокусом в поле быстрого ввода — стрелки там двигают курсор, а не день
+        press(&mut h, egui::Key::ArrowRight);
+        assert_eq!(h.state().selected, t);
+        // клик по дню в сетке убирает фокус из поля
+        h.get(by().role(Role::Button).label(&cal::long_date(t, false))).click();
+        h.run();
+        press(&mut h, egui::Key::ArrowRight);
+        assert_eq!(h.state().selected, t + Duration::days(1));
+        press(&mut h, egui::Key::ArrowDown);
+        assert_eq!(h.state().selected, t + Duration::days(8));
+        assert_eq!(h.state().month, (h.state().selected.year(), h.state().selected.month()));
+        press(&mut h, egui::Key::Home);
+        assert_eq!(h.state().selected, t);
+        press(&mut h, egui::Key::ArrowLeft);
+        assert_eq!(h.state().selected, t - Duration::days(1));
+        // в поле ввода стрелки двигают курсор, а не день
+        type_into(&mut h, QUICK, "abc");
+        press(&mut h, egui::Key::ArrowLeft);
+        assert_eq!(h.state().selected, t - Duration::days(1));
+    }
+
+    #[test]
+    fn overdue_group_moves_everything_to_today() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t - Duration::days(1), note("Вчерашняя"));
+        tasks::add(&mut data, t - Duration::days(3), note("Старая"));
+        tasks::add(&mut data, t, note("Сегодняшняя"));
+        let (mut app, _k) = testkit::app_with("tasks-overdue-all", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        assert!(h.query_by_label("Просрочено: 2").is_some());
+        assert!(h.query_by_label("Задачи").is_some());
+        h.get_by_label("Всё на сегодня").click();
+        h.run();
+        assert_eq!(notes(&h, t).len(), 3);
+        assert!(h.query_by_label_contains("Просрочено").is_none());
+    }
+
+    #[test]
+    fn overdue_only_has_no_tasks_header() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t - Duration::days(1), note("Вчерашняя"));
+        let (mut app, _k) = testkit::app_with("tasks-overdue-only", Default::default(), data);
+        app.open_tasks(t);
+        let h = harness(app);
+        assert!(h.query_by_label("Просрочено: 1").is_some());
+        assert!(h.query_by_label("Задачи").is_none());
+        assert!(h.query_by_label("Заметок на этот день нет").is_none());
+    }
+
+    fn open_menu(h: &mut Harness<'static, App>) {
+        h.get_all_by_label("Действия").next().unwrap().click();
+        h.run();
+    }
+
+    #[test]
+    fn task_menu_duplicates_and_postpones() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t, note("Отчёт"));
+        let (mut app, _k) = testkit::app_with("tasks-menu", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        open_menu(&mut h);
+        h.get_by_label("Дублировать").click();
+        h.run();
+        assert_eq!(notes(&h, t).iter().filter(|n| n.text == "Отчёт").count(), 2);
+        open_menu(&mut h);
+        h.get_by_label("Перенести на завтра").click();
+        h.run();
+        assert_eq!(notes(&h, t + Duration::days(1)).len(), 1);
+        open_menu(&mut h);
+        h.get_by_label("Перенести на неделю вперёд").click();
+        h.run();
+        assert_eq!(notes(&h, t + Duration::days(7)).len(), 1);
+        assert!(notes(&h, t).is_empty());
+    }
+
+    #[test]
+    fn repeating_task_menu_only_duplicates() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        let mut rep = note("Зарядка");
+        rep.repeat = Some(Repeat::Daily);
+        tasks::add(&mut data, t, rep);
+        let (mut app, _k) = testkit::app_with("tasks-menu-rep", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        open_menu(&mut h);
+        assert!(h.query_by_label("Перенести на завтра").is_none());
+        h.get_by_label("Дублировать").click();
+        h.run();
+        assert_eq!(notes(&h, t).len(), 2);
+    }
+
+    #[test]
+    fn upcoming_days_are_listed_and_open_on_click() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t + Duration::days(1), note("Первая"));
+        tasks::add(&mut data, t + Duration::days(1), note("Вторая"));
+        tasks::add(&mut data, t + Duration::days(3), note("Третья"));
+        let (mut app, _k) = testkit::app_with("tasks-upcoming", Default::default(), data);
+        app.open_tasks(t);
+        let mut h = harness(app);
+        assert!(h.query_by_label("Ближайшие").is_some());
+        assert!(h.query_by_label_contains("Третья").is_some());
+        h.get_by_label_contains("ещё 1").click();
+        h.run();
+        assert_eq!(h.state().selected, t + Duration::days(1));
+        // выбранный день в «Ближайших» не повторяется
+        assert!(h.query_by_label_contains("ещё 1").is_none());
+    }
+
+    #[test]
+    fn focus_button_runs_the_timer_on_the_task() {
+        let t = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, t, note("Отчёт"));
+        let mut done = note("Готово");
+        done.done = true;
+        tasks::add(&mut data, t, done);
+        tasks::add(&mut data, t + Duration::days(1), note("Завтрашняя"));
+        let (app, _k) = pomo_app("tasks-focus", data);
+        let mut h = harness(app);
+        // у выполненной задачи кнопки нет
+        assert_eq!(h.get_all_by_label("Фокус").count(), 1);
+        h.get_by_label("Фокус").click();
+        h.run();
+        assert!(h.state().pomo().is_task("Отчёт") && h.state().pomo().running);
+        assert_eq!(notes(&h,t)[0].stage, Some(tasks::Stage::Active));
+        // теперь на кнопке время; нажатие — пауза
+        h.get(by().role(Role::Button).label("25:00")).click();
+        h.run();
+        assert!(!h.state().pomo().running);
+        assert!(h.query_by_label("Фокус").is_none());
+        // на другие дни таймер не запускается
+        press(&mut h, egui::Key::ArrowRight);
+        assert!(h.query_by_label("Фокус").is_none());
+    }
+
+    #[test]
+    fn pomodoro_mini_card_controls_the_timer() {
+        let (app, _k) = pomo_app("tasks-mini", Default::default());
+        let mut h = harness(app);
+        assert!(h.query_by_label("Над чем работаем?").is_some());
+        assert!(h.query_by_label("25:00").is_some());
+        h.get_by_label("Старт").click();
+        h.run();
+        assert!(h.state().pomo().running);
+        assert!(h.query_by_label("Без задачи").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.run();
+        h.get_by_label("Пауза").click();
+        h.run();
+        assert!(!h.state().pomo().running);
+        h.get_by_label("Продолжить").click();
+        h.run();
+        h.get_by_label("Пропустить этап").click();
+        h.run();
+        assert!(h.state().pomo().phase.is_break());
+        h.get_by_label("Сбросить").click();
+        h.run();
+        assert_eq!(h.state().pomo().phase, crate::pomodoro::Phase::Idle);
+    }
+
+    #[test]
+    fn pomodoro_mini_card_flowtime_and_task() {
+        let mut c = crate::config::AppConfig::default();
+        c.pomodoro.enabled = true;
+        c.pomodoro.profile_id = "flowtime".into();
+        let (mut app, _k) = testkit::app_with("tasks-mini-flow", c, Default::default());
+        app.open_tasks(today());
+        app.act(Action::FocusTask("Чтение".into()));
+        app.act(Action::Pomodoro(crate::pomodoro::Cmd::Reset));
+        let mut h = harness(app);
+        assert!(h.query_by_label("00:00").is_some());
+        // после сброса задача остаётся и показывается вместо подсказки
+        assert!(h.query_by_label("Чтение").is_some());
+        // таймер выключен — мини-карточки нет
+        h.state_mut().cfg.pomodoro.enabled = false;
+        h.run();
+        assert!(h.query_by_label("Старт").is_none());
+    }
+
+    #[test]
+    fn planner_board_schedules_completes_exports_and_restores() {
+        let (mut app, _k) = testkit::app("planner-board");
+        let d = today() + Duration::days(2);
+        app.open_tasks(d);
+        let mut h = testkit::harness(app, [1280.0, 820.0], |ui, app| {
+            show(ui.ctx(), app, &mut true);
+        });
+        h.get_by_label("Дела дня");
+        h.get_by_label("Доска").click();
+        h.run();
+        type_into(&mut h, QUICK, "Проект 3 ч !high");
+        press(&mut h, egui::Key::Enter);
+        assert_eq!(notes(&h, d)[0].stage, Some(tasks::Stage::Backlog));
+        for expected in planner::Lane::ALL.into_iter().skip(1) {
+            h.get_by_label("→").click();
+            h.run();
+            let n = &notes(&h, d)[0];
+            assert_eq!(planner::Lane::of(n, d), expected);
+            assert_eq!((n.time.as_deref(), n.end_time.as_deref()), (Some("10:00"), Some("13:00")));
+        }
+        h.get_by_label(".ics").click();
+        h.run();
+        let dir = h.state().data_dir().join("exports");
+        let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        assert!(std::fs::read_to_string(file).unwrap().contains("SUMMARY:Проект"));
+        h.get_by_label("Открыть папку");
+        h.get_by_label("←").click();
+        h.run();
+        assert!(!notes(&h, d)[0].done);
+        h.get_by_label("×").click();
+        h.run();
+        assert!(notes(&h, d).is_empty());
+        h.get_by_label("Отменить").click();
+        h.run();
+        assert_eq!(notes(&h, d)[0].stage, Some(tasks::Stage::Active));
+        h.get_by_label("Часовые пояса").click();
+        h.run();
+        h.get_by_label("Рабочий день");
+    }
+
+    #[test]
+    fn planner_undo_and_restore_new_meeting() {
+        let (mut app, _k) = testkit::app("planner-undo");
+        app.open_tasks(today());
+        let mut h = harness(app);
+        type_into(&mut h, QUICK, "Созвон с @Петей завтра 15:00 45 мин по Берлину !high — повестка");
+        press(&mut h, egui::Key::Enter);
+        let original = h.state().notes.clone();
+        let n = &original.values().next().unwrap()[0];
+        assert_eq!(n.duration_minutes, Some(45));
+        h.get_by_label("Отменить").click();
+        h.run();
+        assert!(h.state().notes.is_empty());
+        h.get_by_label("Вернуть").click();
+        h.run();
+        assert_eq!(h.state().notes, original);
+    }
+
+    #[test]
+    fn changing_days_while_editing_keeps_the_schedule_available() {
+        let d = today();
+        let mut data = tasks::NotesData::default();
+        tasks::add(&mut data, d, note("Отчёт"));
+        let (mut app, _k) = testkit::app_with("planner-edit-day", Default::default(), data);
+        app.open_tasks(d);
+        let mut h = harness(app);
+        h.get_by_label("Изменить").click();
+        h.run();
+        h.get_by_label("Сохранить");
+        h.get_by_label(&cal::long_date(d + Duration::days(1), false)).click();
+        h.run();
+        h.get_by_label("Расписание");
+        h.get_by_label("Сегодня").click();
+        h.run();
+        h.get_by_label("Сохранить");
+    }
+
+    #[test]
+    fn planner_compact_schedule_and_calendar_modes() {
+        let (mut app, _k) = testkit::app("planner-modes");
+        app.open_tasks(today());
+        let mut h = harness(app);
+        for mode in ["Год", "Неделя", "Месяц", "Расписание", "Расписание"] {
+            h.get_by_label(mode).click();
+            h.run();
+        }
+        h.get_by_label("Заметок на этот день нет");
+    }
 
     #[test]
     fn quick_add_parses_the_phrase_and_shows_the_day() {

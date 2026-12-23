@@ -31,7 +31,7 @@ pub struct Snapshot {
 pub struct AgendaItem {
     pub id: String,
     pub local: bool,
-    /// День, в котором пункт показан
+    /// Дата экземпляра для doneOn и excludedDates. У серии с поясом это дата в поясе серии.
     pub date: NaiveDate,
     /// Для локальных задач: id и дата, под которой задача хранится (у повторов — начало серии)
     pub note_id: Option<String>,
@@ -127,10 +127,30 @@ pub fn note_done_on(n: &Note, day: NaiveDate) -> bool {
     }
 }
 
-fn note_item(day: NaiveDate, n: &Note, base: NaiveDate, detect_links: bool) -> AgendaItem {
-    let start = time_on_day(day, n.time.as_deref());
-    // задача со временем, но без конца считается длящейся 30 минут
-    let end = time_on_day(day, n.end_time.as_deref()).or(start.map(|s| s + Duration::minutes(30)));
+/// В файле сохранён первый старт по часам Windows. Правило применяем к дате и времени
+/// исходного города, иначе понедельник в Токио может оказаться воскресеньем в Европе.
+fn series_origin(n: &Note, base: NaiveDate) -> Option<(chrono_tz::Tz, NaiveDateTime)> {
+    n.repeat?;
+    let zone = n.repeat_zone.as_ref()?.parse().ok()?;
+    let start = time_on_day(base, n.time.as_deref())?;
+    Some((zone, crate::planner::convert(start, crate::planner::system(), zone)?))
+}
+
+pub(crate) fn note_item(day: NaiveDate, n: &Note, base: NaiveDate, detect_links: bool) -> AgendaItem {
+    let (start, end) = if let Some((zone, origin)) = series_origin(n, base) {
+        use chrono::TimeZone;
+        let instant = zone.from_local_datetime(&day.and_time(origin.time())).earliest();
+        let minutes = n.duration_minutes.map(i64::from).or_else(|| {
+            Some((time_on_day(base, n.end_time.as_deref())? - time_on_day(base, n.time.as_deref())?).num_minutes())
+        }).unwrap_or(30);
+        let local = crate::planner::system();
+        (instant.map(|v| v.with_timezone(&local).naive_local()),
+         instant.map(|v| (v + Duration::minutes(minutes)).with_timezone(&local).naive_local()))
+    } else {
+        let start = time_on_day(day, n.time.as_deref());
+        let end = time_on_day(day, n.end_time.as_deref()).or_else(|| start.map(|s| s + Duration::minutes(i64::from(n.duration_minutes.unwrap_or(30)))));
+        (start, end)
+    };
     let description = n.description.clone().unwrap_or_default();
     AgendaItem {
         id: format!("local:{}:{}", date_key(day), n.id),
@@ -199,7 +219,24 @@ pub fn items_for_day(snap: &Snapshot, local_enabled: bool, detect_links: bool, d
                 break; // ключи идут по возрастанию дат
             }
             for n in list {
-                if occurs_on(n.repeat, base, day) && (n.excluded_dates.is_empty() || !n.excluded_dates.contains(&date_key(day))) {
+                if n.stage == Some(crate::tasks::Stage::Backlog) {
+                    continue;
+                }
+                let included = |first, d| occurs_on(n.repeat, first, d)
+                    && (n.excluded_dates.is_empty() || !n.excluded_dates.contains(&date_key(d)));
+                if let Some((zone, origin)) = series_origin(n, base) {
+                    // Полдень даёт центральную дату. Проверяем соседние даты на случай перевода часов.
+                    let noon = day.and_hms_opt(12, 0, 0).unwrap();
+                    let center = crate::planner::convert(noon, crate::planner::system(), zone).unwrap_or(noon).date();
+                    for d in [center - Duration::days(1), center, center + Duration::days(1)] {
+                        if included(origin.date(), d) {
+                            let item = note_item(d, n, base, detect_links);
+                            if item.start.is_some_and(|s| s.date() == day) {
+                                out.push(item);
+                            }
+                        }
+                    }
+                } else if included(base, day) {
                     out.push(note_item(day, n, base, detect_links));
                 }
             }
@@ -257,6 +294,19 @@ pub fn agenda_days(snap: &Snapshot, local_enabled: bool, detect_links: bool, fro
     out
 }
 
+/// «Ближайшие»: до `limit` дней из 30 следующих за сегодняшним (кроме выбранного), где есть открытые разовые дела.
+pub fn upcoming(snap: &Snapshot, today: NaiveDate, selected: NaiveDate, limit: usize) -> Vec<(NaiveDate, Vec<AgendaItem>)> {
+    (1..=30)
+        .map(|i| today + Duration::days(i))
+        .filter(|d| *d != selected)
+        .filter_map(|d| {
+            let open: Vec<AgendaItem> = items_for_day(snap, true, false, d).into_iter().filter(|i| !i.done && i.repeat.is_none()).collect();
+            (!open.is_empty()).then_some((d, open))
+        })
+        .take(limit)
+        .collect()
+}
+
 pub fn horizon_days(h: &str) -> u32 {
     match h {
         "today" => 1,
@@ -278,7 +328,7 @@ pub fn overdue_items(snap: &Snapshot, local_enabled: bool, today: NaiveDate, day
             continue;
         }
         for n in list {
-            if n.repeat.is_none() && !n.done {
+            if n.stage != Some(crate::tasks::Stage::Backlog) && n.repeat.is_none() && !n.done {
                 out.push(AgendaItem { overdue: true, ..note_item(base, n, base, false) });
             }
         }
@@ -459,6 +509,30 @@ mod tests {
         assert_eq!(titles(&o), vec!["Важное", "Вчера"]);
         assert!(o.iter().all(|i| i.overdue));
         assert!(overdue_items(&s, false, today, 30).is_empty());
+    }
+
+    #[test]
+    fn upcoming_skips_selected_done_and_repeats() {
+        let today = d(2026, 12, 18);
+        let mut done = note("d", "Сделано", None, None);
+        done.done = true;
+        let mut rep = note("r", "Повтор", None, None);
+        rep.repeat = Some(Repeat::Daily);
+        let s = snap(vec![
+            (today, note("t", "Сегодня", None, None)),
+            (d(2026, 12, 19), note("a", "Завтра", None, None)),
+            (d(2026, 12, 20), done),
+            (d(2026, 12, 20), rep),
+            (d(2026, 12, 21), note("b", "Выбранный", None, None)),
+            (d(2026, 12, 22), note("c", "Потом", None, None)),
+            (d(2026, 12, 23), note("e", "Ещё", None, None)),
+            (d(2027, 2, 1), note("f", "Далеко", None, None)),
+        ]);
+        let up = upcoming(&s, today, d(2026, 12, 21), 4);
+        let days: Vec<NaiveDate> = up.iter().map(|(day, _)| *day).collect();
+        assert_eq!(days, vec![d(2026, 12, 19), d(2026, 12, 22), d(2026, 12, 23)]);
+        assert_eq!(titles(&up[0].1), vec!["Завтра"]);
+        assert_eq!(upcoming(&s, today, today, 1).len(), 1);
     }
 
     #[test]

@@ -554,6 +554,7 @@ pub struct CalendarCfg {
     /// Список дел выбранного дня под сеткой месяца
     pub show_day_list: bool,
     pub production: Production,
+    pub work: crate::planner::Workday,
 }
 
 /// Производственный календарь: праздники, переносы и сокращённые дни (isdayoff.ru; другие страны — Nager.Date).
@@ -577,7 +578,7 @@ impl Default for Production {
 
 impl Default for CalendarCfg {
     fn default() -> Self {
-        Self { show_week_numbers: true, show_adjacent: true, local_enabled: true, sources: vec![], sync_minutes: 30, show_day_list: true, production: Production::default() }
+        Self { show_week_numbers: true, show_adjacent: true, local_enabled: true, sources: vec![], sync_minutes: 30, show_day_list: true, production: Production::default(), work: Default::default() }
     }
 }
 
@@ -773,6 +774,7 @@ impl AppConfig {
                 s.id = format!("cal-{i}");
             }
         }
+        self.calendar.work.normalize();
         self.calendar.sync_minutes = self.calendar.sync_minutes.clamp(5, 24 * 60);
         let cm = &mut self.compact;
         cm.zones.retain(|z| z.time_zone == "local" || crate::timecore::is_valid_zone(&z.time_zone));
