@@ -10,7 +10,8 @@ mod planner_ui;
 mod editor;
 mod timeline;
 mod zones;
-use planner_ui::{Span, Tab};
+use planner_ui::Span;
+use crate::navigation::Page;
 use crate::planner;
 use crate::tasks::{self, Note, Repeat};
 use crate::theme::{alpha, M3};
@@ -20,7 +21,6 @@ use egui::{pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Fra
 
 #[derive(Default)]
 pub struct TasksUi {
-    raise: bool,
     plan: planner_ui::State,
     zones: zones::State,
     /// Строка быстрого ввода
@@ -51,27 +51,7 @@ enum Undo {
 }
 
 impl TasksUi {
-    fn select_tab(&mut self, tab: Tab) {
-        self.plan.tab = tab;
-        self.deleting = None;
-        self.plan.message.clear();
-        self.plan.export = None;
-    }
-
-    pub fn navigate(&mut self, destination: crate::navigation::Destination) {
-        use crate::navigation::Destination;
-        self.raise = true;
-        match destination {
-            Destination::Calendar => self.select_tab(Tab::Day),
-            Destination::Board => self.select_tab(Tab::Board),
-            Destination::Zones => self.select_tab(Tab::Zones),
-            Destination::Planner | Destination::Settings => {}
-        }
-    }
-
     pub fn focus(&mut self) {
-        self.raise = true;
-        self.plan.tab = Tab::Day;
         self.plan.compact_plan = false;
         self.focus_input = true;
     }
@@ -185,16 +165,16 @@ fn clean_time(s: &str) -> Option<String> {
 pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
     let (rgba, w, h) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
     let builder = ViewportBuilder::default()
-        .with_title(t("Календарь — Windows Time Widget"))
-        .with_inner_size([1260.0, 782.0])
+        .with_title(crate::navigation::title())
+        .with_inner_size([1260.0, app.hooks.settings_height.unwrap_or(782.0)])
         .with_min_inner_size([780.0, 520.0])
         .with_icon(egui::IconData { rgba, width: w, height: h });
     let mut st = app.take_tasks_ui();
-    crate::app::show_child(ctx, ViewportId::from_hash_of("tasks"), builder, |ui, _class| {
+    crate::app::show_child(ctx, ViewportId::from_hash_of("workspace"), builder, |ui, _class| {
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             *open = false;
         }
-        crate::navigation::focus_window(ui, &mut st.raise);
+        crate::navigation::focus_window(ui, &mut app.workspace.raise);
         window(ui, app, &mut st);
     });
     app.put_tasks_ui(st);
@@ -235,7 +215,7 @@ fn select_day(app: &mut App, d: NaiveDate) {
 
 fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
     let m = app.m3().clone();
-    if st.plan.tab == Tab::Day && !ui.ctx().egui_wants_keyboard_input() {
+    if app.workspace.page() == Page::Day && !ui.ctx().egui_wants_keyboard_input() && !ui.input(|i| i.modifiers.alt) {
         let today = chrono::Utc::now().with_timezone(&app.cfg.calendar.work.zone()).date_naive();
         let key = ui.input(|i| NAV_KEYS.into_iter().find(|k| i.key_pressed(*k)));
         if let Some(d) = key.and_then(|k| key_move(app.selected, today, k)) {
@@ -244,8 +224,17 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
     }
     Frame::new().fill(m.surface).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
+        let before = app.workspace.page();
         planner_ui::nav(ui, app, st, &m);
-        if st.plan.tab == Tab::Day {
+        if app.workspace.page() != before {
+            st.deleting = None;
+            ui.ctx().request_repaint();
+        }
+        if app.workspace.in_settings() {
+            crate::settings::content(ui, app);
+            return;
+        }
+        if app.workspace.page() == Page::Day {
             let sidebar = if ui.available_width() < 980.0 { 255.0 } else { 310.0 };
             egui::Panel::left("grid")
                 .exact_size(sidebar)
@@ -268,7 +257,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
                 });
         }
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(18))).show(ui, |ui| {
-            if st.plan.tab == Tab::Zones {
+            if app.workspace.page() == Page::Zones {
                 zones::show(ui, app, &mut st.zones, &m);
                 return;
             }
@@ -288,7 +277,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
             }
             undo_bar(ui, app, st, &m);
             planner_ui::status(ui, app, st, &m);
-            if st.plan.tab == Tab::Board {
+            if app.workspace.page() == Page::Board {
                 planner_ui::board(ui, app, st, &m);
             } else {
                 day(ui, app, st, &m)
@@ -658,7 +647,7 @@ fn quick_add(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         resp.request_focus();
     }
     // Явные даты («завтра», «через неделю») считаем от сегодняшнего дня.
-    let parsed = (!st.input.trim().is_empty()).then(|| planner::parse(&st.input, selected, zone, chrono::Utc::now(), st.plan.tab == Tab::Board));
+    let parsed = (!st.input.trim().is_empty()).then(|| planner::parse(&st.input, selected, zone, chrono::Utc::now(), app.workspace.page() == Page::Board));
     if let Some(entry) = &parsed {
         let p = &entry.task;
         let mut hint = vec![];
@@ -702,7 +691,7 @@ fn quick_add(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
             match planner_ui::create(app, entry) {
                 Ok((base, note, display)) => {
                     if note.stage == Some(tasks::Stage::Backlog) {
-                        st.plan.tab = Tab::Board;
+                        app.workspace.visit(Page::Board);
                     }
                     st.undo = Some(Undo::Added(base, note.clone()));
                     tasks::add(&mut app.notes, base, note);
@@ -975,7 +964,7 @@ mod ui_tests {
         testkit::harness(app, [1000.0, 800.0], |ui, app| {
             let mut open = true;
             show(ui.ctx(), app, &mut open);
-            app.tasks_open_flag_for_test(open);
+            app.workspace_open_flag_for_test(open);
         })
     }
 
@@ -1374,7 +1363,44 @@ mod ui_tests {
     }
 
     #[test]
-    fn planner_links_keep_the_date_and_draft_while_switching_windows() {
+    fn workspace_history_tracks_sections_and_settings_without_losing_the_date() {
+        let (mut app, _k) = testkit::app("workspace-history");
+        let day = today() + Duration::days(3);
+        app.open_tasks(day);
+        let mut h = harness(app);
+        let click = |h: &mut Harness<'static, App>, label: &str| {
+            h.get_by_label(label).click();
+            h.run();
+        };
+        click(&mut h, "Доска");
+        click(&mut h, "Настройки");
+        assert!(h.query_by_label("Бэклог").is_none());
+        h.get(by().role(Role::Tab).label("Часы")).click();
+        h.run();
+        click(&mut h, "Тема");
+        assert_eq!(h.state().workspace.page(), Page::Settings(3));
+        click(&mut h, "Назад");
+        assert_eq!(h.state().workspace.page(), Page::Settings(2));
+        click(&mut h, "Сравнить время");
+        h.get_by_label("Мои города");
+        assert!(h.query_by_label("Сравнить время").is_none());
+        click(&mut h, "Назад");
+        click(&mut h, "Вперёд");
+        assert_eq!(h.state().workspace.page(), Page::Zones);
+        click(&mut h, "Календарь и задачи");
+        h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowLeft);
+        h.run();
+        assert_eq!(h.state().workspace.page(), Page::Zones);
+        h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::ArrowRight);
+        h.run();
+        assert_eq!(h.state().workspace.page(), Page::Day);
+        assert_eq!(h.state().selected, day);
+        click(&mut h, "Настройки");
+        assert_eq!(h.state().workspace.page(), Page::Settings(2));
+    }
+
+    #[test]
+    fn planner_links_keep_the_date_and_draft_while_switching_pages() {
         use crate::navigation::Destination;
         let (mut app, _k) = testkit::app("planner-links");
         let day = today() + Duration::days(4);
@@ -1391,7 +1417,7 @@ mod ui_tests {
         h.state_mut().navigate(Destination::Planner);
         h.run();
         let st = h.state_mut().take_tasks_ui();
-        assert_eq!(st.plan.tab, Tab::Board);
+        assert_eq!(h.state().workspace.page(), Page::Board);
         assert_eq!(st.input, "Незавершённая встреча");
         assert_eq!(h.state().selected, day);
         h.state_mut().put_tasks_ui(st);
@@ -1400,7 +1426,7 @@ mod ui_tests {
         h.get_by_label("Мои города");
         h.state_mut().act(Action::Navigate(Destination::Calendar));
         h.run();
-        assert_eq!(h.state_mut().take_tasks_ui().plan.tab, Tab::Day);
+        assert_eq!(h.state().workspace.page(), Page::Day);
     }
 
     #[test]

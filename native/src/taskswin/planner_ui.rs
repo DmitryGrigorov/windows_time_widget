@@ -13,17 +13,8 @@ pub(super) enum Span {
     Week,
 }
 
-#[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
-pub(super) enum Tab {
-    #[default]
-    Day,
-    Board,
-    Zones,
-}
-
 #[derive(Default)]
 pub(super) struct State {
-    pub tab: Tab,
     pub span: Span,
     pub message: String,
     pub export: Option<std::path::PathBuf>,
@@ -52,34 +43,35 @@ pub(super) fn nav(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding = vec2(13.0, 8.0);
                 use crate::navigation::{button, Destination};
-                let narrow = ui.available_width() < 850.0;
-                let compact_settings = ui.available_width() < 1050.0;
-                for (tab, dest) in [
-                    (Tab::Day, Destination::Calendar),
-                    (Tab::Board, Destination::Board),
-                    (Tab::Zones, Destination::Zones),
+                let narrow = ui.available_width() < 995.0;
+                let compact = ui.available_width() < 790.0;
+                app.workspace.history_buttons(ui, m);
+                ui.separator();
+                let page = app.workspace.page();
+                for (active, dest) in [
+                    (page == Page::Day, Destination::Calendar),
+                    (page == Page::Board, Destination::Board),
+                    (page == Page::Zones, Destination::Zones),
+                    (app.workspace.in_settings(), Destination::Settings),
                 ] {
-                    let active = st.plan.tab == tab;
-                    if button(ui, m, dest.glyph(), dest.label(), narrow && !active, Some(active)) {
-                        st.select_tab(tab);
+                    let icon_only = !active && (compact || (narrow && dest != Destination::Calendar));
+                    if button(ui, m, dest.glyph(), dest.label(), icon_only, Some(active)) {
+                        app.workspace.go(dest);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let settings = Destination::Settings;
-                    if button(ui, m, settings.glyph(), settings.label(), compact_settings, None) {
-                        app.navigate(settings);
-                        ui.ctx().request_repaint_of(ViewportId::ROOT);
-                    }
                     crate::navigation::theme_switch(ui, app, m);
                     if button(ui, m, '\u{E737}', t("Показать виджет"), true, None) {
                         app.reveal_widget(ui.ctx());
                     }
-                    ui.separator();
-                    if zones::chooser(ui, app, &mut st.zones, st.plan.tab == Tab::Zones) {
-                        st.select_tab(Tab::Zones);
-                    }
-                    if ui.available_width() > 120.0 {
-                        ui.label(RichText::new(t("Рабочий пояс")).size(12.0).color(m.on_surface_variant));
+                    if !app.workspace.in_settings() {
+                        ui.separator();
+                        if zones::chooser(ui, app, &mut st.zones, app.workspace.page() == Page::Zones) {
+                            app.workspace.visit(Page::Zones);
+                        }
+                        if ui.available_width() > 115.0 {
+                            ui.label(RichText::new(t("Рабочий пояс")).size(12.0).color(m.on_surface_variant));
+                        }
                     }
                 });
             });
@@ -385,7 +377,7 @@ fn show_card(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, card: &Card, 
                 if lane != Lane::Backlog {
                     select_day(app, date);
                 }
-                st.plan.tab = Tab::Day;
+                app.workspace.visit(Page::Day);
                 editor::open(app, st, &item);
             }
             ui.horizontal_wrapped(|ui| {
@@ -426,7 +418,7 @@ fn show_card(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3, card: &Card, 
                     .clicked()
             {
                 select_day(app, date);
-                st.plan.tab = Tab::Day;
+                app.workspace.visit(Page::Day);
                 st.plan.compact_plan = false;
             }
             if !item.done && app.cfg.pomodoro.enabled {

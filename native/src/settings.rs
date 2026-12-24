@@ -1,24 +1,22 @@
-//! Окно настроек: второе окно в том же процессе (immediate viewport). Слева — меню вкладок по группам
+//! Раздел настроек в общей рабочей области. Слева — меню вкладок по группам
 //! «Главное / Функции / Внешность», справа — секции выбранной вкладки. Изменения применяются сразу.
 use crate::app::App;
 use crate::cities::city_name;
 use crate::config::{AppConfig, ClockEntry};
 use crate::fonts::{self, weight_family, WEIGHTS};
 use crate::i18n::{t, tv};
-use crate::platform;
+use crate::navigation::Page;
 use crate::presets::GLASS_PRESETS;
 use crate::theme::{alpha, parse_hex, to_hex, M3, SEED_PRESETS};
 use crate::timecore as tc;
 use egui::{
     pos2, vec2, Align, Align2, Button, Color32, ComboBox, CornerRadius, FontId, Frame, Layout, Margin, RichText, ScrollArea, Sense, Slider, Stroke,
-    TextEdit, Ui, ViewportBuilder, ViewportId,
+    TextEdit, Ui,
 };
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct SettingsUi {
-    pub(crate) raise: bool,
-    tab: usize,
     /// Поиск города для добавления
     zone_query: String,
     /// Поиск основного пояса
@@ -43,10 +41,6 @@ pub struct SettingsUi {
 }
 
 impl SettingsUi {
-    pub fn with_tab(tab: usize) -> Self {
-        Self { tab: tab_alias(tab.min(TABS.len() - 1)), ..Default::default() }
-    }
-
     /// Настройки сброшены не из окна настроек (меню правой кнопки): поле шрифта показывает новое значение.
     /// Тестам: поставить (Some) или прочитать (None) черновик поля шрифта.
     #[cfg(test)]
@@ -259,7 +253,8 @@ const TABS: [(char, &str, &str); 8] = [
 ];
 /// Вкладка «Вид» (6) была отдельной, но её содержимое — раздел «Где показывать виджет» на «Системе», а в меню слева
 /// её нет: `--settings 6` открывал страницу без пункта в меню. Теперь номер 6 ведёт на «Систему».
-fn tab_alias(tab: usize) -> usize {
+pub(crate) fn tab_alias(tab: usize) -> usize {
+    let tab = tab.min(TABS.len() - 1);
     if tab == 6 {
         1
     } else {
@@ -270,22 +265,9 @@ fn tab_alias(tab: usize) -> usize {
 /// Меню слева — три группы; в группе — номера вкладок из `TABS`.
 const GROUPS: [(&str, &[usize]); 3] = [("Главное", &[0, 1]), ("Функции", &[5, 2, 7]), ("Внешность", &[3, 4])];
 
-pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
-    let (rgba, w, h) = platform::icon_rgba(include_bytes!("../assets/icon.png"));
-    let builder = ViewportBuilder::default()
-        .with_title(t("Windows Time Widget — Настройки"))
-        // высоту можно задать для проверки снимком (WCW_SETTINGS_HEIGHT), чтобы видеть вкладку целиком
-        .with_inner_size([1040.0, app.hooks.settings_height.unwrap_or(740.0)])
-        .with_min_inner_size([860.0, 520.0])
-        .with_icon(egui::IconData { rgba, width: w, height: h });
+pub(crate) fn content(ui: &mut Ui, app: &mut App) {
     let mut st = app.take_settings();
-    crate::app::show_child(ctx, ViewportId::from_hash_of("settings"), builder, |ui, _class| {
-        if ui.ctx().input(|i| i.viewport().close_requested()) {
-            *open = false;
-        }
-        crate::navigation::focus_window(ui, &mut st.raise);
-        window(ui, app, &mut st);
-    });
+    window(ui, app, &mut st);
     app.put_settings(st);
 }
 
@@ -293,9 +275,10 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
     let m = app.m3().clone();
     Frame::new().fill(m.surface).show(ui, |ui| {
         ui.set_min_size(ui.available_size());
-        egui::Panel::left("rail").exact_size(212.0).resizable(false).frame(Frame::new().fill(m.surface_container).inner_margin(Margin { left: 10, right: 10, top: 14, bottom: 12 })).show(ui, |ui| rail(ui, app, st, &m));
+        egui::Panel::left("rail").exact_size(212.0).resizable(false).frame(Frame::new().fill(m.surface_container).inner_margin(Margin { left: 10, right: 10, top: 14, bottom: 12 })).show(ui, |ui| rail(ui, app, &m));
+        let tab = app.workspace.settings_tab();
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface)).show(ui, |ui| {
-            let mut area = ScrollArea::vertical().id_salt(("settings", st.tab)).auto_shrink([false, false]);
+            let mut area = ScrollArea::vertical().id_salt(("settings", tab)).auto_shrink([false, false]);
             // WCW_SETTINGS_SCROLL=<px> — открыть вкладку прокрученной (снимки для README: низ длинной вкладки)
             if let Some(off) = app.hooks.settings_scroll {
                 area = area.vertical_scroll_offset(off);
@@ -312,11 +295,10 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                         ui.set_width(w);
                         ui.set_max_width(w);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(t(TABS[st.tab].2)).size(24.0));
+                            ui.label(RichText::new(t(TABS[tab].2)).size(24.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                crate::navigation::theme_switch(ui, app, &m);
                                 use crate::navigation::{button, Destination};
-                                let links: &[(Destination, &str)] = match st.tab {
+                                let links: &[(Destination, &str)] = match tab {
                                     2 => &[(Destination::Zones, "Сравнить время")],
                                     5 => &[(Destination::Board, "Открыть доску"), (Destination::Calendar, "Открыть календарь")],
                                     _ => &[],
@@ -324,7 +306,8 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                                 let compact = ui.available_width() < 325.0;
                                 for &(dest, label) in links {
                                     if button(ui, &m, dest.glyph(), t(label), compact, None) {
-                                        app.navigate(dest);
+                                        app.workspace.go(dest);
+                                        ui.ctx().request_repaint();
                                     }
                                 }
                             });
@@ -349,7 +332,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                             ui.add(egui::Label::new(RichText::new(crate::i18n::tv("Настройки не сохраняются: нет доступа к файлу {p}", &[("p", &p)])).size(13.0).color(m.error)).wrap());
                             ui.add_space(8.0);
                         }
-                        match st.tab {
+                        match tab {
                             0 => home_tab(ui, app, st, &m),
                             1 => system_tab(ui, app, st, &m),
                             2 => clocks_tab(ui, app, st, &m),
@@ -367,20 +350,8 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
 }
 
 /// Меню вкладок по группам, внизу — язык интерфейса и версия.
-fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
+fn rail(ui: &mut Ui, app: &mut App, m: &M3) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    use crate::navigation::{button, Destination};
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let planner = Destination::Planner;
-        if button(ui, m, planner.glyph(), planner.label(), false, None) {
-            app.navigate(planner);
-        }
-        if button(ui, m, ic::WINDOW, t("Показать виджет"), true, None) {
-            app.reveal_widget(ui.ctx());
-        }
-    });
-    ui.add_space(6.0);
     ScrollArea::vertical().id_salt("settings-nav").max_height((ui.available_height() - 84.0).max(100.0)).auto_shrink([false, true]).show(ui, |ui| {
         for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
             if gi > 0 {
@@ -392,7 +363,7 @@ fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
             });
             for &i in tabs.iter() {
                 let (glyph, label, _) = TABS[i];
-                let sel = st.tab == i;
+                let sel = app.workspace.settings_tab() == i;
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, t(label)));
                 let col = if sel { m.on_secondary_container } else { m.on_surface_variant };
@@ -405,7 +376,7 @@ fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
                 let font = if sel { FontId::new(14.5, fonts::ui_bold()) } else { FontId::proportional(14.5) };
                 ui.painter().text(pos2(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, t(label), font, col);
                 if resp.clicked() {
-                    st.tab = i;
+                    app.workspace.visit(Page::Settings(i));
                 }
             }
         }
@@ -1220,7 +1191,7 @@ fn pomodoro_tab(ui: &mut Ui, app: &mut App, m: &M3) {
         });
     });
     // вопрос — поверх окна настроек, а не где-то за ним
-    if clear && app.os.confirm(app.os.find_window(&t("Windows Time Widget — Настройки")), &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
+    if clear && app.os.confirm(app.os.find_window(&crate::navigation::title()), &t("Очистить историю"), &t("Удалить всю историю сессий фокуса? Это нельзя отменить.")) {
         app.clear_pomo_history();
     }
 }
@@ -1617,11 +1588,11 @@ mod ui_tests {
     fn open(name: &str, cfg: AppConfig, tab: usize) -> (H, Kit) {
         let (mut app, kit) = testkit::app_with(name, cfg, Default::default());
         app.hooks.settings_height = Some(3600.0);
-        app.put_settings(SettingsUi::with_tab(tab));
+        app.workspace.visit(Page::Settings(tab_alias(tab)));
         let h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
             let mut open = true;
-            show(ui.ctx(), app, &mut open);
-            app.settings_open_flag_for_test(open);
+            crate::taskswin::show(ui.ctx(), app, &mut open);
+            app.workspace_open_flag_for_test(open);
         });
         (h, kit)
     }
@@ -1725,13 +1696,17 @@ mod ui_tests {
         let saved = AppConfig::from_json(&cfg(&h).to_json()).unwrap();
         assert_eq!(saved.theme.mode, cfg(&h).theme.mode);
         assert_eq!(saved.theme.seed_color, seed);
-        click(&mut h, "Планировщик");
-        assert!(h.state().tasks_open_for_test());
-        for (tab, label) in [("Часы", "Сравнить время"), ("Календарь", "Открыть доску"), ("Календарь", "Открыть календарь")] {
-            h.state_mut().tasks_open_flag_for_test(false);
+        for (tab, label, page) in [
+            ("Часы", "Сравнить время", Page::Zones),
+            ("Календарь", "Открыть доску", Page::Board),
+            ("Календарь", "Открыть календарь", Page::Day),
+        ] {
             click_role(&mut h, Role::Tab, tab);
+            let from = h.state().workspace.page();
             click(&mut h, label);
-            assert!(h.state().tasks_open_for_test());
+            assert_eq!(h.state().workspace.page(), page);
+            click(&mut h, "Назад");
+            assert_eq!(h.state().workspace.page(), from);
         }
     }
 
@@ -1749,12 +1724,12 @@ mod ui_tests {
         // выбранный язык повторно не применяется
         click(&mut h, "EN");
         assert_eq!(k.os.count("lang"), 1);
-        assert_eq!(SettingsUi::with_tab(99).tab, TABS.len() - 1);
+        assert_eq!(tab_alias(99), TABS.len() - 1);
         // бывшая вкладка «Вид» — на «Системе», где этот раздел и есть (и подсвечен её пункт меню)
-        assert_eq!(SettingsUi::with_tab(6).tab, 1);
+        assert_eq!(tab_alias(6), 1);
         // каждая вкладка, которую можно открыть, есть в меню слева
         for n in 0..TABS.len() {
-            let tab = SettingsUi::with_tab(n).tab;
+            let tab = tab_alias(n);
             assert!(GROUPS.iter().any(|g| g.1.contains(&tab)), "вкладка {n} → {tab} без пункта в меню");
         }
     }
@@ -1929,10 +1904,10 @@ mod ui_tests {
         app.prod.lock().unwrap().error = "нет сети".into();
         app.prod.lock().unwrap().no_data.insert("va".into());
         app.hooks.settings_height = Some(3600.0);
-        app.put_settings(SettingsUi::with_tab(5));
+        app.workspace.visit(Page::Settings(tab_alias(5)));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
             let mut open = true;
-            show(ui.ctx(), app, &mut open);
+            crate::taskswin::show(ui.ctx(), app, &mut open);
         });
         assert!(has(&h, "Загрузка…") && has(&h, "Ошибка: 404") && has(&h, "Событий: 3") && has(&h, "Ещё не загружался") && has(&h, "Выключен"));
         let c0 = cfg(&h).calendar.clone();
@@ -2211,10 +2186,10 @@ mod ui_tests {
         app.update.lock().unwrap().error = "нет сети".into();
         app.hooks.settings_height = Some(3600.0);
         app.save_failed = true;
-        app.put_settings(SettingsUi::with_tab(1));
+        app.workspace.visit(Page::Settings(tab_alias(1)));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
             let mut open = true;
-            show(ui.ctx(), app, &mut open);
+            crate::taskswin::show(ui.ctx(), app, &mut open);
         });
         assert!(has(&h, "Настройки не сохраняются"));
         assert!(has(&h, "Сочетание занято другой программой"));
@@ -2330,10 +2305,10 @@ mod ui_tests {
         crate::tasks::add(&mut notes, today, crate::tasks::Note { id: "b".into(), text: "Готово".into(), done: true, ..Default::default() });
         let (mut app, _k) = testkit::app_with("set-pomo-tasks", c, notes);
         app.hooks.settings_height = Some(3600.0);
-        app.put_settings(SettingsUi::with_tab(7));
+        app.workspace.visit(Page::Settings(tab_alias(7)));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
             let mut open = true;
-            show(ui.ctx(), app, &mut open);
+            crate::taskswin::show(ui.ctx(), app, &mut open);
         });
         assert!(has(&h, "Задачи на сегодня"));
         assert!(!has(&h, "Готово"), "выполненные не показываются");
@@ -2357,10 +2332,10 @@ mod ui_tests {
         // и вчерашний фокус — столбик прошлого дня
         hist.push(crate::pomodoro::Session { start: now - 86_400_000, end: now - 86_400_000 + 1_500_000, ms: 25 * 60_000, title: String::new() });
         app.hooks.settings_height = Some(3600.0);
-        app.put_settings(SettingsUi::with_tab(7));
+        app.workspace.visit(Page::Settings(tab_alias(7)));
         let mut h = testkit::harness(app, [1300.0, 3800.0], |ui, app| {
             let mut open = true;
-            show(ui.ctx(), app, &mut open);
+            crate::taskswin::show(ui.ctx(), app, &mut open);
         });
         assert!(!has(&h, "Звуки"), "выключенный таймер — только переключатель");
         switch(&mut h, "Таймер Pomodoro в виджете");

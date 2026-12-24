@@ -104,9 +104,12 @@ Always on top (for the whole widget or for each separate card), Lock position, C
 Ghost (off / dim while the cursor is away / dim under the cursor, and how dim), Pomodoro, Do not disturb,
 Calendar and settings, and Reset. On the mini badge — "Mini badge in a column".
 
-**Moving between windows.** The three buttons below the expanded clocks open the planner, time comparison and settings.
-In Settings, **Planner** returns to the last planner tab. The Calendar and Clock pages also have shortcuts to specific tabs.
-The window icon in both windows brings the widget forward temporarily. Use the sun or moon to switch the entire app
+**One workspace.** The three shortcuts below the whole widget open the last planner page, time comparison or settings
+in the same window. In the separate cards layout they follow the clocks card. They move above the panel when there
+isn't enough room below and stay hidden in mini mode. The top bar switches between **Calendar and tasks**, **Board**, **Time zones** and **Settings**.
+The settings sidebar remembers the last section you visited. Use **Back** and **Forward** or `Alt+Left` and `Alt+Right`
+to retrace your steps, including visits to settings sections. The window icon brings the desktop widget forward
+temporarily. Use the sun or moon to switch the entire app
 between light and dark. Choose **Settings → Theme → System** to follow Windows again.
 
 **Settings.** Open **Home** to choose a layout and the blocks you want to see. Use the sidebar to adjust

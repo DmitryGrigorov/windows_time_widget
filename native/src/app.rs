@@ -342,7 +342,7 @@ pub struct App {
     started: Instant,
     pending_rescue: bool,
     settings: SettingsUi,
-    settings_open: bool,
+    pub(crate) workspace: crate::navigation::Workspace,
     /// Задачи пользователя (notes.json) и отложенная запись
     pub notes: NotesData,
     notes_save_at: Option<Instant>,
@@ -355,7 +355,6 @@ pub struct App {
     /// День, на который выделение сдвигается само в полночь
     today: NaiveDate,
     tasks_ui: TasksUi,
-    tasks_open: bool,
     /// Таймер Pomodoro и история сессий (pomodoro.json)
     pomo: crate::pomodoro::State,
     pomo_history: Vec<crate::pomodoro::Session>,
@@ -443,7 +442,9 @@ impl App {
         });
         app.config_blocked = config_blocked;
         app.notes_blocked = notes_blocked;
-        app.settings_open |= config_blocked || notes_blocked;
+        if config_blocked || notes_blocked {
+            app.navigate(crate::navigation::Destination::Settings);
+        }
         app
     }
 
@@ -501,8 +502,8 @@ impl App {
             last_size: egui::Vec2::ZERO,
             started: Instant::now(),
             pending_rescue: false,
-            settings: SettingsUi::with_tab(p.settings_tab.unwrap_or(0)),
-            settings_open: p.settings_tab.is_some(),
+            settings: SettingsUi::default(),
+            workspace: crate::navigation::Workspace::new(p.settings_tab, p.tasks_open),
             notes: p.notes,
             notes_save_at: None,
             selected: today,
@@ -511,7 +512,6 @@ impl App {
             cal_anim: None,
             today,
             tasks_ui: TasksUi::default(),
-            tasks_open: p.tasks_open,
             pomo: p.pomo.0.clone(),
             pomo_saved: p.pomo.0,
             pomo_history: p.pomo.1,
@@ -837,7 +837,7 @@ impl App {
                 TrayAction::Autostart => {
                     if let Err(e) = self.os.set_autostart(!self.os.autostart_enabled()) {
                         self.settings.notify(crate::i18n::tv("Не удалось изменить автозапуск. {e}", &[("e", &e)]));
-                        self.settings_open = true;
+                        self.navigate(crate::navigation::Destination::Settings);
                     }
                     self.os.tray(TrayCmd::Autostart(self.os.autostart_enabled()));
                 }
@@ -979,7 +979,6 @@ impl App {
         }
         painter.extend(scene.shapes);
         ui.painter().extend(btn_shapes);
-        clock_link_hints(ui, &scene.hits, &self.wm3);
         // Ручка внизу общей подложки (как у отдельных карточек): при «только за ручку» виджет тянется только за неё.
         // Она стоит в нижнем поле виджета (MARGIN), поэтому место под неё не нужно. У мини-бейджа ручки нет.
         let handle_only = self.cfg.window.drag_handle && self.eff.view.mode != "pill";
@@ -1037,6 +1036,25 @@ impl App {
                 (Some(action), _) => self.act(action),
                 (None, Some(p)) if !self.cfg.window.locked && !handle_only && area.contains(p) => ctx.send_viewport_cmd(ViewportCommand::StartDrag),
                 _ => {}
+            }
+        }
+        // Одна группа переходов за границей всей панели, независимо от раскладки её колонок.
+        if self.eff.view.mode != "pill" && self.eff.view.show_clocks
+            && (!self.eff.badges.clocks.on || self.expanded.contains(&crate::view_cards::Card::Clocks)) {
+            if let Some(anchor) = ctx.input(|i| i.viewport().outer_rect) {
+                let level = match self.window_level() {
+                    "desktop" => WindowLevel::AlwaysOnBottom,
+                    "normal" => WindowLevel::Normal,
+                    _ => WindowLevel::AlwaysOnTop,
+                };
+                let bar = crate::navigation::Shortcuts {
+                    anchor, level, opacity, scale: self.fit.clamp(0.85, 1.5),
+                    pass: through && !self.reveal_held(),
+                    work: self.os.work_area(self.hwnd).map(|w| w.map(|n| n / ctx.pixels_per_point())),
+                };
+                if let Some(dest) = bar.show(ctx, &self.wm3) {
+                    self.act(Action::Navigate(dest));
+                }
             }
         }
         // таймер отдельным окном рядом с виджетом
@@ -1139,9 +1157,13 @@ impl App {
             let handle = (!locked && handle_only).then(|| view::card_handle(size));
             let handle_col = if self.wm3.dark { egui::Color32::from_rgba_unmultiplied(255, 255, 255, 217) } else { egui::Color32::from_rgba_unmultiplied(0, 0, 0, 153) };
             let mut press = self.badge_press.filter(|b| b.0 == kind);
+            let mut clock_anchor = None;
             let mut wrong_size = false;
             crate::app::show_child(ctx, egui::ViewportId::from_hash_of(("card", kind.key())), builder, |ui, _class| {
                 let vctx = ui.ctx().clone();
+                if kind == Card::Clocks && !collapsed {
+                    clock_anchor = vctx.input(|i| i.viewport().outer_rect).map(|r| (r, vctx.pixels_per_point()));
+                }
                 let mut painter = ui.painter().clone();
                 if card_opacity < 1.0 {
                     painter.set_opacity(card_opacity);
@@ -1151,7 +1173,6 @@ impl App {
                 }
                 painter.extend(scene.shapes.clone());
                 ui.painter().extend(btn_shapes.clone());
-                clock_link_hints(ui, &scene.hits, &self.wm3);
                 let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let pointer = vctx.input(|i| i.pointer.interact_pos());
                 let inside = vctx.input(|i| i.pointer.has_pointer());
@@ -1221,6 +1242,16 @@ impl App {
                     }
                 }
             });
+            if let Some((anchor, ppp)) = clock_anchor {
+                let bar = crate::navigation::Shortcuts {
+                    anchor, level, opacity: card_opacity, scale: (zoom * self.eff.card_scale.clocks / 100.0).clamp(0.85, 1.5),
+                    pass: through && !self.reveal_held(),
+                    work: self.os.work_area(card_hwnd).map(|w| w.map(|n| n / ppp)),
+                };
+                if let Some(dest) = bar.show(ctx, &self.wm3) {
+                    actions.push(Action::Navigate(dest));
+                }
+            }
             if wrong_size && self.card_size_fix.get(&kind).is_none_or(|t| t.elapsed() > Duration::from_millis(500)) {
                 ctx.send_viewport_cmd_to(egui::ViewportId::from_hash_of(("card", kind.key())), ViewportCommand::InnerSize(size));
                 self.card_size_fix.insert(kind, Instant::now());
@@ -1409,15 +1440,10 @@ impl App {
         }
         self.track_position(&ctx);
         self.widget_ui(ui, &ctx, dimmed);
-        if self.settings_open {
-            let mut open = true;
-            crate::settings::show(&ctx, self, &mut open);
-            self.settings_open = open;
-        }
-        if self.tasks_open {
+        if self.workspace.open {
             let mut open = true;
             crate::taskswin::show(&ctx, self, &mut open);
-            self.tasks_open = open;
+            self.workspace.open = open;
         }
         // Напоминания: проверка раз в 10 секунд, карточки — в своём окне в углу экрана
         let n = &self.cfg.notifications;
@@ -1537,19 +1563,6 @@ fn show_child_dyn(ctx: &egui::Context, id: egui::ViewportId, builder: egui::View
     }
 }
 
-/// Подсказки для отрисованных вручную кнопок в обычном виджете и отдельных карточках.
-fn clock_link_hints(ui: &mut egui::Ui, hits: &[(egui::Rect, Action)], m: &M3) {
-    for (rect, action) in hits {
-        if let Action::Navigate(dest) = action {
-            let resp = ui.interact(*rect, ui.scope_id().with(("clock-link", dest)), egui::Sense::hover());
-            if resp.hovered() {
-                ui.painter().rect_filled(rect.shrink(2.0), 14, crate::theme::alpha(m.primary, 0.18));
-                resp.on_hover_text(dest.label());
-            }
-        }
-    }
-}
-
 /// Курсор над областью `r` (точки окна `hwnd`).
 fn cursor_over_rect(os: &dyn Os, ctx: &egui::Context, hwnd: isize, r: egui::Rect) -> bool {
     let ppp = ctx.pixels_per_point();
@@ -1581,13 +1594,8 @@ impl App {
         self.cal_anim.map_or((1.0, 0.0), |(at, dir)| ((at.elapsed().as_secs_f32() / 0.22).min(1.0), dir))
     }
     pub(crate) fn navigate(&mut self, destination: crate::navigation::Destination) {
-        if destination == crate::navigation::Destination::Settings {
-            self.settings_open = true;
-            self.settings.raise = true;
-        } else {
-            self.tasks_open = true;
-            self.tasks_ui.navigate(destination);
-        }
+        self.workspace.go(destination);
+        self.workspace.raise = true;
     }
 
     pub(crate) fn reveal_widget(&mut self, ctx: &egui::Context) {
@@ -1598,7 +1606,7 @@ impl App {
 
     pub fn open_tasks(&mut self, day: NaiveDate) {
         self.nav.apply(crate::calnav::Cmd::Select(day), self.today, &mut self.selected, &mut self.month);
-        self.tasks_open = true;
+        self.navigate(crate::navigation::Destination::Calendar);
         self.tasks_ui.focus();
     }
     /// Меню правой кнопки: строит `menu::build` по настройкам и тому, что сейчас на экране.
@@ -2079,19 +2087,16 @@ pub(crate) mod testkit {
 
     impl App {
         pub fn tasks_open_for_test(&self) -> bool {
-            self.tasks_open
+            self.workspace.open && !self.workspace.in_settings()
         }
-        pub fn tasks_open_flag_for_test(&mut self, open: bool) {
-            self.tasks_open = open;
+        pub fn workspace_open_flag_for_test(&mut self, open: bool) {
+            self.workspace.open = open;
         }
         pub fn pomo_history_for_test(&mut self) -> &mut Vec<crate::pomodoro::Session> {
             &mut self.pomo_history
         }
         pub fn settings_open_for_test(&self) -> bool {
-            self.settings_open
-        }
-        pub fn settings_open_flag_for_test(&mut self, open: bool) {
-            self.settings_open = open;
+            self.workspace.open && self.workspace.in_settings()
         }
     }
 
@@ -2246,7 +2251,7 @@ mod app_tests {
         *k.os.pressed.borrow_mut() = vec![0, 1, 2];
         h.step();
         assert_ne!(h.state().cfg.view.mode, mode, "следующий режим");
-        assert!(h.state().tasks_open);
+        assert!(h.state().tasks_open_for_test());
         assert!(h.state().pomo.running, "Pomodoro запущен");
         // выключенный Pomodoro горячей клавишей не запускается
         h.state_mut().cfg.pomodoro.enabled = false;
@@ -2353,11 +2358,11 @@ mod app_tests {
             h.step();
         };
         send(&mut h, TrayAction::Settings);
-        assert!(h.state().settings_open);
-        h.state_mut().settings_open = false;
+        assert!(h.state().settings_open_for_test());
+        h.state_mut().workspace.open = false;
         send(&mut h, TrayAction::Calendar);
-        assert!(h.state().tasks_open);
-        h.state_mut().tasks_open = false;
+        assert!(h.state().tasks_open_for_test());
+        h.state_mut().workspace.open = false;
         send(&mut h, TrayAction::Lock);
         assert!(h.state().cfg.window.locked);
         send(&mut h, TrayAction::ClickThrough);
@@ -2375,13 +2380,13 @@ mod app_tests {
         assert!(k.os.trays.borrow().contains(&TrayCmd::Autostart(true)));
         *k.os.autostart_err.borrow_mut() = Some("denied".into());
         send(&mut h, TrayAction::Autostart);
-        assert!(h.state().settings_open && k.os.autostart.get());
-        h.state_mut().settings_open = false;
+        assert!(h.state().settings_open_for_test() && k.os.autostart.get());
+        h.state_mut().workspace.open = false;
         // второй запуск программы показывает виджет и открывает настройки
         h.state_mut().widget_visible = false;
         k.signal.store(true, Ordering::Relaxed);
         h.step();
-        assert!(h.state().widget_visible && h.state().settings_open);
+        assert!(h.state().widget_visible && h.state().settings_open_for_test());
         // «Выход» записывает всё и выходит
         h.state_mut().cfg.language = "en".into();
         send(&mut h, TrayAction::Quit);
@@ -2471,28 +2476,25 @@ mod app_tests {
     }
 
     #[test]
-    fn clock_shortcuts_open_windows_without_dragging_or_changing_day() {
-        for (offset, settings) in [(-38.0, false), (0.0, false), (38.0, true)] {
-            let (mut app, _k) = with("app-clock-links", |c| {
-                c.view.mode = "month".into();
-                c.view.show_clocks = true;
-                c.view.show_calendar = false;
-                c.view.show_checklist = false;
-                c.pomodoro.enabled = false;
-                c.window.drag_handle = false;
-            });
+    fn clock_shortcuts_open_the_shared_workspace_without_changing_day() {
+        for (label, page) in [
+            ("Планировщик", crate::navigation::Page::Day),
+            ("Часовые пояса", crate::navigation::Page::Zones),
+            ("Настройки", crate::navigation::Page::Settings(0)),
+        ] {
+            let (mut app, _k) = testkit::app("app-clock-links");
             let selected = app.today + chrono::Duration::days(2);
             app.selected = selected;
-            let mut h = harness(app);
-            h.step();
-            let size = h.state().last_size;
-            let pos = pos2(size.x/2.0 + offset, size.y - view::MARGIN - 16.0);
-            press_at(&h, pos, PointerButton::Primary);
-            h.run_steps(3);
-            assert_eq!(h.state().settings_open, settings);
-            assert_eq!(h.state().tasks_open, !settings);
+            let mut h = testkit::harness(app, [114.0, 32.0], |ui, app| {
+                if let Some(dest) = crate::navigation::shortcuts(ui, &app.wm3) {
+                    app.act(Action::Navigate(dest));
+                }
+            });
+            h.get_by_label(label).click();
+            h.run();
+            assert!(h.state().workspace.open);
+            assert_eq!(h.state().workspace.page(), page);
             assert_eq!(h.state().selected, selected);
-            assert!(!commands(&h).contains(&ViewportCommand::StartDrag));
         }
     }
 
@@ -2730,7 +2732,7 @@ mod app_tests {
         assert!(app.notes[&tasks::date_key(d)][0].done);
         assert!(app.notes_save_at.is_some());
         app.act(Action::OpenTasks(d));
-        assert!(app.tasks_open && app.selected == d);
+        assert!(app.tasks_open_for_test() && app.selected == d);
         app.cfg.checklist.items.push(crate::config::ChecklistItem { id: "c".into(), text: "C".into(), done: false });
         app.act(Action::ToggleCheck("c".into()));
         assert!(app.cfg.checklist.items[0].done);
@@ -2746,9 +2748,9 @@ mod app_tests {
         app.menu_action("v:clocks:full:list");
         assert!(app.expanded.is_empty());
         app.menu_action("m:calendar");
-        assert!(app.tasks_open);
+        assert!(app.tasks_open_for_test());
         app.menu_action("m:settings");
-        assert!(app.settings_open);
+        assert!(app.settings_open_for_test());
         app.menu_action("m:update");
         assert!(k.os.called(&format!("url {}", crate::update::RELEASES)));
         app.update.lock().unwrap().url = "https://github.com/x/releases/tag/v9".into();
@@ -2914,10 +2916,11 @@ mod app_tests {
     }
 
     #[test]
-    fn started_hidden_with_settings_and_tasks_open() {
+    fn combined_start_flags_open_one_workspace_on_requested_settings_page() {
         let (p, _k) = parts("app-start");
         let app = App::from_parts(p);
-        assert!(!app.widget_visible && app.settings_open && app.tasks_open);
+        assert!(!app.widget_visible && app.settings_open_for_test() && !app.tasks_open_for_test());
+        assert_eq!(app.workspace.page(), crate::navigation::Page::Settings(3));
         assert!(app.config_path().ends_with("config.json"));
         assert_eq!(eframe::App::clear_color(&app, &egui::Visuals::dark()), [0.0; 4]);
     }

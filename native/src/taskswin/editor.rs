@@ -196,7 +196,7 @@ impl Draft {
 fn resume(app: &mut App, st: &mut TasksUi) -> bool {
     if let Some(d) = &st.editing {
         select_day(app, d.page);
-        st.plan.tab = Tab::Day;
+        app.workspace.visit(Page::Day);
         st.plan.message = t("Сначала сохраните или отмените открытый черновик.");
         st.plan.export = None;
         st.timeline.show_form = true;
@@ -348,7 +348,7 @@ pub(super) fn header(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
                         st.input.clear();
                     }
                     if d.lane == Lane::Backlog && d.repeat.is_none() {
-                        st.plan.tab = Tab::Board;
+                        app.workspace.visit(Page::Board);
                     } else if !d.series() {
                         select_day(app, date);
                     }

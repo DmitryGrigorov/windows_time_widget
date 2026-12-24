@@ -55,6 +55,9 @@ pub fn has_translation(key: &str) -> bool {
 /// Строки, которых не было в версии на Electron.
 const EXTRA: &[(&str, &str)] = &[
     ("Планировщик", "Planner"),
+    ("Назад", "Back"),
+    ("Вперёд", "Forward"),
+    ("Windows Time Widget — Планировщик и настройки", "Windows Time Widget — Planner and settings"),
     ("Сравнить время", "Compare times"),
     ("Включить светлую тему", "Switch to light theme"),
     ("Включить тёмную тему", "Switch to dark theme"),
