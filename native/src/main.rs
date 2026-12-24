@@ -23,6 +23,7 @@ mod countries_data;
 mod fonts;
 mod hotkeys;
 mod menu;
+mod navigation;
 #[allow(dead_code)]
 mod i18n;
 mod i18n_en;

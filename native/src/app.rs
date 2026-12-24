@@ -822,7 +822,7 @@ impl App {
                     self.set_visible(ctx, true);
                     self.peek_until = Some(Instant::now() + PEEK);
                 }
-                TrayAction::Settings => self.settings_open = true,
+                TrayAction::Settings => self.navigate(crate::navigation::Destination::Settings),
                 TrayAction::Menu(id) => self.menu_action(&id),
                 TrayAction::Calendar => self.open_tasks(self.today),
                 // скрытый в текущем состоянии («Показывать на рабочем столе» выключено) виджет — тоже скрытый:
@@ -851,7 +851,7 @@ impl App {
         // Повторный запуск программы: показать виджет и открыть настройки
         if self.show_signal.swap(false, Ordering::Relaxed) {
             self.set_visible(ctx, true);
-            self.settings_open = true;
+            self.navigate(crate::navigation::Destination::Settings);
         }
     }
 
@@ -979,6 +979,7 @@ impl App {
         }
         painter.extend(scene.shapes);
         ui.painter().extend(btn_shapes);
+        clock_link_hints(ui, &scene.hits, &self.wm3);
         // Ручка внизу общей подложки (как у отдельных карточек): при «только за ручку» виджет тянется только за неё.
         // Она стоит в нижнем поле виджета (MARGIN), поэтому место под неё не нужно. У мини-бейджа ручки нет.
         let handle_only = self.cfg.window.drag_handle && self.eff.view.mode != "pill";
@@ -1098,7 +1099,7 @@ impl App {
                 _ => pos2((monitor.x - 24.0 - 370.0 * (i as f32 + 1.0)).max(0.0), 24.0),
             };
             // у каждой карточки свой уровень: отмеченные «поверх всех окон» — сверху, остальные — как виджет
-            let level = match config::card_level(&self.cfg.cards_on_top, kind.key(), &self.eff.window.level) {
+            let level = match config::card_level(&self.cfg.cards_on_top, kind.key(), self.window_level()) {
                 "desktop" => WindowLevel::AlwaysOnBottom,
                 "normal" => WindowLevel::Normal,
                 _ => WindowLevel::AlwaysOnTop,
@@ -1117,7 +1118,7 @@ impl App {
             // «Призрак» у каждой карточки свой: тусклой становится та, над которой (или не над которой) курсор
             let card_hwnd = self.card_glass.get(&kind).map_or(0, |e| e.0);
             let w = &self.cfg.window;
-            let dimmed = w.ghost_mode().is_some_and(|when| if when == "always" { !self.reveal_held() } else { self.os.cursor_over(card_hwnd) != (when == "away") });
+            let dimmed = !self.peeking() && w.ghost_mode().is_some_and(|when| if when == "always" { !self.reveal_held() } else { self.os.cursor_over(card_hwnd) != (when == "away") });
             let card_opacity = look_opacity * if dimmed { w.ghost_opacity / 100.0 } else { 1.0 };
             let glass_want = (self.cfg.theme.backdrop && !dimmed, self.cfg.theme.panel_corners.clone());
             // Программа сама сменила место окна («Собрать в ряд», сброс) — ждём, пока окно туда дойдёт
@@ -1150,6 +1151,7 @@ impl App {
                 }
                 painter.extend(scene.shapes.clone());
                 ui.painter().extend(btn_shapes.clone());
+                clock_link_hints(ui, &scene.hits, &self.wm3);
                 let area = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
                 let pointer = vctx.input(|i| i.pointer.interact_pos());
                 let inside = vctx.input(|i| i.pointer.has_pointer());
@@ -1535,6 +1537,19 @@ fn show_child_dyn(ctx: &egui::Context, id: egui::ViewportId, builder: egui::View
     }
 }
 
+/// Подсказки для отрисованных вручную кнопок в обычном виджете и отдельных карточках.
+fn clock_link_hints(ui: &mut egui::Ui, hits: &[(egui::Rect, Action)], m: &M3) {
+    for (rect, action) in hits {
+        if let Action::Navigate(dest) = action {
+            let resp = ui.interact(*rect, ui.scope_id().with(("clock-link", dest)), egui::Sense::hover());
+            if resp.hovered() {
+                ui.painter().rect_filled(rect.shrink(2.0), 14, crate::theme::alpha(m.primary, 0.18));
+                resp.on_hover_text(dest.label());
+            }
+        }
+    }
+}
+
 /// Курсор над областью `r` (точки окна `hwnd`).
 fn cursor_over_rect(os: &dyn Os, ctx: &egui::Context, hwnd: isize, r: egui::Rect) -> bool {
     let ppp = ctx.pixels_per_point();
@@ -1565,6 +1580,22 @@ impl App {
     fn cal_anim(&self) -> (f32, f32) {
         self.cal_anim.map_or((1.0, 0.0), |(at, dir)| ((at.elapsed().as_secs_f32() / 0.22).min(1.0), dir))
     }
+    pub(crate) fn navigate(&mut self, destination: crate::navigation::Destination) {
+        if destination == crate::navigation::Destination::Settings {
+            self.settings_open = true;
+            self.settings.raise = true;
+        } else {
+            self.tasks_open = true;
+            self.tasks_ui.navigate(destination);
+        }
+    }
+
+    pub(crate) fn reveal_widget(&mut self, ctx: &egui::Context) {
+        self.set_visible(ctx, true);
+        self.peek_until = Some(Instant::now() + PEEK);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
     pub fn open_tasks(&mut self, day: NaiveDate) {
         self.nav.apply(crate::calnav::Cmd::Select(day), self.today, &mut self.selected, &mut self.month);
         self.tasks_open = true;
@@ -1623,7 +1654,7 @@ impl App {
             match effect {
                 Effect::CollapseBadges => self.expanded.clear(),
                 Effect::OpenCalendar => self.open_tasks(self.today),
-                Effect::OpenSettings => self.settings_open = true,
+                Effect::OpenSettings => self.navigate(crate::navigation::Destination::Settings),
                 Effect::OpenUpdate => {
                     let url = self.update.lock().unwrap().url.clone();
                     self.os.open_url(if url.is_empty() { crate::update::RELEASES } else { &url });
@@ -1744,6 +1775,7 @@ impl App {
                 self.notes_changed();
             }
             Action::OpenTasks(day) => self.open_tasks(day),
+            Action::Navigate(dest) => self.navigate(dest),
             Action::ToggleCheck(id) => {
                 if let Some(it) = self.cfg.checklist.items.iter_mut().find(|x| x.id == id) {
                     it.done = !it.done;
@@ -2436,6 +2468,32 @@ mod app_tests {
         let mut h = harness(app);
         h.step();
         assert_eq!(h.state().last_pos.unwrap().y, 24.0, "первый запуск — правый верхний угол");
+    }
+
+    #[test]
+    fn clock_shortcuts_open_windows_without_dragging_or_changing_day() {
+        for (offset, settings) in [(-38.0, false), (0.0, false), (38.0, true)] {
+            let (mut app, _k) = with("app-clock-links", |c| {
+                c.view.mode = "month".into();
+                c.view.show_clocks = true;
+                c.view.show_calendar = false;
+                c.view.show_checklist = false;
+                c.pomodoro.enabled = false;
+                c.window.drag_handle = false;
+            });
+            let selected = app.today + chrono::Duration::days(2);
+            app.selected = selected;
+            let mut h = harness(app);
+            h.step();
+            let size = h.state().last_size;
+            let pos = pos2(size.x/2.0 + offset, size.y - view::MARGIN - 16.0);
+            press_at(&h, pos, PointerButton::Primary);
+            h.run_steps(3);
+            assert_eq!(h.state().settings_open, settings);
+            assert_eq!(h.state().tasks_open, !settings);
+            assert_eq!(h.state().selected, selected);
+            assert!(!commands(&h).contains(&ViewportCommand::StartDrag));
+        }
     }
 
     #[test]

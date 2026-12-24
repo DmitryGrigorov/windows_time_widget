@@ -104,6 +104,11 @@ Always on top (for the whole widget or for each separate card), Lock position, C
 Ghost (off / dim while the cursor is away / dim under the cursor, and how dim), Pomodoro, Do not disturb,
 Calendar and settings, and Reset. On the mini badge — "Mini badge in a column".
 
+**Moving between windows.** The three buttons below the expanded clocks open the planner, time comparison and settings.
+In Settings, **Planner** returns to the last planner tab. The Calendar and Clock pages also have shortcuts to specific tabs.
+The window icon in both windows brings the widget forward temporarily. Use the sun or moon to switch the entire app
+between light and dark. Choose **Settings → Theme → System** to follow Windows again.
+
 **Settings.** Open **Home** to choose a layout and the blocks you want to see. Use the sidebar to adjust
 clocks, the calendar, Pomodoro, fonts and the theme.
 
@@ -159,7 +164,11 @@ Ghost mode can be "bright on hover" (dim while the cursor is away) or "dim under
   put it in **Backlog**. Use the arrows to schedule it in the first available slot on the selected day, start work
   or mark it done. Click its date to open the calendar. **.ics** exports a single event to the `exports` folder
   in the widget data directory.
-- **Time zones** compares cities for the selected date. Search for a city to set the work zone.
+- **Time zones** compares cities for the selected date. Click or drag any timeline in 15-minute steps, or type the
+  comparison time. Choose **Now** to return to the current date and time. **Add city** searches by city or time zone ID.
+  Use the pencil to rename a city, the bin to remove it and **Restore** to bring it back. The comparison list is saved
+  separately from widget clocks. Use the plus icon on a city to add it to the widget.
+  **Set as work zone** keeps the instant being compared and adjusts the date when needed. Scheduled meetings stay in place.
   Try `Call with @Pete tomorrow 15:00 45 min in Berlin !high — agenda` or
   `Созвон с @Петей завтра 15:00 45 мин по Берлину !high — повестка`.
   The timeline and one-off editor use your work zone. The widget, series editor and reminders use Windows local time.

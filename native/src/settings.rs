@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub struct SettingsUi {
+    pub(crate) raise: bool,
     tab: usize,
     /// Поиск города для добавления
     zone_query: String,
@@ -282,6 +283,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             *open = false;
         }
+        crate::navigation::focus_window(ui, &mut st.raise);
         window(ui, app, &mut st);
     });
     app.put_settings(st);
@@ -309,7 +311,24 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
                     ui.vertical(|ui| {
                         ui.set_width(w);
                         ui.set_max_width(w);
-                        ui.label(RichText::new(t(TABS[st.tab].2)).size(24.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(t(TABS[st.tab].2)).size(24.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                crate::navigation::theme_switch(ui, app, &m);
+                                use crate::navigation::{button, Destination};
+                                let links: &[(Destination, &str)] = match st.tab {
+                                    2 => &[(Destination::Zones, "Сравнить время")],
+                                    5 => &[(Destination::Board, "Открыть доску"), (Destination::Calendar, "Открыть календарь")],
+                                    _ => &[],
+                                };
+                                let compact = ui.available_width() < 325.0;
+                                for &(dest, label) in links {
+                                    if button(ui, &m, dest.glyph(), t(label), compact, None) {
+                                        app.navigate(dest);
+                                    }
+                                }
+                            });
+                        });
                         ui.add_space(12.0);
                         if app.notes_blocked {
                             crate::taskswin::notes_warning(ui, app, &m);
@@ -350,33 +369,47 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut SettingsUi) {
 /// Меню вкладок по группам, внизу — язык интерфейса и версия.
 fn rail(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     ui.spacing_mut().item_spacing.y = 4.0;
-    for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
-        if gi > 0 {
-            ui.add_space(10.0);
+    use crate::navigation::{button, Destination};
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let planner = Destination::Planner;
+        if button(ui, m, planner.glyph(), planner.label(), false, None) {
+            app.navigate(planner);
         }
-        ui.horizontal(|ui| {
-            ui.add_space(12.0);
-            ui.label(RichText::new(t(group).to_uppercase()).size(11.0).family(fonts::ui_bold()).color(alpha(m.on_surface_variant, 0.8)));
-        });
-        for &i in tabs.iter() {
-            let (glyph, label, _) = TABS[i];
-            let sel = st.tab == i;
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, t(label)));
-            let col = if sel { m.on_secondary_container } else { m.on_surface_variant };
-            if sel {
-                ui.painter().rect_filled(r, CornerRadius::same(21), m.secondary_container);
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r, CornerRadius::same(21), m.surface_container_high);
+        if button(ui, m, ic::WINDOW, t("Показать виджет"), true, None) {
+            app.reveal_widget(ui.ctx());
+        }
+    });
+    ui.add_space(6.0);
+    ScrollArea::vertical().id_salt("settings-nav").max_height((ui.available_height() - 84.0).max(100.0)).auto_shrink([false, true]).show(ui, |ui| {
+        for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
+            if gi > 0 {
+                ui.add_space(10.0);
             }
-            ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::CENTER_CENTER, glyph, FontId::new(17.0, fonts::icons()), col);
-            let font = if sel { FontId::new(14.5, fonts::ui_bold()) } else { FontId::proportional(14.5) };
-            ui.painter().text(pos2(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, t(label), font, col);
-            if resp.clicked() {
-                st.tab = i;
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new(t(group).to_uppercase()).size(11.0).family(fonts::ui_bold()).color(alpha(m.on_surface_variant, 0.8)));
+            });
+            for &i in tabs.iter() {
+                let (glyph, label, _) = TABS[i];
+                let sel = st.tab == i;
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 42.0), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, sel, t(label)));
+                let col = if sel { m.on_secondary_container } else { m.on_surface_variant };
+                if sel {
+                    ui.painter().rect_filled(r, CornerRadius::same(21), m.secondary_container);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, CornerRadius::same(21), m.surface_container_high);
+                }
+                ui.painter().text(pos2(r.left() + 26.0, r.center().y), Align2::CENTER_CENTER, glyph, FontId::new(17.0, fonts::icons()), col);
+                let font = if sel { FontId::new(14.5, fonts::ui_bold()) } else { FontId::proportional(14.5) };
+                ui.painter().text(pos2(r.left() + 50.0, r.center().y), Align2::LEFT_CENTER, t(label), font, col);
+                if resp.clicked() {
+                    st.tab = i;
+                }
             }
         }
-    }
+    });
     ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
         // отступ снизу: строка версии не прижимается к краю окна и не обрезается
         ui.add_space(6.0);
@@ -1680,6 +1713,26 @@ mod ui_tests {
         type_into(&mut h, "Поиск страны", "germ");
         click(&mut h, "Germany");
         assert!(cfg(&h).calendar.production.countries.contains(&"de".to_string()));
+    }
+
+    #[test]
+    fn shortcuts_open_planner_and_switch_theme_without_changing_accent() {
+        let (mut h, _k) = open("set-links", AppConfig::default(), 0);
+        let dark = h.state().m3().dark;
+        let seed = cfg(&h).theme.seed_color.clone();
+        click(&mut h, if dark { "Включить светлую тему" } else { "Включить тёмную тему" });
+        assert_eq!(cfg(&h).theme.mode, if dark { "light" } else { "dark" });
+        let saved = AppConfig::from_json(&cfg(&h).to_json()).unwrap();
+        assert_eq!(saved.theme.mode, cfg(&h).theme.mode);
+        assert_eq!(saved.theme.seed_color, seed);
+        click(&mut h, "Планировщик");
+        assert!(h.state().tasks_open_for_test());
+        for (tab, label) in [("Часы", "Сравнить время"), ("Календарь", "Открыть доску"), ("Календарь", "Открыть календарь")] {
+            h.state_mut().tasks_open_flag_for_test(false);
+            click_role(&mut h, Role::Tab, tab);
+            click(&mut h, label);
+            assert!(h.state().tasks_open_for_test());
+        }
     }
 
     #[test]

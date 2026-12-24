@@ -1,12 +1,9 @@
 use super::*;
 use crate::{
-    cities,
     planner::{self, hm, Lane, Workday},
     tasks::Stage,
-    timecore,
 };
 use chrono::{NaiveTime, Utc};
-use chrono_tz::Tz;
 
 #[derive(Default, Debug, PartialEq, Eq, Clone, Copy)]
 pub(super) enum Span {
@@ -28,7 +25,6 @@ pub(super) enum Tab {
 pub(super) struct State {
     pub tab: Tab,
     pub span: Span,
-    search: String,
     pub message: String,
     pub export: Option<std::path::PathBuf>,
     pub compact_plan: bool,
@@ -43,27 +39,6 @@ pub(super) fn lane_name(l: Lane) -> String {
     }
 }
 
-fn zone_label(z: Tz, en: bool) -> String {
-    let name = cities::city_name(z.name(), en);
-    let offset = timecore::format_utc_offset(timecore::offset_minutes(Utc::now(), z.name()));
-    format!("{name}  ·  {offset}")
-}
-
-fn zones_list(app: &App) -> Vec<Tz> {
-    let mut list = vec![planner::system()];
-    for id in std::iter::once(&app.cfg.local.time_zone)
-        .chain(app.cfg.clocks.iter().map(|c| &c.time_zone))
-        .chain([&app.cfg.calendar.work.zone])
-    {
-        if let Ok(z) = id.parse::<Tz>() {
-            if !list.contains(&z) {
-                list.push(z);
-            }
-        }
-    }
-    list
-}
-
 pub(super) fn nav(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
     egui::Panel::top("planner-tabs")
         .resizable(false)
@@ -76,191 +51,39 @@ pub(super) fn nav(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().button_padding = vec2(13.0, 8.0);
-                for (tab, name) in [
-                    (Tab::Day, t("Календарь и задачи")),
-                    (Tab::Board, t("Доска")),
-                    (Tab::Zones, t("Часовые пояса")),
+                use crate::navigation::{button, Destination};
+                let narrow = ui.available_width() < 850.0;
+                let compact_settings = ui.available_width() < 1050.0;
+                for (tab, dest) in [
+                    (Tab::Day, Destination::Calendar),
+                    (Tab::Board, Destination::Board),
+                    (Tab::Zones, Destination::Zones),
                 ] {
                     let active = st.plan.tab == tab;
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(name)
-                                    .color(if active {
-                                        m.on_secondary_container
-                                    } else {
-                                        m.on_surface_variant
-                                    })
-                                    .size(14.0),
-                            )
-                            .fill(if active {
-                                m.secondary_container
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .corner_radius(12),
-                        )
-                        .clicked()
-                    {
-                        st.plan.tab = tab;
-                        st.deleting = None;
-                        st.plan.message.clear();
-                        st.plan.export = None;
+                    if button(ui, m, dest.glyph(), dest.label(), narrow && !active, Some(active)) {
+                        st.select_tab(tab);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let en = app.cfg.language == "en";
-                    let zone = app.cfg.calendar.work.zone();
-                    let button = ui.button(format!("{}   ▾", zone_label(zone, en)));
-                    egui::Popup::menu(&button).show(|ui| {
-                        for z in zones_list(app) {
-                            if ui.selectable_label(zone == z, zone_label(z, en)).clicked() {
-                                app.cfg.calendar.work.zone = z.to_string();
-                            }
-                        }
-                        if ui.button(t("Другой пояс…")).clicked() {
-                            st.plan.tab = Tab::Zones;
-                        }
-                    });
+                    let settings = Destination::Settings;
+                    if button(ui, m, settings.glyph(), settings.label(), compact_settings, None) {
+                        app.navigate(settings);
+                        ui.ctx().request_repaint_of(ViewportId::ROOT);
+                    }
+                    crate::navigation::theme_switch(ui, app, m);
+                    if button(ui, m, '\u{E737}', t("Показать виджет"), true, None) {
+                        app.reveal_widget(ui.ctx());
+                    }
+                    ui.separator();
+                    if zones::chooser(ui, app, &mut st.zones, st.plan.tab == Tab::Zones) {
+                        st.select_tab(Tab::Zones);
+                    }
                     if ui.available_width() > 120.0 {
                         ui.label(RichText::new(t("Рабочий пояс")).size(12.0).color(m.on_surface_variant));
                     }
                 });
             });
         });
-}
-
-fn clock_edit(ui: &mut Ui, label: String, value: &mut i32, lo: i32, hi: i32) {
-    ui.label(label);
-    ui.add(
-        egui::DragValue::new(value)
-            .speed(15.0)
-            .range(lo..=hi)
-            .custom_formatter(|n, _| hm(n as i32))
-            .custom_parser(|s| {
-                if s == "24:00" {
-                    return Some(1440.0);
-                }
-                let t = NaiveTime::parse_from_str(s, "%H:%M").ok()?;
-                Some(f64::from(
-                    chrono::Timelike::hour(&t) * 60 + chrono::Timelike::minute(&t),
-                ))
-            }),
-    );
-}
-
-pub(super) fn zones(ui: &mut Ui, app: &mut App, st: &mut TasksUi, m: &M3) {
-    let en = app.cfg.language == "en";
-    ScrollArea::vertical().id_salt("work-zones").show(ui, |ui| {
-        let w = &mut app.cfg.calendar.work;
-        ui.label(RichText::new(t("Рабочий день")).size(22.0));
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            clock_edit(ui, t("Начало"), &mut w.start, 0, w.end - 60);
-            clock_edit(ui, t("Конец"), &mut w.end, w.start + 60, 1440);
-            ui.add_space(16.0);
-            ui.checkbox(&mut w.lunch, t("Обед"));
-            if w.lunch {
-                w.normalize();
-                clock_edit(ui, t("с"), &mut w.lunch_start, w.start, w.lunch_end - 15);
-                clock_edit(ui, t("до"), &mut w.lunch_end, w.lunch_start + 15, w.end);
-            }
-        });
-        w.normalize();
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(t(
-                "Выберите час для сравнения на выбранную дату. Изменение пояса не переносит встречи.",
-            ))
-            .color(m.on_surface_variant),
-        );
-        let compare = st.compare.get_or_insert(w.start);
-        ui.horizontal(|ui| {
-            ui.label(cal::long_date(app.selected, en));
-            clock_edit(ui, t("Время"), compare, 0, 1439);
-            ui.label(zone_label(w.zone(), en));
-        });
-        let at = app.selected.and_time(NaiveTime::MIN) + Duration::minutes(i64::from(*compare));
-        let base = w.zone();
-        ui.add_space(14.0);
-        ui.add(
-            TextEdit::singleline(&mut st.plan.search)
-                .hint_text(t("Найти город или пояс…"))
-                .desired_width(420.0)
-                .margin(vec2(12.0, 8.0)),
-        );
-        for id in crate::settings::search_zones(&st.plan.search, 6) {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button(format!("{}   ·   {id}", cities::city_name(id, en))).clicked() {
-                    app.cfg.calendar.work.zone = id.to_owned();
-                    st.plan.search.clear();
-                }
-                if id != planner::system().name()
-                    && !app.cfg.clocks.iter().any(|c| c.time_zone == id)
-                    && ui.button(t("Добавить на виджет")).clicked()
-                {
-                    app.cfg.clocks.push(crate::config::ClockEntry {
-                        id: tasks::new_id(),
-                        time_zone: id.into(),
-                        label: String::new(),
-                    });
-                }
-            });
-        }
-        ui.label(
-            RichText::new(t("Нажмите на город в результатах поиска, чтобы выбрать рабочий пояс."))
-                .size(13.0)
-                .color(m.on_surface_variant),
-        );
-        ui.add_space(12.0);
-        for z in zones_list(app) {
-            let when = planner::convert(at, base, z);
-            let active = base == z;
-            Frame::new()
-                .fill(if active {
-                    m.secondary_container
-                } else {
-                    m.surface_container
-                })
-                .corner_radius(12)
-                .inner_margin(Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(cities::city_name(z.name(), en))
-                                    .size(17.0)
-                                    .family(fonts::ui_bold()),
-                            );
-                            ui.small(z.name());
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !active,
-                                    Button::new(if active {
-                                        t("Рабочий пояс")
-                                    } else {
-                                        t("Выбрать")
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                app.cfg.calendar.work.zone = z.to_string();
-                            }
-                            if let Some(dt) = when {
-                                ui.label(RichText::new(dt.format("%H:%M").to_string()).size(23.0));
-                                ui.label(cal::short_date(dt.date(), en));
-                            } else {
-                                ui.label(t("Время пропущено при переводе часов"));
-                            }
-                        });
-                    });
-                });
-            ui.add_space(6.0);
-        }
-    });
 }
 
 pub(super) fn duration(minutes: i32) -> String {

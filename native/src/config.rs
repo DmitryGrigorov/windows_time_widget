@@ -555,6 +555,9 @@ pub struct CalendarCfg {
     pub show_day_list: bool,
     pub production: Production,
     pub work: crate::planner::Workday,
+    /// None использует исходный набор часов. Пустой список означает, что все города удалены.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison_cities: Option<Vec<ClockEntry>>,
 }
 
 /// Производственный календарь: праздники, переносы и сокращённые дни (isdayoff.ru; другие страны — Nager.Date).
@@ -578,7 +581,7 @@ impl Default for Production {
 
 impl Default for CalendarCfg {
     fn default() -> Self {
-        Self { show_week_numbers: true, show_adjacent: true, local_enabled: true, sources: vec![], sync_minutes: 30, show_day_list: true, production: Production::default(), work: Default::default() }
+        Self { show_week_numbers: true, show_adjacent: true, local_enabled: true, sources: vec![], sync_minutes: 30, show_day_list: true, production: Production::default(), work: Default::default(), comparison_cities: None }
     }
 }
 
@@ -775,6 +778,10 @@ impl AppConfig {
             }
         }
         self.calendar.work.normalize();
+        if let Some(cities) = &mut self.calendar.comparison_cities {
+            let mut seen = std::collections::HashSet::new();
+            cities.retain(|c| crate::timecore::is_valid_zone(&c.time_zone) && seen.insert(c.time_zone.clone()));
+        }
         self.calendar.sync_minutes = self.calendar.sync_minutes.clamp(5, 24 * 60);
         let cm = &mut self.compact;
         cm.zones.retain(|z| z.time_zone == "local" || crate::timecore::is_valid_zone(&z.time_zone));

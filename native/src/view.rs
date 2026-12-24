@@ -46,6 +46,7 @@ pub enum Action {
     ToggleDone { base: NaiveDate, id: String, day: NaiveDate },
     /// Открыть окно задач на этом дне
     OpenTasks(NaiveDate),
+    Navigate(crate::navigation::Destination),
     Pomodoro(crate::pomodoro::Cmd),
     /// Отметить пункт чек-листа
     ToggleCheck(String),
@@ -434,6 +435,27 @@ pub fn panel(c: &Ctx, inner: Block, min_w: f32) -> Block {
     Block { shapes, size, hits }
 }
 
+/// Ссылки под развёрнутыми часами. Цифры остаются свободны для перетаскивания.
+/// Оставляем по краям место для кнопок сворачивания и кликов сквозь окно.
+fn clock_links(c: &Ctx, mut block: Block) -> Block {
+    use crate::navigation::Destination;
+    let width = 114.0;
+    block.size.x = block.size.x.max(width + 56.0);
+    let origin = pos2((block.size.x - width) / 2.0, block.size.y + 5.0);
+    let bar = Rect::from_min_size(origin, vec2(width, 32.0));
+    block.shapes.push(Shape::Rect(RectShape::new(bar, 16, alpha(c.m.surface_container_high, 0.94),
+        Stroke::new(1.0, alpha(c.m.outline_variant, 0.6)), StrokeKind::Inside)));
+    for (i, dest) in [Destination::Planner, Destination::Zones, Destination::Settings].into_iter().enumerate() {
+        let area = Rect::from_min_size(origin + vec2(i as f32 * 38.0, 0.0), vec2(38.0, 32.0));
+        let color = if i == 0 { c.m.primary } else { c.m.on_surface_variant };
+        let icon = c.icon(dest.glyph(), 16.0, color);
+        c.text(&mut block.shapes, area.center() - icon.size() / 2.0, &icon, color);
+        block.hits.push((area, Action::Navigate(dest)));
+    }
+    block.size.y = bar.bottom();
+    block
+}
+
 /// Блок часов: карточки колонкой, в ряд или сеткой. `min_w` — ширина колонки, в которую блок вписывается.
 fn clocks_block(c: &Ctx, now: DateTime<Utc>, min_w: f32) -> Block {
     let cfg = c.cfg;
@@ -799,8 +821,8 @@ pub fn build_card(egui: &egui::Context, inp: &Input, kind: Card) -> Scene {
     let ci = CalInput { snap: inp.snap, now: inp.local_now, selected: inp.selected, month: inp.month, nav: inp.nav, anim: inp.anim, pomo: inp.pomo };
     let cal_w = (cfg.fonts.label.size.max(10.0) * 22.0).max(260.0);
     let full = || match kind {
-        Card::Clocks if cfg.view.free_clocks == "list" => view_cards::clocks_list_block(&c, inp, 0.0),
-        Card::Clocks => clocks_block(&c, inp.now, 0.0),
+        Card::Clocks if cfg.view.free_clocks == "list" => clock_links(&c, view_cards::clocks_list_block(&c, inp, 0.0)),
+        Card::Clocks => clock_links(&c, clocks_block(&c, inp.now, 0.0)),
         Card::Pomodoro if cfg.view.free_pomodoro == "simple" => simple_pomodoro_block(&c, inp, 0.0),
         Card::Calendar if cfg.view.mode_calendar_agenda() => panel(&c, view_cal::agenda_list(&c, &ci, cal_w), 0.0),
         Card::Calendar => grid_with_day_block(&c, &ci, 0.0),
@@ -889,7 +911,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
         block.scaled(k)
     };
     // вид карточки действует во всех раскладках: часы крупными карточками или списком, Pomodoro полный или кольцом
-    let clocks_full = |w: f32| if cfg.view.free_clocks == "list" { view_cards::clocks_list_block(&c, inp, w) } else { clocks_block(&c, inp.now, w) };
+    let clocks_full = |w: f32| clock_links(&c, if cfg.view.free_clocks == "list" { view_cards::clocks_list_block(&c, inp, w) } else { clocks_block(&c, inp.now, w) });
     let clocks = |w: f32| slot(Card::Clocks, w, &clocks_full);
     let grid_only_full = |w: f32| panel(&c, view_cal::calendar(&c, &ci), w);
     let grid_with_day_full = |w: f32| grid_with_day_block(&c, &ci, w);
@@ -905,7 +927,7 @@ pub fn build(egui: &egui::Context, inp: &Input) -> Scene {
     let pomo = |w: f32| slot(Card::Pomodoro, w, &pomo_full);
     let pm = &cfg.pomodoro;
     let show_pomo = pm.enabled && pm.display != "detached" && (pm.show_when_idle || inp.pomo.phase != crate::pomodoro::Phase::Idle);
-    let clocks_list_full = |w: f32| view_cards::clocks_list_block(&c, inp, w);
+    let clocks_list_full = |w: f32| clock_links(&c, view_cards::clocks_list_block(&c, inp, w));
     let clocks_list = |w: f32| slot(Card::Clocks, w, &clocks_list_full);
     let checklist_full = |w: f32| view_cards::checklist_block(&c, inp.local_now.date(), w);
     let checklist = |w: f32| slot(Card::Checklist, w, &checklist_full);
@@ -1345,7 +1367,11 @@ mod tests {
             assert!(has_text(&s.shapes, &tc::format_diff(360, false)) && has_text(&s.shapes, &tc::format_diff(-660, false)));
             assert!(!texts(&s.shapes).contains(&tc::format_diff(0, false)));
             assert!(has_text(&s.shapes, &tc::format_date(fx.now, "Europe/Moscow", false)));
-            assert!(s.hits.is_empty(), "часы не кликаются — за них тянут виджет");
+            assert!(s.hits.iter().all(|(r, a)| matches!(a, Action::Navigate(_)) && r.top() >= s.size.y - MARGIN - 33.0),
+                "часы остаются свободны для перетаскивания");
+            for dest in [crate::navigation::Destination::Planner, crate::navigation::Destination::Zones, crate::navigation::Destination::Settings] {
+                assert!(can(&s.hits, &Action::Navigate(dest)));
+            }
         }
         // «Вчера» / «Завтра» — только когда день другой (в 09:00 UTC везде 2 декабря)
         let (yesterday, tomorrow) = (tc::day_relation_label(-1, false), tc::day_relation_label(1, false));
@@ -1376,8 +1402,9 @@ mod tests {
         let f = &mut fx.cfg.format;
         (f.hour12, f.show_seconds, f.show_date, f.show_diff, f.show_day_night, f.show_city) = (false, false, false, false, false, false);
         fx.cfg.layout.emphasize_main = false;
-        let t = texts(&fx.scene().shapes);
-        assert_eq!(t, vec!["23:00", "05:00"]);
+        let clocks = clocks_block(&fx.ctx(false), fx.now, 0.0);
+        assert_eq!(texts(&clocks.shapes), vec!["23:00", "05:00"]);
+        assert!(clocks.hits.is_empty());
         // только город и разница — шапка без значка
         fx.cfg.format.show_diff = true;
         fx.cfg.format.show_city = true;

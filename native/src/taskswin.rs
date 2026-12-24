@@ -9,6 +9,7 @@ use crate::platform;
 mod planner_ui;
 mod editor;
 mod timeline;
+mod zones;
 use planner_ui::{Span, Tab};
 use crate::planner;
 use crate::tasks::{self, Note, Repeat};
@@ -19,8 +20,9 @@ use egui::{pos2, vec2, Align, Align2, Button, Color32, CornerRadius, FontId, Fra
 
 #[derive(Default)]
 pub struct TasksUi {
+    raise: bool,
     plan: planner_ui::State,
-    compare: Option<i32>,
+    zones: zones::State,
     /// Строка быстрого ввода
     input: String,
     editing: Option<editor::Draft>,
@@ -49,7 +51,26 @@ enum Undo {
 }
 
 impl TasksUi {
+    fn select_tab(&mut self, tab: Tab) {
+        self.plan.tab = tab;
+        self.deleting = None;
+        self.plan.message.clear();
+        self.plan.export = None;
+    }
+
+    pub fn navigate(&mut self, destination: crate::navigation::Destination) {
+        use crate::navigation::Destination;
+        self.raise = true;
+        match destination {
+            Destination::Calendar => self.select_tab(Tab::Day),
+            Destination::Board => self.select_tab(Tab::Board),
+            Destination::Zones => self.select_tab(Tab::Zones),
+            Destination::Planner | Destination::Settings => {}
+        }
+    }
+
     pub fn focus(&mut self) {
+        self.raise = true;
         self.plan.tab = Tab::Day;
         self.plan.compact_plan = false;
         self.focus_input = true;
@@ -173,6 +194,7 @@ pub fn show(ctx: &egui::Context, app: &mut App, open: &mut bool) {
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             *open = false;
         }
+        crate::navigation::focus_window(ui, &mut st.raise);
         window(ui, app, &mut st);
     });
     app.put_tasks_ui(st);
@@ -247,7 +269,7 @@ fn window(ui: &mut Ui, app: &mut App, st: &mut TasksUi) {
         }
         egui::CentralPanel::default().frame(Frame::new().fill(m.surface).inner_margin(Margin::same(18))).show(ui, |ui| {
             if st.plan.tab == Tab::Zones {
-                planner_ui::zones(ui, app, st, &m);
+                zones::show(ui, app, &mut st.zones, &m);
                 return;
             }
             if app.notes_blocked {
@@ -1349,6 +1371,100 @@ mod ui_tests {
         h.get_by_label("Отчёт").click();
         h.run();
         h.get_by_label("Редактирование");
+    }
+
+    #[test]
+    fn planner_links_keep_the_date_and_draft_while_switching_windows() {
+        use crate::navigation::Destination;
+        let (mut app, _k) = testkit::app("planner-links");
+        let day = today() + Duration::days(4);
+        app.open_tasks(day);
+        let mut st = app.take_tasks_ui();
+        st.input = "Незавершённая встреча".into();
+        app.put_tasks_ui(st);
+        let mut h = harness(app);
+        h.get_by_label("Доска").click();
+        h.run();
+        h.get_by_label("Настройки").click();
+        h.run();
+        assert!(h.state().settings_open_for_test());
+        h.state_mut().navigate(Destination::Planner);
+        h.run();
+        let st = h.state_mut().take_tasks_ui();
+        assert_eq!(st.plan.tab, Tab::Board);
+        assert_eq!(st.input, "Незавершённая встреча");
+        assert_eq!(h.state().selected, day);
+        h.state_mut().put_tasks_ui(st);
+        h.state_mut().act(Action::Navigate(Destination::Zones));
+        h.run();
+        h.get_by_label("Мои города");
+        h.state_mut().act(Action::Navigate(Destination::Calendar));
+        h.run();
+        assert_eq!(h.state_mut().take_tasks_ui().plan.tab, Tab::Day);
+    }
+
+    #[test]
+    fn zones_add_rename_delete_and_undo_preserve_widget_and_work_zone() {
+        let (mut app, _k) = testkit::app("zone-list");
+        app.cfg.calendar.comparison_cities = Some(Vec::new());
+        app.cfg.calendar.work.zone = "Europe/Moscow".into();
+        let widget = app.cfg.clocks.clone();
+        let mut h = harness(app);
+        h.get_by_label("Часовые пояса").click();
+        h.run();
+        h.get_by_label("+ Добавить город").click();
+        h.run();
+        type_into(&mut h, "Найти город или пояс…", "Токио");
+        press(&mut h, egui::Key::Enter);
+        h.get_by_label("Переименовать · Токио").click();
+        h.run();
+        h.get(by().role(Role::TextInput).value("Токио")).type_text("Офис");
+        h.run();
+        h.get_by_label("Сохранить").click();
+        h.run();
+        let saved = crate::config::AppConfig::from_json(&h.state().cfg.to_json()).unwrap();
+        let list = saved.calendar.comparison_cities.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((&*list[0].label, &*list[0].time_zone), ("Офис", "Asia/Tokyo"));
+        h.get_by_label("Удалить · Офис").click();
+        h.run();
+        let saved = crate::config::AppConfig::from_json(&h.state().cfg.to_json()).unwrap();
+        assert_eq!(saved.calendar.comparison_cities, Some(vec![]));
+        h.get_by_label("Вернуть").click();
+        h.run();
+        let cfg = &h.state().cfg;
+        assert_eq!(cfg.calendar.comparison_cities.as_ref(), Some(&list));
+        assert_eq!(cfg.clocks, widget);
+        assert_eq!(cfg.calendar.work.zone, "Europe/Moscow");
+    }
+
+    #[test]
+    fn zones_select_time_at_minimum_window_size_and_switch_across_midnight() {
+        let (mut app, _k) = testkit::app("zone-scale");
+        app.cfg.calendar.work.zone = "Europe/Moscow".into();
+        app.cfg.calendar.comparison_cities = Some(vec![crate::config::ClockEntry {
+            time_zone: "Asia/Tokyo".into(), label: "Офис".into(), ..Default::default()
+        }]);
+        let date = NaiveDate::from_ymd_opt(2026, 12, 24).unwrap();
+        app.open_tasks(date);
+        let mut st = TasksUi::default();
+        let mut h = testkit::harness(app, [780.0, 520.0], move |ui, app| window(ui, app, &mut st));
+        h.get_by_label("Часовые пояса").click();
+        h.run();
+        let rect = h.get_by_label("Шкала дня · Asia/Tokyo").rect();
+        assert!(rect.right() <= 780.0);
+        let pos = pos2(rect.left() + rect.width() * 19.5 / 24.0, rect.center().y);
+        assert!(rect.bottom() <= 520.0, "{rect:?}");
+        gesture(&mut h, pos, pos);
+        h.get_by_label("01:30");
+        h.get_by_label("Сделать рабочим").click();
+        h.run();
+        assert_eq!(h.state().selected, date.succ_opt().unwrap());
+        assert_eq!(h.state().cfg.calendar.work.zone, "Asia/Tokyo");
+        h.get_by_label("Удалить · Офис").click();
+        h.run();
+        assert_eq!(h.state().cfg.calendar.work.zone, "Asia/Tokyo");
+        assert_eq!(h.state().cfg.calendar.comparison_cities, Some(vec![]));
     }
 
     #[test]
