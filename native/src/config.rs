@@ -611,8 +611,10 @@ pub struct AppConfig {
     /// Масштаб каждой карточки, % — во всех раскладках (Split View, «Карточки в ряд», отдельные окна)
     pub card_scale: CardScale,
     pub hotkeys: Hotkeys,
-    /// Проверять новую версию на GitHub (только уведомление)
     pub check_updates: bool,
+    /// Старые версии обещали только уведомления. Для существующих настроек требуется согласие.
+    #[serde(default)]
+    pub auto_install: bool,
     pub contexts: Contexts,
 }
 
@@ -639,6 +641,7 @@ impl Default for AppConfig {
             card_scale: Default::default(),
             hotkeys: Hotkeys::default(),
             check_updates: true,
+            auto_install: true,
             contexts: Contexts::default(),
         }
     }
@@ -1002,9 +1005,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_json_gives_defaults() {
+    fn empty_json_gives_defaults_without_install_consent() {
         let cfg = AppConfig::from_json("{}").unwrap();
-        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(cfg, AppConfig { auto_install: false, ..AppConfig::default() });
     }
 
     #[test]
@@ -1165,6 +1168,13 @@ mod tests {
         // дальше свой файл главнее: правка версии на Electron уже ничего не меняет
         std::fs::write(&electron, "{\"language\":\"ru\"}").unwrap();
         assert_eq!(load_from(&own, &electron).0.language, "en");
+    }
+
+    #[test]
+    fn update_install_requires_opt_in_for_preexisting_settings() {
+        let cfg = AppConfig::from_json(r#"{"checkUpdates":true}"#).unwrap();
+        assert!(cfg.check_updates && !cfg.auto_install);
+        assert!(AppConfig::from_json(&AppConfig::default().to_json()).unwrap().auto_install);
     }
 
     #[test]

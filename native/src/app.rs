@@ -538,12 +538,17 @@ impl App {
     fn sync_updates(&mut self, ctx: &egui::Context) {
         let enabled = !self.config_blocked && self.cfg.check_updates;
         if self.updates_running != enabled {
+            let mut old = self.update.lock().unwrap();
+            old.auto_install = false;
+            let installed = old.installed.clone();
+            drop(old);
             self.updates_running = enabled;
-            self.update = Arc::new(std::sync::Mutex::new(crate::update::State::default()));
+            self.update = Arc::new(std::sync::Mutex::new(crate::update::State { installed, ..Default::default() }));
             if self.updates_running {
                 self.os.spawn_update_checker(ctx, self.update.clone());
             }
         }
+        self.update.lock().unwrap().auto_install = enabled && self.cfg.auto_install;
     }
 
     /// Где лежит config.json (показывается в настройках).

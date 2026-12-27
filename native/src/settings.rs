@@ -1499,7 +1499,9 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
     });
     section(ui, m, ic::SYNC, "Обновления", None, |ui| {
         let state = app.update.lock().unwrap().clone();
-        let line = if state.checking {
+        let line = if !state.installed.is_empty() {
+            tv("Версия {v} установлена. Перезапустите виджет", &[("v", &state.installed)])
+        } else if state.checking {
             t("Проверка…")
         } else if !state.error.is_empty() {
             tv("Не удалось проверить: {e}", &[("e", &state.error)])
@@ -1510,12 +1512,17 @@ fn system_tab(ui: &mut Ui, app: &mut App, st: &mut SettingsUi, m: &M3) {
         } else {
             tv("Версия {v}", &[("v", env!("CARGO_PKG_VERSION"))])
         };
-        row(ui, m, "Проверять новую версию", Some("Только уведомление: программа ничего не скачивает и не устанавливает сама"), |ui| {
+        row(ui, m, "Проверять новую версию", Some("Через минуту после запуска и затем каждые шесть часов"), |ui| {
             switch(ui, m, &mut app.cfg.check_updates, &t("Проверять новую версию"));
         });
+        if app.cfg.check_updates {
+            row(ui, m, "Устанавливать автоматически", Some("Новая версия запустится при следующем открытии виджета"), |ui| {
+                switch(ui, m, &mut app.cfg.auto_install, &t("Устанавливать автоматически"));
+            });
+        }
+        ui.label(RichText::new(line).color(if state.newer { m.primary } else { m.on_surface_variant }));
         ui.horizontal(|ui| {
-            ui.label(RichText::new(line).color(if state.newer { m.primary } else { m.on_surface_variant }));
-            if ui.button(t("Проверить сейчас")).clicked() {
+            if state.installed.is_empty() && ui.button(t("Проверить сейчас")).clicked() {
                 app.os.check_update(ui.ctx(), app.update.clone());
             }
             if ui.button(t("Открыть страницу выпусков")).clicked() {
@@ -2257,6 +2264,8 @@ mod ui_tests {
         assert_eq!(cfg(&h).hotkeys.quick_add, "");
         assert!(has(&h, "Не назначено"));
         // обновления
+        switch(&mut h, "Устанавливать автоматически");
+        assert!(!cfg(&h).auto_install);
         switch(&mut h, "Проверять новую версию");
         assert_ne!(cfg(&h).check_updates, AppConfig::default().check_updates);
         click(&mut h, "Проверить сейчас");

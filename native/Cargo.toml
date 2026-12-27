@@ -1,6 +1,6 @@
 [package]
 name = "windows-time-widget"
-version = "0.0.19"
+version = "0.0.20"
 edition = "2021"
 description = "Windows Time Widget: Material You world clock desktop widget for Windows (native, no Electron)"
 license = "MIT"
@@ -34,6 +34,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_Media",
   "Win32_Media_Audio",
 ] }
+ring = "0.17"
+tempfile = "3"
 
 [build-dependencies]
 winresource = "0.1"

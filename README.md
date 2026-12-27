@@ -306,11 +306,15 @@ Settings → System → "Start with Windows" writes the path to `HKCU\Software\M
 
 ## Updates and privacy
 
-The app checks GitHub for a newer release a minute after start and then every 6 hours, and only **notifies**: a card in the
-corner with "Download" (opens the release page in the browser), "Later" and "Skip this version", plus an item in the tray menu.
-Nothing is downloaded or installed automatically; the check can be turned off in Settings → System → Updates.
-There is no telemetry: the app contacts only `api.github.com` (update check), your calendar links and `isdayoff.ru`.
+Starting with 0.0.20 the widget checks [the update server](https://5.35.125.244/windows-time-widget/)
+one minute after launch and every six hours. The request sends no settings or calendar data.
+Under **Settings → System → Updates**, choose whether to check for releases and whether to install
+them automatically. Existing configurations keep notification-only mode. New installations enable both.
 
+The widget verifies the Ed25519 signature on the version and SHA-256 digest, then checks the downloaded
+executable against that digest. The widget folder must be writable. The new executable takes effect
+on the next launch. The previous binary stays beside it with the suffix .wtw-previous.
+To roll back, quit the widget, rename the backup to an .exe and disable automatic installation.
 
 ## Known limitations
 
